@@ -189,7 +189,7 @@ fn client_display_name(identity: &ClientIdentity) -> String {
     identity.app_kind.to_ascii_uppercase()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ClientError {
     PasswordRequired,
     IncorrectPassword,

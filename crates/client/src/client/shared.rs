@@ -2,30 +2,46 @@
 //!
 //! A shared connection owns a writer task and a reader task. Requests are
 //! correlated by `requestId`, so responses go only to the handle that sent the
-//! request; unsolicited frames and transport control frames are copied to every
-//! live handle. The desktop's pooled host connections use this to keep one
-//! connection per host while serving concurrent callers.
+//! request. A modern daemon tags every event with the subscription it belongs to,
+//! so events go only to the handle that subscribed; dropping a handle releases what
+//! it subscribed to, as closing a connection of its own would. Untagged events of a
+//! legacy daemon and transport control frames are copied to every live handle. The
+//! desktop's pooled host connections use this to keep one connection per host while
+//! serving concurrent callers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame};
+use paseo_protocol::binary_frames::{
+    PluginFrame, decode_plugin_frame, decode_terminal_stream_frame, diff_frame_slot,
+};
 use paseo_protocol::frame_transport::{
     FrameDecoder, FrameEncoder, FrameTransportConfig, LogicalMessage, WireFrame,
 };
 use paseo_protocol::{
-    FileTransferFrame, FileTransferOpcode, ServerInfoStatusPayload, decode_file_transfer_frame,
-    is_response_message_type,
+    FileTransferFrame, FileTransferOpcode, ServerInfoStatusPayload, SessionEventSubscription,
+    WSInboundMessage, decode_file_transfer_frame, encode_ws_inbound, is_response_message_type,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::transport::{self, RouteReader, RouteWriter};
-use super::{CLOSE_TIMEOUT, ClientError, DaemonClient, DaemonReader, DaemonWriter, WarningSink};
+use super::{
+    CLOSE_TIMEOUT, ClientError, DaemonClient, DaemonReader, DaemonWriter, WarningSink,
+    events_subscription_request, new_request_id, server_owns_subscriptions,
+    subscription_release_request,
+};
+
+/// Owns what the connection itself asked for. Handles count from one.
+const CONNECTION: u64 = 0;
+/// Events kept while the response that names their subscription is still on its way.
+const MAX_UNCLAIMED_EVENTS: usize = 256;
 
 /// A daemon connection that can hand out several independent [`DaemonClient`]
 /// views over one WebSocket. Cloning shares the same connection.
@@ -37,7 +53,6 @@ pub struct SharedDaemonConnection {
 struct SharedInner {
     writer_tx: mpsc::UnboundedSender<WriteCommand>,
     state: Arc<SharedState>,
-    server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
     warning_sink: Option<WarningSink>,
 }
@@ -50,6 +65,7 @@ impl Drop for SharedInner {
 
 struct SharedState {
     inner: Mutex<StateInner>,
+    server_info: Mutex<ServerInfoStatusPayload>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -58,25 +74,92 @@ struct StateInner {
     next_id: u64,
     handles: HashMap<u64, mpsc::UnboundedSender<Message>>,
     requests: HashMap<String, u64>,
+    /// Whether the daemon names the subscription of every event.
+    owned_subscriptions: bool,
+    subscriptions: HashMap<String, u64>,
+    /// Events of subscriptions no response has named yet, oldest first.
+    unclaimed: VecDeque<(String, Message)>,
+    /// Handles that asked for the binary frames of terminals and of diffs. Those name a slot
+    /// of the session, and each handle knows its own.
+    terminals: HashSet<u64>,
+    diffs: HashSet<u64>,
     close_frame_reason: Option<&'static str>,
 }
 
+impl StateInner {
+    fn send_to(&self, handle_id: u64, message: Message) {
+        if let Some(sender) = self.handles.get(&handle_id) {
+            let _ = sender.send(message);
+        }
+    }
+
+    fn send_to_all(&self, handles: &HashSet<u64>, message: &Message) {
+        for id in handles {
+            self.send_to(*id, message.clone());
+        }
+    }
+
+    fn broadcast(&self, message: Message) {
+        for sender in self.handles.values() {
+            let _ = sender.send(message.clone());
+        }
+    }
+
+    /// Gives a subscription to a handle, after the events that came before its name did.
+    fn claim(&mut self, subscription_id: String, handle_id: u64) {
+        for (id, message) in std::mem::take(&mut self.unclaimed) {
+            if id == subscription_id {
+                self.send_to(handle_id, message);
+            } else {
+                self.unclaimed.push_back((id, message));
+            }
+        }
+        self.subscriptions.insert(subscription_id, handle_id);
+    }
+
+    fn send_event(&mut self, subscription_id: &str, message: Message) {
+        if let Some(owner) = self.subscriptions.get(subscription_id) {
+            self.send_to(*owner, message);
+        } else if self.owned_subscriptions {
+            if self.unclaimed.len() == MAX_UNCLAIMED_EVENTS {
+                self.unclaimed.pop_front();
+            }
+            self.unclaimed
+                .push_back((subscription_id.to_owned(), message));
+        } else {
+            self.broadcast(message);
+        }
+    }
+}
+
 impl SharedState {
-    fn new(stop_tx: watch::Sender<bool>) -> Self {
+    fn new(stop_tx: watch::Sender<bool>, server_info: ServerInfoStatusPayload) -> Self {
         Self {
             inner: Mutex::new(StateInner {
                 closed: false,
                 next_id: 0,
                 handles: HashMap::new(),
                 requests: HashMap::new(),
+                owned_subscriptions: server_owns_subscriptions(&server_info),
+                subscriptions: HashMap::new(),
+                unclaimed: VecDeque::new(),
+                terminals: HashSet::new(),
+                diffs: HashSet::new(),
                 close_frame_reason: None,
             }),
+            server_info: Mutex::new(server_info),
             stop_tx,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, StateInner> {
         self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn server_info(&self) -> std::sync::MutexGuard<'_, ServerInfoStatusPayload> {
+        self.server_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -100,10 +183,32 @@ impl SharedState {
         Some(id)
     }
 
-    fn remove_handle(&self, handle_id: u64) {
+    /// Returns the subscriptions the daemon still serves for the handle.
+    fn remove_handle(&self, handle_id: u64) -> Vec<String> {
         let mut inner = self.lock();
         inner.handles.remove(&handle_id);
         inner.requests.retain(|_, owner| *owner != handle_id);
+        inner.terminals.remove(&handle_id);
+        inner.diffs.remove(&handle_id);
+        let subscriptions: Vec<String> = inner
+            .subscriptions
+            .extract_if(|_, owner| *owner == handle_id)
+            .map(|(id, _)| id)
+            .collect();
+        if inner.owned_subscriptions {
+            subscriptions
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Has the handle receive the binary frames its request leads to.
+    fn expect_frames(&self, message_type: &str, handle_id: u64) {
+        match message_type {
+            "subscribe_terminal_request" => self.lock().terminals.insert(handle_id),
+            "diff.subscribe.request" => self.lock().diffs.insert(handle_id),
+            _ => false,
+        };
     }
 
     fn register_request(&self, request_id: &str, handle_id: u64) -> bool {
@@ -115,26 +220,13 @@ impl SharedState {
         true
     }
 
-    fn remove_request(&self, request_id: &str) {
-        self.lock().requests.remove(request_id);
-    }
-
+    #[cfg(test)]
     fn request_owner(&self, request_id: &str) -> Option<u64> {
         self.lock().requests.get(request_id).copied()
     }
 
-    fn send_to(&self, handle_id: u64, message: Message) {
-        let sender = self.lock().handles.get(&handle_id).cloned();
-        if let Some(sender) = sender {
-            let _ = sender.send(message);
-        }
-    }
-
     fn broadcast(&self, message: Message) {
-        let senders: Vec<_> = self.lock().handles.values().cloned().collect();
-        for sender in senders {
-            let _ = sender.send(message.clone());
-        }
+        self.lock().broadcast(message);
     }
 
     fn close(&self, reason: Option<&'static str>) {
@@ -149,6 +241,8 @@ impl SharedState {
                 }
                 inner.handles.clear();
                 inner.requests.clear();
+                inner.subscriptions.clear();
+                inner.unclaimed.clear();
                 true
             }
         };
@@ -184,10 +278,11 @@ impl SharedHandle {
         if self.closed || self.inner.state.is_closed() {
             return Err(ClientError::closed("daemon connection is already closed"));
         }
-        if let Some(request_id) = outgoing_request_id(&message)
-            && !self.inner.state.register_request(&request_id, id)
-        {
-            return Err(ClientError::closed("daemon connection is already closed"));
+        if let Some(request) = outgoing_request(&message) {
+            if !self.inner.state.register_request(&request.id, id) {
+                return Err(ClientError::closed("daemon connection is already closed"));
+            }
+            self.inner.state.expect_frames(&request.message_type, id);
         }
         let (reply, reply_rx) = oneshot::channel();
         if self
@@ -229,7 +324,9 @@ impl SharedHandle {
         self.closed = true;
         self.receiver.take();
         if let Some(id) = self.id.take() {
-            self.inner.state.remove_handle(id);
+            for subscription_id in self.inner.state.remove_handle(id) {
+                release(&self.inner.writer_tx, &subscription_id);
+            }
         }
     }
 }
@@ -271,11 +368,10 @@ impl DaemonClient {
         let warning_sink = self.warning_sink.clone();
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let state = Arc::new(SharedState::new(stop_tx));
+        let state = Arc::new(SharedState::new(stop_tx, server_info));
         let inner = Arc::new(SharedInner {
-            writer_tx,
+            writer_tx: writer_tx.clone(),
             state: state.clone(),
-            server_info,
             request_timeout,
             warning_sink,
         });
@@ -287,7 +383,14 @@ impl DaemonClient {
             state.clone(),
             stop_rx.clone(),
         ));
-        tokio::spawn(reader_task(reader, decoder, route_reader, state, stop_rx));
+        tokio::spawn(reader_task(
+            reader,
+            decoder,
+            route_reader,
+            writer_tx,
+            state,
+            stop_rx,
+        ));
         Ok(SharedDaemonConnection { inner })
     }
 }
@@ -307,7 +410,7 @@ impl SharedDaemonConnection {
             plugin_sequence: 0,
             pending_events: Default::default(),
             diff_streams: Default::default(),
-            server_info: self.inner.server_info.clone(),
+            server_info: self.server_info(),
             request_timeout: self.inner.request_timeout,
             unrecognized_frames: 0,
             terminal_frames: None,
@@ -326,8 +429,29 @@ impl SharedDaemonConnection {
         self.inner.state.is_closed()
     }
 
-    pub fn server_info(&self) -> &ServerInfoStatusPayload {
-        &self.inner.server_info
+    /// What the daemon last said about itself. A handle keeps what was known when it was made.
+    pub fn server_info(&self) -> ServerInfoStatusPayload {
+        self.inner.state.server_info().clone()
+    }
+
+    /// Notes a change the daemon does not announce to the session that made it.
+    pub fn update_server_info(&self, change: impl FnOnce(&mut ServerInfoStatusPayload)) {
+        change(&mut self.inner.state.server_info());
+    }
+
+    /// Has a modern daemon announce changes of [`Self::server_info`]. A legacy one does unasked.
+    pub fn follow_server_info(&self) {
+        let request_id = new_request_id();
+        {
+            let mut inner = self.inner.state.lock();
+            if inner.closed || !inner.owned_subscriptions {
+                return;
+            }
+            inner.requests.insert(request_id.clone(), CONNECTION);
+        }
+        let events = vec![SessionEventSubscription::StatusServerInfo];
+        let request = events_subscription_request(&request_id, events, None);
+        send_unanswered(&self.inner.writer_tx, request);
     }
 
     /// Number of live client views handed out by [`Self::client`].
@@ -339,6 +463,23 @@ impl SharedDaemonConnection {
 struct WriteCommand {
     message: LogicalMessage,
     reply: oneshot::Sender<Result<(), ClientError>>,
+}
+
+/// Queues a request whose outcome nobody waits for.
+fn send_unanswered(
+    writer: &mpsc::UnboundedSender<WriteCommand>,
+    message: paseo_protocol::SessionInboundMessage,
+) {
+    if let Ok(text) = encode_ws_inbound(&WSInboundMessage::Session { message }) {
+        let (reply, _) = oneshot::channel();
+        let message = LogicalMessage::Text(text);
+        let _ = writer.send(WriteCommand { message, reply });
+    }
+}
+
+fn release(writer: &mpsc::UnboundedSender<WriteCommand>, subscription_id: &str) {
+    let request = subscription_release_request(&new_request_id(), subscription_id);
+    send_unanswered(writer, request);
 }
 
 enum WriteError {
@@ -384,7 +525,6 @@ async fn writer_task(
     let route_id = route.map(RouteWriter::into_id);
     match reason {
         Some(reason) => {
-            use tokio_tungstenite::tungstenite::protocol::CloseFrame;
             let close = CloseFrame {
                 code: 4003.into(),
                 reason: reason.into(),
@@ -433,6 +573,7 @@ async fn reader_task(
     mut reader: DaemonReader,
     mut decoder: FrameDecoder,
     mut route: Option<RouteReader>,
+    writer: mpsc::UnboundedSender<WriteCommand>,
     state: Arc<SharedState>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -473,7 +614,14 @@ async fn reader_task(
             match route.extract(message) {
                 Ok(Some(inner)) => decoded = route.decoder.push(inner),
                 Ok(None) => continue,
-                Err(_) => {
+                Err(error) => {
+                    // Every handle reports why the route ended.
+                    if let ClientError::Closed { message } = error {
+                        state.broadcast(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: message.into(),
+                        })));
+                    }
                     state.close(None);
                     break;
                 }
@@ -481,7 +629,11 @@ async fn reader_task(
         }
         match decoded {
             Ok(None) => continue,
-            Ok(Some(LogicalMessage::Text(text))) => route_text(&state, text),
+            Ok(Some(LogicalMessage::Text(text))) => {
+                if let Some(subscription_id) = route_text(&state, text) {
+                    release(&writer, &subscription_id);
+                }
+            }
             Ok(Some(LogicalMessage::Binary(bytes))) => route_binary(&state, bytes),
             Err(_) => {
                 state.close(Some("Invalid frame transport"));
@@ -491,44 +643,122 @@ async fn reader_task(
     }
 }
 
-fn route_text(state: &SharedState, text: String) {
-    if let Some(incoming) = inspect_incoming_text(&text) {
-        if incoming.broadcast {
-            state.remove_request(&incoming.request_id);
-            state.broadcast(Message::text(text));
-            return;
+/// Hands a message to whom it concerns. Returns a subscription whose handle is already gone,
+/// for the caller to release.
+fn route_text(state: &SharedState, text: String) -> Option<String> {
+    let Some(incoming) = inspect_incoming_text(&text) else {
+        state.broadcast(Message::text(text));
+        return None;
+    };
+    if let Some(info) = incoming.server_info {
+        let mut current = state.server_info();
+        if current.server_id == info.server_id {
+            *current = info;
         }
-        if let Some(owner) = state.request_owner(&incoming.request_id) {
-            if incoming.final_response {
-                state.remove_request(&incoming.request_id);
+    }
+    let message = Message::text(text);
+    let mut inner = state.lock();
+    let request_id = incoming.request_id.as_deref();
+    let requester = request_id.and_then(|id| inner.requests.get(id).copied());
+    if incoming.is_response
+        && let Some(request_id) = request_id
+    {
+        inner.requests.remove(request_id);
+        let subscription_id = incoming.subscription_id;
+        if incoming.is_release {
+            if let Some(id) = &subscription_id {
+                inner.subscriptions.remove(id);
             }
-            state.send_to(owner, Message::text(text));
-            return;
+        } else if let Some(id) = subscription_id {
+            match requester {
+                Some(owner) => inner.claim(id, owner),
+                None => return inner.owned_subscriptions.then_some(id),
+            }
         }
         // A response whose request was never tracked here, timed out, or whose
         // handle is gone belongs to nobody; broadcasting it would hand one
         // handle's `rpc_error` or response to unrelated request loops.
-        if incoming.is_response {
-            return;
+        if let Some(owner) = requester {
+            inner.send_to(owner, message);
         }
+        return None;
     }
-    state.broadcast(Message::text(text));
+    if let Some(id) = incoming.subscription_id {
+        // The first `terminals_changed` answers the request that subscribed to it.
+        if let (Some(request_id), Some(owner)) = (request_id, requester)
+            && !inner.subscriptions.contains_key(&id)
+            && !incoming.is_permission_resolution
+        {
+            inner.requests.remove(request_id);
+            inner.claim(id, owner);
+            inner.send_to(owner, message);
+        } else {
+            inner.send_event(&id, message);
+        }
+        return None;
+    }
+    if incoming.is_permission_resolution {
+        // It is an event that also resolves a request.
+        if let Some(request_id) = request_id {
+            inner.requests.remove(request_id);
+        }
+        inner.broadcast(message);
+    } else if let Some(owner) = requester {
+        inner.send_to(owner, message);
+    } else {
+        inner.broadcast(message);
+    }
+    None
 }
 
 fn route_binary(state: &SharedState, bytes: Vec<u8>) {
-    if let Some((request_id, final_frame)) = binary_route_info(&bytes)
-        && let Some(owner) = state.request_owner(&request_id)
+    let mut inner = state.lock();
+    if bytes
+        .first()
+        .is_some_and(|&opcode| FileTransferOpcode::from_byte(opcode).is_some())
+        && let Some(frame) = decode_file_transfer_frame(&bytes)
     {
-        if final_frame {
-            state.remove_request(&request_id);
+        let request_id = frame.request_id();
+        let owner = inner.requests.get(request_id).copied();
+        if matches!(frame, FileTransferFrame::End { .. }) {
+            inner.requests.remove(request_id);
         }
-        state.send_to(owner, Message::binary(bytes));
+        if let Some(owner) = owner {
+            inner.send_to(owner, Message::binary(bytes));
+        }
         return;
     }
-    state.broadcast(Message::binary(bytes));
+    match decode_plugin_frame(&bytes) {
+        Ok(PluginFrame::Output { request_id, .. }) => {
+            if let Some(owner) = inner.requests.remove(request_id) {
+                inner.send_to(owner, Message::binary(bytes));
+            }
+            return;
+        }
+        Ok(PluginFrame::Event {
+            subscription_id, ..
+        }) => {
+            let subscription_id = subscription_id.to_owned();
+            inner.send_event(&subscription_id, Message::binary(bytes));
+            return;
+        }
+        _ => {}
+    }
+    if decode_terminal_stream_frame(&bytes).is_some() {
+        inner.send_to_all(&inner.terminals, &Message::binary(bytes));
+    } else if diff_frame_slot(&bytes).is_some() {
+        inner.send_to_all(&inner.diffs, &Message::binary(bytes));
+    } else {
+        inner.broadcast(Message::binary(bytes));
+    }
 }
 
-fn outgoing_request_id(message: &LogicalMessage) -> Option<String> {
+struct OutgoingRequest {
+    id: String,
+    message_type: String,
+}
+
+fn outgoing_request(message: &LogicalMessage) -> Option<OutgoingRequest> {
     let LogicalMessage::Text(text) = message else {
         return None;
     };
@@ -549,17 +779,22 @@ fn outgoing_request_id(message: &LogicalMessage) -> Option<String> {
         .and_then(|payload| payload.get("requestId"))
         .or_else(|| message.get("requestId"))
         .and_then(Value::as_str)?;
-    Some(request_id.to_owned())
+    Some(OutgoingRequest {
+        id: request_id.to_owned(),
+        message_type: message_type.to_owned(),
+    })
 }
 
 struct IncomingText {
-    request_id: String,
+    request_id: Option<String>,
+    /// The subscription an event belongs to, or the one a response names.
+    subscription_id: Option<String>,
     /// Response-shaped (`*_response` or `rpc_error`); unowned ones are dropped.
     is_response: bool,
-    /// Finishes the tracked request for this id.
-    final_response: bool,
-    /// Delivered to every handle (it is an event that also resolves a request).
-    broadcast: bool,
+    /// Answers `subscription.release.request`.
+    is_release: bool,
+    is_permission_resolution: bool,
+    server_info: Option<ServerInfoStatusPayload>,
 }
 
 fn inspect_incoming_text(text: &str) -> Option<IncomingText> {
@@ -569,33 +804,24 @@ fn inspect_incoming_text(text: &str) -> Option<IncomingText> {
     }
     let message = value.get("message")?;
     let message_type = message.get("type").and_then(Value::as_str)?;
-    let request_id = message
-        .get("payload")
-        .and_then(|payload| payload.get("requestId"))
-        .and_then(Value::as_str)?;
-    let is_response = is_response_message_type(message_type);
-    let permission_resolved = message_type == "agent_permission_resolved";
+    let payload = message.get("payload");
+    let field = |name| payload.and_then(|payload| payload.get(name)?.as_str());
+    let request_id = field("requestId").map(str::to_owned);
+    // An event without a payload carries it itself (upstream `withSubscriptionId`).
+    let subscription_id = field("subscriptionId")
+        .or_else(|| message.get("subscriptionId")?.as_str())
+        .map(str::to_owned);
+    let server_info = payload
+        .filter(|_| message_type == "status" && field("status") == Some("server_info"))
+        .and_then(|payload| serde_json::from_value(payload.clone()).ok());
     Some(IncomingText {
-        request_id: request_id.to_owned(),
-        is_response,
-        final_response: is_response || permission_resolved,
-        broadcast: permission_resolved,
+        is_response: request_id.is_some() && is_response_message_type(message_type),
+        request_id,
+        subscription_id,
+        is_release: message_type == "subscription.release.response",
+        is_permission_resolution: message_type == "agent_permission_resolved",
+        server_info,
     })
-}
-
-fn binary_route_info(bytes: &[u8]) -> Option<(String, bool)> {
-    if bytes
-        .first()
-        .is_some_and(|&opcode| FileTransferOpcode::from_byte(opcode).is_some())
-    {
-        let frame = decode_file_transfer_frame(bytes)?;
-        let final_frame = matches!(frame, FileTransferFrame::End { .. });
-        return Some((frame.request_id().to_owned(), final_frame));
-    }
-    match decode_plugin_frame(bytes) {
-        Ok(PluginFrame::Output { request_id, .. }) => Some((request_id.to_owned(), true)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -611,6 +837,18 @@ mod tests {
 
     fn identity() -> ClientIdentity {
         ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id")
+    }
+
+    fn server_info(owned: bool) -> ServerInfoStatusPayload {
+        serde_json::from_value(serde_json::json!({
+            "status": "server_info", "serverId": "srv_1", "hostname": "host", "version": "0.20.0",
+            "features": { "ownedSubscriptions": owned },
+        }))
+        .unwrap()
+    }
+
+    fn request_id(message: &LogicalMessage) -> Option<String> {
+        outgoing_request(message).map(|request| request.id)
     }
 
     fn ping_request(request_id: &str) -> SessionInboundMessage {
@@ -812,7 +1050,7 @@ mod tests {
             })
             .to_string(),
         );
-        assert_eq!(outgoing_request_id(&permission).as_deref(), Some("perm-1"));
+        assert_eq!(request_id(&permission).as_deref(), Some("perm-1"));
         let response = LogicalMessage::Text(
             serde_json::json!({
                 "type": "session",
@@ -823,13 +1061,13 @@ mod tests {
             })
             .to_string(),
         );
-        assert_eq!(outgoing_request_id(&response), None);
+        assert_eq!(request_id(&response), None);
     }
 
     #[test]
     fn agent_permission_resolved_clears_the_tracked_request() {
         let (stop_tx, _stop_rx) = watch::channel(false);
-        let state = SharedState::new(stop_tx);
+        let state = SharedState::new(stop_tx, server_info(false));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle_id = state.register_handle(tx).expect("register handle");
         assert!(state.register_request("perm-2", handle_id));
@@ -853,7 +1091,7 @@ mod tests {
     #[test]
     fn agent_permission_resolved_is_broadcast_to_every_handle() {
         let (stop_tx, _stop_rx) = watch::channel(false);
-        let state = SharedState::new(stop_tx);
+        let state = SharedState::new(stop_tx, server_info(false));
         let (tx_a, mut rx_a) = mpsc::unbounded_channel();
         let (tx_b, mut rx_b) = mpsc::unbounded_channel();
         let handle_a = state.register_handle(tx_a).expect("register handle A");
@@ -877,6 +1115,171 @@ mod tests {
         assert_eq!(state.request_owner("perm-3"), None);
     }
 
+    fn session_frame(message: Value) -> String {
+        serde_json::json!({ "type": "session", "message": message }).to_string()
+    }
+
+    fn subscribed_frame(request_id: &str, subscription_id: &str) -> String {
+        session_frame(serde_json::json!({
+            "type": "session.events.set_subscription.response",
+            "payload": { "requestId": request_id, "subscriptionId": subscription_id },
+        }))
+    }
+
+    fn event_frame(subscription_id: &str, id: &str) -> String {
+        session_frame(serde_json::json!({
+            "type": "activity_log",
+            "payload": { "id": id, "subscriptionId": subscription_id },
+        }))
+    }
+
+    fn received(rx: &mut mpsc::UnboundedReceiver<Message>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|message| message.into_text().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn events_reach_only_the_handle_that_subscribed() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx, server_info(true));
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let handle_a = state.register_handle(tx_a).expect("register handle A");
+        let handle_b = state.register_handle(tx_b).expect("register handle B");
+        assert!(state.register_request("req-a", handle_a));
+        assert!(state.register_request("req-b", handle_b));
+        // An event can overtake the response that names its subscription.
+        let frames = [
+            event_frame("sub-a", "early"),
+            subscribed_frame("req-b", "sub-b"),
+            subscribed_frame("req-a", "sub-a"),
+            event_frame("sub-b", "b"),
+            event_frame("sub-a", "a"),
+        ];
+        for frame in &frames {
+            assert_eq!(route_text(&state, frame.clone()), None);
+        }
+        let [early, response_b, response_a, b, a] = frames;
+        assert_eq!(received(&mut rx_a), [early, response_a, a]);
+        assert_eq!(received(&mut rx_b), [response_b, b]);
+    }
+
+    #[test]
+    fn a_removed_handle_leaves_its_subscriptions_to_release() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx, server_info(true));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handle = state.register_handle(tx).expect("register handle");
+        for id in ["req-1", "req-2", "req-3"] {
+            assert!(state.register_request(id, handle));
+        }
+        route_text(&state, subscribed_frame("req-1", "sub-1"));
+        route_text(&state, subscribed_frame("req-2", "sub-2"));
+        assert!(state.register_request("release-2", handle));
+        let released = serde_json::json!({
+            "type": "subscription.release.response",
+            "payload": { "requestId": "release-2", "subscriptionId": "sub-2" },
+        });
+        assert_eq!(route_text(&state, session_frame(released)), None);
+        assert_eq!(state.remove_handle(handle), ["sub-1"]);
+        // The daemon accepted this one after its handle was gone.
+        assert_eq!(
+            route_text(&state, subscribed_frame("req-3", "sub-3")).as_deref(),
+            Some("sub-3")
+        );
+    }
+
+    #[test]
+    fn stream_frames_reach_only_the_handles_that_asked_for_them() {
+        use paseo_protocol::binary_frames::{TerminalStreamOpcode, encode_terminal_stream_frame};
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx, server_info(true));
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let handle_a = state.register_handle(tx_a).expect("register handle A");
+        let _handle_b = state.register_handle(tx_b).expect("register handle B");
+        state.expect_frames("subscribe_terminal_request", handle_a);
+        let frame = encode_terminal_stream_frame(TerminalStreamOpcode::Output, 1, b"$ ");
+        route_binary(&state, frame.clone());
+        assert_eq!(rx_a.try_recv(), Ok(Message::binary(frame)));
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_announced_server_info_replaces_the_one_of_the_handshake() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx, server_info(true));
+        for (server_id, configured) in [("srv_1", true), ("other", false)] {
+            let announced = serde_json::json!({
+                "type": "status",
+                "payload": {
+                    "status": "server_info", "serverId": server_id, "hostname": "host",
+                    "version": "0.20.0", "passwordConfigured": configured,
+                    "subscriptionId": "sub-info",
+                },
+            });
+            route_text(&state, session_frame(announced));
+            assert_eq!(state.server_info().password_configured, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_handle_releases_its_subscriptions_and_keeps_the_connection() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("websocket handshake");
+            socket.next().await.expect("hello").expect("hello frame");
+            let info = session_frame(serde_json::json!({
+                "type": "status", "payload": server_info(true),
+            }));
+            socket.send(Message::text(info)).await.expect("server info");
+            let mut requests = Vec::new();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                let message = &request["message"];
+                let id = message["requestId"].as_str().unwrap();
+                let reply = match message["type"].as_str().unwrap() {
+                    "session.events.set_subscription.request" => subscribed_frame(id, "sub-1"),
+                    "ping" => pong_frame(id),
+                    _ => session_frame(serde_json::json!({
+                        "type": "subscription.release.response",
+                        "payload": { "requestId": id, "subscriptionId": message["subscriptionId"] },
+                    })),
+                };
+                requests.push(message.clone());
+                socket.send(Message::text(reply)).await.expect("reply");
+            }
+            requests
+        });
+        let client = DaemonClient::connect(&listen, home.path(), TEST_TIMEOUT, &identity())
+            .await
+            .expect("connect");
+        let shared = client.into_shared().expect("shared");
+        let mut watching = shared.client();
+        let mut other = shared.client();
+        watching
+            .observe_events(&[SessionEventSubscription::ActivityLog], None)
+            .await
+            .expect("subscribe");
+        drop(watching);
+        other
+            .request(ping_request("req-a"), "req-a")
+            .await
+            .expect("the connection stays open");
+        drop(other);
+        drop(shared);
+        let requests = server.await.expect("fake daemon task");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[1]["type"], "subscription.release.request");
+        assert_eq!(requests[1]["subscriptionId"], "sub-1");
+    }
+
     #[test]
     fn empty_request_id_is_tracked_like_any_other() {
         let request = LogicalMessage::Text(
@@ -889,10 +1292,10 @@ mod tests {
             })
             .to_string(),
         );
-        assert_eq!(outgoing_request_id(&request).as_deref(), Some(""));
+        assert_eq!(request_id(&request).as_deref(), Some(""));
 
         let (stop_tx, _stop_rx) = watch::channel(false);
-        let state = SharedState::new(stop_tx);
+        let state = SharedState::new(stop_tx, server_info(false));
         let (tx_a, mut rx_a) = mpsc::unbounded_channel();
         let (tx_b, mut rx_b) = mpsc::unbounded_channel();
         let handle_a = state.register_handle(tx_a).expect("register handle A");
