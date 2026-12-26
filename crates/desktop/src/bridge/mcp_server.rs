@@ -145,7 +145,7 @@ async fn watch(
     server_id: &str,
 ) {
     loop {
-        if let Ok(mut client) = host_dedicated_client(connector, server_id).await {
+        if let Ok(mut client) = host_live_client(connector, server_id).await {
             let (found, follow) = Follow::new(&client);
             emit(events, waker, found);
             let Some(follow) = follow else {

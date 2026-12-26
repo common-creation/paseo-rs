@@ -286,7 +286,7 @@ pub(super) async fn watch(
     server_id: String,
 ) {
     let publish = |part| emit(events, waker, event(&server_id, part));
-    let mut client = match host_dedicated_client(connector, &server_id).await {
+    let mut client = match host_live_client(connector, &server_id).await {
         Ok(client) => client,
         Err(message) => {
             let last = failed(events, waker, server_id.clone(), message);
@@ -503,8 +503,9 @@ async fn write_password(
             )
         })
         .map_err(|e| connected_host_error(connector.lang.get(), e));
-    // The connection only knew at its start whether there is a password.
-    client.retire();
+    if let Ok((configured, _)) = &result {
+        client.password_changed(*configured);
+    }
     sync_password(
         &connector.identity,
         &connector.manager_id,

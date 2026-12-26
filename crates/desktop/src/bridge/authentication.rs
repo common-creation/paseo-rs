@@ -126,7 +126,7 @@ impl Session {
         loop {
             let connector = self.connector.clone();
             let server_id = self.server_id.clone();
-            let connecting = host_dedicated_client(&connector, &server_id);
+            let connecting = host_live_client(&connector, &server_id);
             let Some(client) = self.unless_closed(&mut asks, connecting).await else {
                 return;
             };

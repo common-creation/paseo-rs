@@ -59,10 +59,10 @@ enum PoolEntry<C> {
     },
     /// A connection attempt in progress; later callers wait on its result
     /// instead of opening another route.
-    Connecting {
-        result: tokio::sync::watch::Receiver<Option<Result<C, String>>>,
-    },
+    Connecting { result: Attempt<C> },
 }
+
+type Attempt<C> = tokio::sync::watch::Receiver<Option<Result<C, ClientError>>>;
 
 /// A shared connection that can hand out independent client handles.
 trait PooledConnection: Clone {
@@ -90,6 +90,9 @@ impl PooledConnection for paseo_client::SharedDaemonConnection {
 
 /// One multiplexed routed connection per host server id. Handles borrow the
 /// connection; the connection is reused until it closes or stays idle.
+///
+/// Upstream's app has one client per host. Whatever this window asks of a connected host shares
+/// one route to it too, because the host lists every route as a session of its own.
 #[derive(Clone)]
 pub(super) struct HostClientPool {
     entries: Arc<Mutex<HashMap<String, PoolEntry<paseo_client::SharedDaemonConnection>>>>,
@@ -162,10 +165,10 @@ fn prune_entries<C: PooledConnection>(
 
 enum AcquireStep<C: PooledConnection> {
     Client(C::Client),
-    Wait(tokio::sync::watch::Receiver<Option<Result<C, String>>>),
+    Wait(Attempt<C>),
     Lead {
-        wait: tokio::sync::watch::Receiver<Option<Result<C, String>>>,
-        tx: tokio::sync::watch::Sender<Option<Result<C, String>>>,
+        wait: Attempt<C>,
+        tx: tokio::sync::watch::Sender<Option<Result<C, ClientError>>>,
         stale: Option<PoolEntry<C>>,
     },
 }
@@ -178,17 +181,21 @@ async fn acquire<C, Fut>(
     entries: &Arc<Mutex<HashMap<String, PoolEntry<C>>>>,
     server_id: &str,
     connect: Fut,
-) -> Result<C::Client, String>
+) -> Result<C::Client, ClientError>
 where
     C: PooledConnection + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<C, String>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<C, ClientError>> + Send + 'static,
 {
     let step = {
         let mut map = entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match map.get(server_id) {
-            Some(PoolEntry::Connected { connection, .. }) if !connection.is_closed() => {
+        match map.get_mut(server_id) {
+            Some(PoolEntry::Connected {
+                connection,
+                last_used,
+            }) if !connection.is_closed() => {
+                *last_used = time::Instant::now();
                 AcquireStep::Client(connection.open_client())
             }
             Some(PoolEntry::Connecting { result }) => AcquireStep::Wait(result.clone()),
@@ -223,8 +230,8 @@ where
 }
 
 async fn wait_for_connection<C: PooledConnection>(
-    wait: &mut tokio::sync::watch::Receiver<Option<Result<C, String>>>,
-) -> Result<C::Client, String> {
+    wait: &mut Attempt<C>,
+) -> Result<C::Client, ClientError> {
     loop {
         if let Some(result) = wait.borrow_and_update().clone() {
             return match result {
@@ -233,7 +240,9 @@ async fn wait_for_connection<C: PooledConnection>(
             };
         }
         if wait.changed().await.is_err() {
-            return Err("ホストへの接続が中断されました".to_owned());
+            return Err(ClientError::Closed {
+                message: "ホストへの接続が中断されました".to_owned(),
+            });
         }
     }
 }
@@ -242,10 +251,10 @@ fn spawn_connection<C, Fut>(
     entries: Arc<Mutex<HashMap<String, PoolEntry<C>>>>,
     server_id: String,
     connect: Fut,
-    tx: tokio::sync::watch::Sender<Option<Result<C, String>>>,
+    tx: tokio::sync::watch::Sender<Option<Result<C, ClientError>>>,
 ) where
     C: PooledConnection + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<C, String>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<C, ClientError>> + Send + 'static,
 {
     tokio::spawn(async move {
         let outcome = connect.await;
@@ -306,13 +315,17 @@ impl HostClientLease {
             .expect("host client lease holds a connection")
     }
 
-    /// Has the next use connect anew, which reads what the host says about itself again.
-    pub(super) fn retire(&mut self) {
-        if let (Some(pool), Some(server_id)) = (&self.pool, &self.server_id) {
-            pool.entries
+    /// Has later uses know the password this one changed, which the host does not announce to
+    /// the session that changed it.
+    pub(super) fn password_changed(&self, configured: bool) {
+        if let (Some(pool), Some(server_id)) = (&self.pool, &self.server_id)
+            && let Some(PoolEntry::Connected { connection, .. }) = pool
+                .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(server_id);
+                .get(server_id)
+        {
+            connection.update_server_info(|info| info.password_configured = Some(configured));
         }
     }
 
@@ -372,6 +385,32 @@ impl Drop for HostClientLease {
     }
 }
 
+impl HostClientPool {
+    /// An independent client on the one connection to a host. What it subscribes to is its own,
+    /// and ends with it.
+    pub(super) async fn client(
+        &self,
+        endpoint: &str,
+        home: &Path,
+        timeout: Duration,
+        identity: ClientIdentity,
+        server_id: &str,
+    ) -> Result<DaemonClient, ClientError> {
+        let endpoint = endpoint.to_owned();
+        let home = home.to_owned();
+        let target = server_id.to_owned();
+        acquire(&self.entries, server_id, async move {
+            let connection =
+                DaemonClient::connect_routed(&endpoint, &home, timeout, &identity, &target)
+                    .await?
+                    .into_shared()?;
+            connection.follow_server_info();
+            Ok(connection)
+        })
+        .await
+    }
+}
+
 pub(super) async fn host_client(
     connector: &ComposerConnector,
     server_id: &str,
@@ -381,21 +420,10 @@ pub(super) async fn host_client(
             .await
             .map(HostClientLease::unpooled);
     }
-    let endpoint = connector.endpoint.clone();
-    let home = connector.home.clone();
-    let timeout = connector.timeout;
-    let identity = connector.identity.snapshot();
-    let lang = connector.lang.get();
-    let target = server_id.to_owned();
-    let client = acquire(&connector.host_clients.entries, server_id, async move {
-        let client = DaemonClient::connect_routed(&endpoint, &home, timeout, &identity, &target)
-            .await
-            .map_err(|e| connected_host_error(lang, e))?;
-        client
-            .into_shared()
-            .map_err(|e| connected_host_error(lang, e))
-    })
-    .await?;
+    let client = connector
+        .connect_host(Some(server_id))
+        .await
+        .map_err(|e| connected_host_error(connector.lang.get(), e))?;
     Ok(HostClientLease::pooled(
         client,
         &connector.host_clients,
@@ -403,24 +431,19 @@ pub(super) async fn host_client(
     ))
 }
 
-/// A routed connection that stays outside the idle pool: live subscriptions and heartbeat
-/// sessions subscribe and read pushes for as long as the view stays open.
-pub(super) async fn host_dedicated_client(
+/// A client for live subscriptions and heartbeats, which reads pushes for as long as the view
+/// stays open.
+pub(super) async fn host_live_client(
     connector: &ComposerConnector,
     server_id: &str,
 ) -> Result<DaemonClient, String> {
     if server_id == connector.manager_id {
         return manager_client(connector, server_id).await;
     }
-    DaemonClient::connect_routed(
-        &connector.endpoint,
-        &connector.home,
-        connector.timeout,
-        &connector.identity.snapshot(),
-        server_id,
-    )
-    .await
-    .map_err(|e| connected_host_error(connector.lang.get(), e))
+    connector
+        .connect_host(Some(server_id))
+        .await
+        .map_err(|e| connected_host_error(connector.lang.get(), e))
 }
 
 pub(super) async fn remote_settings(
@@ -853,7 +876,9 @@ mod tests {
         let connect = |calls: Arc<AtomicUsize>, gate: Arc<tokio::sync::Semaphore>| async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let _permit = gate.acquire().await.unwrap();
-            Err::<FakeConnection, String>("connection refused".to_owned())
+            Err::<FakeConnection, _>(ClientError::Connect {
+                message: "connection refused".to_owned(),
+            })
         };
         let releaser = tokio::spawn({
             let calls = calls.clone();
@@ -872,9 +897,12 @@ mod tests {
         );
         releaser.await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(first.unwrap_err(), "connection refused");
-        assert_eq!(second.unwrap_err(), "connection refused");
-        assert_eq!(third.unwrap_err(), "connection refused");
+        for result in [first, second, third] {
+            assert!(
+                matches!(&result, Err(ClientError::Connect { message }) if message == "connection refused"),
+                "{result:?}"
+            );
+        }
         assert!(entries.lock().unwrap().is_empty());
     }
 

@@ -3,9 +3,9 @@
 //! Two in-process daemons stand in for the local manager and a peer host. Selecting the peer
 //! replaces the session's workspace directory with the peer's; selecting the manager returns.
 
-use crate::offline_daemon;
 #[cfg(debug_assertions)]
 use crate::test_paths;
+use crate::{interop, offline_daemon};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
-use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions, ExplorerReply};
+use paseo_desktop::bridge::{
+    self, BridgeCommand, BridgeEvent, BridgeOptions, ExplorerReply, TerminalCommand, TerminalEvent,
+};
 use paseo_desktop::state::{ActiveTab, ConnectionStatus, ServerInfoRole, State, WorkspaceTab};
 use paseo_desktop::test_support as support;
 use paseo_desktop::view;
@@ -937,6 +939,100 @@ fn select_routed_peer(handle: &bridge::BridgeHandle, remote_address: &str) -> (S
         }
     }
     (manager_id, remote_id)
+}
+
+/// Upstream's app reaches a connected host over one route, which that host lists as one session.
+#[test]
+fn a_routed_host_is_reached_over_one_route() {
+    let tokio = test_tokio();
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    check_one_route(&tokio, &remote_address, remote_home.path());
+    tokio.block_on(shutdown_test_host(remote));
+}
+
+#[test]
+fn an_upstream_host_is_reached_over_one_route() {
+    if let Some((home, address, _)) = interop::upstream() {
+        check_one_route(&test_tokio(), &address, &home);
+    }
+}
+
+fn check_one_route(tokio: &tokio::runtime::Runtime, remote_address: &str, remote_home: &Path) {
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let handle = spawn_test_bridge(manager_home.path());
+    let (_, remote_id) = select_routed_peer(&handle, remote_address);
+
+    let checkout = tempfile::tempdir().expect("remote checkout");
+    let cwd = checkout.path().to_string_lossy().into_owned();
+    for command in [
+        BridgeCommand::Terminal(TerminalCommand::Watch {
+            server_id: None,
+            workspace_id: "test".into(),
+            cwd,
+        }),
+        BridgeCommand::FetchHostDevices {
+            server_id: remote_id.clone(),
+        },
+        BridgeCommand::FetchRemoteSettings {
+            server_id: remote_id.clone(),
+        },
+        BridgeCommand::FetchHostWorkspaceDirectory {
+            server_id: remote_id.clone(),
+        },
+    ] {
+        handle.commands.send(command).expect("use the routed host");
+    }
+    let (mut devices, mut settings, mut directory, mut terminals) = (false, false, false, false);
+    while !(devices && settings && directory && terminals) {
+        match handle.events.recv_timeout(WAIT).expect("routed replies") {
+            BridgeEvent::HostPasswordStatus { server_id, .. } => devices |= server_id == remote_id,
+            BridgeEvent::RemoteSettings {
+                server_id, config, ..
+            } if server_id == remote_id => {
+                config.expect("routed settings");
+                settings = true;
+            }
+            BridgeEvent::HostWorkspaceDirectory { server_id, result } if server_id == remote_id => {
+                result.expect("routed workspace directory");
+                directory = true;
+            }
+            BridgeEvent::Terminal(TerminalEvent::Listed { .. }) => terminals = true,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason }) => {
+                panic!("{reason}")
+            }
+            _ => {}
+        }
+    }
+
+    let mut admin = connect_test_cli(
+        tokio,
+        remote_address,
+        remote_home,
+        "routed-session-count-test",
+    );
+    let clients = tokio
+        .block_on(admin.list_daemon_clients(false))
+        .expect("list the routed host's clients");
+    let routed: Vec<_> = clients
+        .sessions
+        .iter()
+        .filter(|session| session.transport == paseo_protocol::DaemonSessionTransport::Via)
+        .map(|session| session.session_id.clone())
+        .collect();
+    assert_eq!(routed.len(), 1, "routed sessions: {routed:?}");
+    tokio.block_on(admin.close());
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
 }
 
 #[test]

@@ -514,8 +514,8 @@ async fn run(
     let mut kept = Kept::default();
     let mut backoff = AUXILIARY_RECONNECT_INITIAL;
     loop {
-        if let Ok(client) = host_dedicated_client(&connector, &server_id).await
-            && let Ok(control) = host_dedicated_client(&connector, &server_id).await
+        if let Ok(client) = host_live_client(&connector, &server_id).await
+            && let Ok(control) = host_live_client(&connector, &server_id).await
         {
             let since = time::Instant::now();
             let (control_commands, control_receiver) = tokio_mpsc::channel(16);

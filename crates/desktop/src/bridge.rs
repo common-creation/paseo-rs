@@ -102,8 +102,8 @@ mod schedule_host;
 mod tls_endpoints;
 pub(crate) use host_settings::{RestartEvidence, restart_complete};
 use host_settings::{
-    host_client, host_dedicated_client, manager_client, remote_settings, restart_host,
-    server_info_view, update_host,
+    host_client, host_live_client, manager_client, remote_settings, restart_host, server_info_view,
+    update_host,
 };
 pub(crate) use plugin_files::PluginFileCommand;
 pub(crate) use plugin_session::PluginSessionCommand;
@@ -5539,7 +5539,8 @@ impl ManagerIdentity {
     }
 }
 
-/// Opens the extra composer connections requests of different lanes run on.
+/// Opens the clients a session's requests and subscriptions run on. Those of a connected host
+/// share one route to it.
 #[derive(Clone)]
 struct ComposerConnector {
     lang: LangHandle,
@@ -5554,7 +5555,7 @@ struct ComposerConnector {
     timeout: Duration,
     /// Live workspace subscriptions for the other hosts' sidebar directories.
     host_directories: host_remote_data::HostDirectories,
-    /// Idle routed connections to other hosts, reused across requests (#587).
+    /// The one routed connection to each connected host, the displayed one included (#587).
     host_clients: host_settings::HostClientPool,
 }
 
@@ -5604,14 +5605,15 @@ impl ComposerConnector {
     ) -> Result<DaemonClient, paseo_client::ClientError> {
         match server_id {
             Some(host) if !host.is_empty() && host != self.manager_id => {
-                DaemonClient::connect_routed(
-                    &self.endpoint,
-                    &self.home,
-                    self.timeout,
-                    &self.identity.snapshot(),
-                    host,
-                )
-                .await
+                self.host_clients
+                    .client(
+                        &self.endpoint,
+                        &self.home,
+                        self.timeout,
+                        self.identity.snapshot(),
+                        host,
+                    )
+                    .await
             }
             _ => self.connect().await,
         }
@@ -6264,7 +6266,7 @@ struct ConnectedSession {
     control_client: DaemonClient,
     timeline_client: DaemonClient,
     /// The composer's long requests (uploads, sends, agent creation, control changes) run on
-    /// connections of their own, so an interrupt or a permission answer on the control
+    /// clients of their own, so an interrupt or a permission answer on the control
     /// connection never waits behind them (upstream's app sends them concurrently on one
     /// socket); this is the first, and [`composer_loop`] opens more as its lanes need them.
     composer_client: DaemonClient,
@@ -7319,45 +7321,24 @@ async fn establish_session(
             host = Some(requested.to_owned());
         }
     }
-    let (events_connection, control_connection, timeline_connection, composer_connection) =
-        match &host {
-            Some(host) => tokio::join!(
-                DaemonClient::connect_routed(
-                    &endpoint,
-                    &options.home,
-                    options.connect_timeout,
-                    &identity,
-                    host,
-                ),
-                DaemonClient::connect_routed(
-                    &endpoint,
-                    &options.home,
-                    options.connect_timeout,
-                    &identity,
-                    host,
-                ),
-                DaemonClient::connect_routed(
-                    &endpoint,
-                    &options.home,
-                    options.connect_timeout,
-                    &identity,
-                    host,
-                ),
-                DaemonClient::connect_routed(
-                    &endpoint,
-                    &options.home,
-                    options.connect_timeout,
-                    &identity,
-                    host,
-                ),
-            ),
-            None => tokio::join!(
-                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-                DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity),
-            ),
-        };
+    let mut composer_connector = ComposerConnector {
+        lang: lang.clone(),
+        identity: manager_identity,
+        manager_id: resolved_manager_id.unwrap_or_default(),
+        host: host.clone(),
+        plugin_host: None,
+        endpoint: endpoint.clone(),
+        home: options.home.clone(),
+        timeout: options.connect_timeout,
+        host_directories: host_remote_data::HostDirectories::new(events.clone(), waker.clone()),
+        host_clients: host_settings::host_client_pool(),
+    };
+    let (events_connection, control_connection, timeline_connection, composer_connection) = tokio::join!(
+        composer_connector.connect_displayed(),
+        composer_connector.connect_displayed(),
+        composer_connector.connect_displayed(),
+        composer_connector.connect_displayed(),
+    );
     let mut events_client = events_connection.map_err(ConnectFailure::client)?;
     let mut control_client = control_connection.map_err(ConnectFailure::client)?;
     let timeline_client = timeline_connection.map_err(ConnectFailure::client)?;
@@ -7372,30 +7353,14 @@ async fn establish_session(
         .await
         .map_err(ConnectFailure::client)?;
 
-    let manager_id = match &host {
-        Some(_) => {
-            resolved_manager_id.expect("manager id resolved before opening a routed session")
-        }
-        None => {
-            let info = events_client.server_info();
-            passwords::signed_in(&options.home, &endpoint, &identity, info);
-            info.server_id.as_str().to_owned()
-        }
-    };
+    if host.is_none() {
+        let info = events_client.server_info();
+        passwords::signed_in(&options.home, &endpoint, &identity, info);
+        composer_connector.manager_id = info.server_id.as_str().to_owned();
+    }
     directory.lang = lang.clone();
     Ok(Box::new(ConnectedSession {
-        composer_connector: ComposerConnector {
-            lang: lang.clone(),
-            identity: manager_identity,
-            manager_id,
-            host: host.clone(),
-            plugin_host: None,
-            endpoint: endpoint.clone(),
-            home: options.home.clone(),
-            timeout: options.connect_timeout,
-            host_directories: host_remote_data::HostDirectories::new(events.clone(), waker.clone()),
-            host_clients: host_settings::host_client_pool(),
-        },
+        composer_connector,
         connect_listen: ConnectListen::new(endpoint),
         local_daemon: local_daemon && host.is_none(),
         host,

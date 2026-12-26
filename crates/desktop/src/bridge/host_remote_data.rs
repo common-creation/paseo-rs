@@ -52,6 +52,7 @@ struct Route {
     endpoint: String,
     home: PathBuf,
     timeout: Duration,
+    host_clients: host_settings::HostClientPool,
 }
 
 impl Route {
@@ -63,6 +64,7 @@ impl Route {
             endpoint: connector.endpoint.clone(),
             home: connector.home.clone(),
             timeout: connector.timeout,
+            host_clients: connector.host_clients.clone(),
         }
     }
 
@@ -77,15 +79,16 @@ impl Route {
             }
             Ok(client)
         } else {
-            DaemonClient::connect_routed(
-                &self.endpoint,
-                &self.home,
-                self.timeout,
-                &identity,
-                server_id,
-            )
-            .await
-            .map_err(|error| connected_host_error(self.lang.get(), error))
+            self.host_clients
+                .client(
+                    &self.endpoint,
+                    &self.home,
+                    self.timeout,
+                    identity,
+                    server_id,
+                )
+                .await
+                .map_err(|error| connected_host_error(self.lang.get(), error))
         }
     }
 }
