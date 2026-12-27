@@ -110,6 +110,7 @@ mod tracks_tests;
 mod updates;
 mod view;
 mod vim;
+mod window_size;
 mod workspace_switcher;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -188,6 +189,10 @@ fn sans_families(windows: bool, language: Option<&str>) -> &'static str {
 
 /// Builds the application specification, including deterministic headless scenes.
 pub fn spec() -> AppSpec<State> {
+    spec_with_size(window_size::DEFAULT_SIZE)
+}
+
+fn spec_with_size(size: (f32, f32)) -> AppSpec<State> {
     AppSpec::<State> {
         scenes: scenes::SCENES,
         on_key: Some(on_key),
@@ -196,11 +201,14 @@ pub fn spec() -> AppSpec<State> {
             poll_ui(state, seconds, tx) || expired
         }),
         families: (SANS_FAMILIES, "ui-monospace"),
-        ..AppSpec::new("Paseo", (1280.0, 800.0), State::default, view)
+        ..AppSpec::new("Paseo", size, State::default, view)
     }
 }
 
 fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    if let Some(remaining) = window_size::poll(state) {
+        tx.wake_after(remaining);
+    }
     shortcuts::expire(state, seconds);
     let badges_changed = shortcuts::poll_badges(state, seconds);
     let expired = state.timeline_copy.expire(seconds);
@@ -610,7 +618,10 @@ pub fn start_with(
                 internal_link::resolve(state);
             }
         })
-        .on_close(|_, tx| tx.quit())
+        .on_close(|state, tx| {
+            window_size::flush(state);
+            tx.quit();
+        })
     };
     let app = if cfg!(debug_assertions) {
         app.args(rune_args)
@@ -622,7 +633,7 @@ pub fn start_with(
 }
 
 fn live_app() -> App<State> {
-    let mut spec = spec();
+    let mut spec = spec_with_size(window_size::restore_size());
     spec.setup = Some(live::setup);
     spec.poll = Some(|state, seconds, tx| {
         let loaded = state.projects_loaded;
@@ -644,7 +655,9 @@ fn live_app() -> App<State> {
         }
         poll_ui(state, seconds, tx) || changed
     });
-    app(spec).on_quit_cleanup(live::QUIT_DEADLINE, live::quit_cleanup)
+    app(spec)
+        .on_window_geometry(window_size::on_geometry)
+        .on_quit_cleanup(live::QUIT_DEADLINE, live::quit_cleanup)
 }
 
 fn project_window(
@@ -660,7 +673,10 @@ fn project_window(
         state.quit_guard = guard;
         state
     })
-    .on_close(live::disconnect_bridge);
+    .on_close(|state, tx| {
+        window_size::flush(state);
+        live::disconnect_bridge(state, tx);
+    });
     rune::WindowSpec::from_app(key, app)
 }
 

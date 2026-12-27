@@ -3767,13 +3767,8 @@ impl BridgeOptions {
 
 impl Default for BridgeOptions {
     fn default() -> Self {
-        let raw_home = crate::HOME_OVERRIDE
-            .get()
-            .cloned()
-            .flatten()
-            .or_else(|| std::env::var("PASEO_HOME").ok());
         Self {
-            home: resolve_home(raw_home.as_deref()),
+            home: default_home(),
             auto_start_daemon: true,
             connect_timeout: Duration::from_secs(5),
             reconnect_initial: Duration::from_millis(250),
@@ -3783,6 +3778,16 @@ impl Default for BridgeOptions {
             daemon_launcher: daemon_host::default_launcher(),
         }
     }
+}
+
+/// The Paseo home this process uses, including a `--home` override.
+pub(crate) fn default_home() -> PathBuf {
+    let raw_home = crate::HOME_OVERRIDE
+        .get()
+        .cloned()
+        .flatten()
+        .or_else(|| std::env::var("PASEO_HOME").ok());
+    resolve_home(raw_home.as_deref())
 }
 
 /// Channels returned by [`spawn`]. This is also the test constructor used by integration tests:
