@@ -2463,6 +2463,17 @@ pub(crate) fn controls_view_for_agent(state: &State, agent_id: &str) -> Option<C
     controls_view_for_owner(state, &provider_switch::agent_key(state, agent_id)?)
 }
 
+/// Controls of another host's agent from its own session. Another host has its own provider
+/// catalogue and config overlays, so neither the displayed host's catalogue nor its overlays
+/// may influence the labels.
+pub(crate) fn controls_view_for_remote_session(
+    state: &State,
+    agent: &AgentSession,
+) -> ControlsView {
+    let lang = state.settings.lang();
+    agent_controls_view(lang, agent, None, None, false)
+}
+
 fn remote_overlay_key(server_id: &str, agent_id: &str) -> String {
     format!("remote:{server_id}:{agent_id}")
 }

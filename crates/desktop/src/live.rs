@@ -997,9 +997,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 composer::finish_remote_interrupt(state, &server_id, &agent_id, result);
             }
-            BridgeEvent::AgentArchiveFinished { agent_id, error } => {
-                state.finish_child_archive(&agent_id, error.as_deref());
+            BridgeEvent::AgentArchiveFinished {
+                server_id,
+                agent_id,
+                error,
+            } => {
+                if let Some(server_id) = server_id.as_deref() {
+                    state.finish_host_child_archive(server_id, &agent_id, error.as_deref());
+                } else {
+                    state.finish_child_archive(&agent_id, error.as_deref());
+                }
                 state.finish_tab_archive(&agent_id, error);
+            }
+            BridgeEvent::HostAgentsArchiveFinished { server_id, results } => {
+                for (agent_id, error) in results {
+                    state.finish_host_child_archive(&server_id, &agent_id, error.as_deref());
+                }
             }
             BridgeEvent::WorkspaceAction(event) => {
                 crate::sidebar_rows::handle(state, event, tx);

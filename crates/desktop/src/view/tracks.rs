@@ -12,11 +12,11 @@ use super::{ScrollBarExt, action_button, composer::pill, icon_button};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::schedules::ScheduleKey;
-use crate::sidebar_model::{StatusBucket, agent_bucket, iso_millis};
+use crate::sidebar_model::{StatusBucket, agent_bucket, compact_count, iso_millis};
 use crate::state::{AgentSession, ShellMenu, State, set_open_menu};
-use crate::theme::{self, Theme, type_scale};
+use crate::theme::{self, Theme, metrics, type_scale};
 use crate::timeline::{format_duration, task_display};
-use crate::tracks::{ArchiveFinished, ChildRow};
+use crate::tracks::{ArchiveFinished, ChildMeta, ChildRow};
 
 /// The pane whose composer the pills are above.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,6 +226,144 @@ fn row_text(title: &str, facts: impl IntoIterator<Item = String>, t: &Theme) -> 
         }))
 }
 
+/// A plain-text rendering of a child's workspace facts, used to measure the panel's width.
+fn meta_summary(state: &State, meta: &ChildMeta, lang: Lang) -> String {
+    let mut parts = Vec::new();
+    if let Some(host) = &meta.host {
+        parts.push(crate::state::host_label_for(state, host));
+    }
+    if let Some(project) = &meta.project {
+        parts.push(project.clone());
+    }
+    if let Some(workspace) = &meta.workspace {
+        parts.push(workspace.clone());
+    }
+    if let Some(pull_request) = &meta.pull_request {
+        let number = pull_request
+            .number
+            .map(|number| number.to_string())
+            .unwrap_or_default();
+        parts.push(format!("{number}{}", pull_request.state.badge_suffix(lang)));
+    }
+    if let Some(checks) = meta.checks {
+        parts.push(checks.label(lang).to_owned());
+    }
+    if let Some(diff) = &meta.diff {
+        parts.push(format!(
+            "+{} -{}",
+            compact_count(diff.additions),
+            compact_count(diff.deletions)
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// Upstream `WorkspaceMetaLine` for a child running in another workspace: host, project, pull
+/// request, CI and diff, set apart by space alone.
+fn child_meta_line(state: &State, id: &str, meta: &ChildMeta, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
+    let key = |name: &str| format!("child-meta-{id}-{name}");
+    let mut items: Vec<El> = Vec::new();
+    if let Some(host) = &meta.host {
+        let host_key = key("host");
+        if let Some(badge) = crate::host_appearance::host_badge(state, host, host_key.clone(), t) {
+            items.push(badge);
+        } else {
+            let look = crate::host_appearance::host_look(state, host);
+            let label = crate::state::host_label_for(state, host);
+            items.push(
+                row()
+                    .key(host_key)
+                    .role("text")
+                    .label(label.clone())
+                    .gap(3.0)
+                    .center_y()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(look.glyph(metrics::ICON_XS, t))
+                    .child(
+                        text(label)
+                            .font(type_scale::sm())
+                            .color(t.foreground_muted)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    if let Some(project) = &meta.project {
+        items.push(super::sidebar::meta_item(
+            key("project"),
+            &icons::FOLDER,
+            t.foreground_muted,
+            project.clone(),
+            t.foreground_muted,
+        ));
+    }
+    if let Some(workspace) = &meta.workspace {
+        items.push(super::sidebar::meta_item(
+            key("workspace"),
+            &icons::FOLDER,
+            t.foreground_muted,
+            workspace.clone(),
+            t.foreground_muted,
+        ));
+    }
+    if let Some(pull_request) = &meta.pull_request {
+        items.push(super::sidebar::pr_item(state, key("pr"), pull_request, t));
+    }
+    if let Some(checks) = meta.checks {
+        let quarters = meta
+            .pull_request
+            .as_ref()
+            .map_or(0, |pull_request| pull_request.checks_quarters);
+        items.push(super::sidebar::checks_item(
+            lang,
+            key("checks"),
+            checks,
+            quarters,
+            true,
+            t,
+        ));
+    }
+    if let Some(diff) = &meta.diff {
+        items.push(
+            row()
+                .key(key("diff"))
+                .role("text")
+                .label(trf(
+                    lang,
+                    "追加 {0} 行、削除 {1} 行",
+                    &[&diff.additions.to_string(), &diff.deletions.to_string()],
+                ))
+                .h(16.0_f32.max(type_scale::sm().line_height))
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text(format!("+{}", compact_count(diff.additions)))
+                        .font(type_scale::sm())
+                        .color(t.status_success),
+                )
+                .child(
+                    text(format!("-{}", compact_count(diff.deletions)))
+                        .font(type_scale::sm())
+                        .color(t.status_danger),
+                ),
+        );
+    }
+    (!items.is_empty()).then(|| {
+        row()
+            .key(format!("child-meta-{id}"))
+            .w_full()
+            .min_w(0.0)
+            .h(16.0_f32.max(type_scale::sm().line_height))
+            .gap(8.0)
+            .center_y()
+            .children(items)
+    })
+}
+
 fn separator(t: &Theme) -> El {
     el().w_full().h(1.0).my(4.0).fill(t.border)
 }
@@ -286,7 +424,10 @@ fn subagents(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pill
     };
     pills.push(track.build(state, t, layer, || {
         let mut list = Rows::default();
-        if archive.is_some() || rows.iter().any(|row| row.finished) {
+        let archivable = rows
+            .iter()
+            .any(|row| row.finished && row.remote_host(state).is_none());
+        if archive.is_some() || archivable {
             let label = tr(lang, ARCHIVE_FINISHED);
             let status = if archive.is_some() { 88.0 } else { 0.0 };
             let element =
@@ -299,12 +440,26 @@ fn subagents(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pill
         for child in rows {
             let actions = if child.provider { 0.0 } else { 60.0 };
             let (title, facts) = (child.title.clone(), child.subtitle.clone());
-            let lines = std::iter::once(title.as_str()).chain(facts.as_deref());
+            let meta = child
+                .meta
+                .as_ref()
+                .map(|meta| meta_summary(state, meta, lang));
+            let meta_icons = child
+                .meta
+                .as_ref()
+                .map_or(0.0, |meta| meta.icon_count() as f32 * 16.0);
+            let lines = std::iter::once(title.as_str())
+                .chain(meta.as_deref())
+                .chain(facts.as_deref());
             let open = {
                 let child = child.clone();
                 move |state: &mut State| state.open_child(&child)
             };
-            list.push(child_row(state, child, open, t), lines, 22.0 + actions);
+            list.push(
+                child_row(state, child, open, t),
+                lines,
+                22.0 + actions + meta_icons,
+            );
         }
         list
     }));
@@ -347,10 +502,20 @@ pub(super) fn nested(
         }
         for child in rows {
             let (title, facts) = (child.title.clone(), child.subtitle.clone());
-            let lines = std::iter::once(title.as_str()).chain(facts.as_deref());
+            let meta = child
+                .meta
+                .as_ref()
+                .map(|meta| meta_summary(state, meta, lang));
+            let meta_icons = child
+                .meta
+                .as_ref()
+                .map_or(0.0, |meta| meta.icon_count() as f32 * 16.0);
+            let lines = std::iter::once(title.as_str())
+                .chain(meta.as_deref())
+                .chain(facts.as_deref());
             let (parent, id) = (parent.to_owned(), child.id.clone());
             let open = move |state: &mut State| state.open_nested_child(&parent, &id);
-            list.push(child_row(state, child, open, t), lines, 22.0);
+            list.push(child_row(state, child, open, t), lines, 22.0 + meta_icons);
         }
         list
     }))
@@ -403,8 +568,16 @@ fn archive_finished_row(
 fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static, t: &Theme) -> El {
     let lang = state.settings.lang();
     let id = child.id.clone();
+    let remote = child.remote_host(state).map(str::to_owned);
     let kind = if child.provider { "provider" } else { "child" };
-    let key = format!("{kind}-row-{id}");
+    let key = match &remote {
+        Some(host) => format!("{kind}-row-{host}-{id}"),
+        None => format!("{kind}-row-{id}"),
+    };
+    let meta_base = match &remote {
+        Some(host) => format!("{host}-{id}"),
+        None => id.clone(),
+    };
     let bucket = child.bucket();
     let mut glyph =
         el().size(14.0, 14.0)
@@ -427,19 +600,40 @@ fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static
         );
     }
     let title = child.title.clone();
+    let mut text_col = col().grow(1.0).shrink().min_w(0.0).child(
+        text(title.clone())
+            .truncate()
+            .font(type_scale::base())
+            .color(t.foreground),
+    );
+    if let Some(meta) = &child.meta
+        && let Some(meta_line) = child_meta_line(state, &meta_base, meta, t)
+    {
+        text_col.push_child(meta_line);
+    }
+    if let Some(facts) = &child.subtitle {
+        text_col.push_child(
+            text(facts.clone())
+                .truncate()
+                .font(type_scale::sm().features("'tnum' 1"))
+                .color(t.foreground_muted),
+        );
+    }
     let mut line = track_row()
         .key(key)
         .label(title.clone())
         .help(title.clone())
         .hover_group()
         .child(glyph)
-        .child(row_text(&title, child.subtitle.clone(), t));
+        .child(text_col);
     let provider = child.provider;
-    let error = state.track_error(&id, false).map(str::to_owned);
+    let error = state
+        .track_error_on(&id, false, child.server_id.as_deref())
+        .map(str::to_owned);
     if !provider {
         let mut actions = row().center_y().gap(4.0).group_opacity(0.0, 1.0);
         if state.tracks.features.detach {
-            let pending = state.track_pending(&id, false);
+            let pending = state.track_pending_on(&id, false, child.server_id.as_deref());
             let label = tr(
                 lang,
                 if pending {
@@ -449,6 +643,7 @@ fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static
                 },
             );
             let detach = id.clone();
+            let detach_host = child.server_id.clone();
             let button = row_action(
                 format!("detach-{id}"),
                 icons::named("unlink"),
@@ -458,10 +653,14 @@ fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static
             actions.push_child(if pending {
                 button.disabled(true)
             } else {
-                button.on_press(move |state: &mut State| state.detach_child(&detach))
+                button.on_press(move |state: &mut State| match detach_host.as_deref() {
+                    Some(host) => state.detach_child_on(&detach, Some(host)),
+                    None => state.detach_child(&detach),
+                })
             });
         }
         let archive = id.clone();
+        let archive_host = child.server_id.clone();
         actions.push_child(
             row_action(
                 format!("archive-{id}"),
@@ -469,7 +668,10 @@ fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static
                 tr(lang, "サブエージェントをアーカイブ").to_owned(),
                 t,
             )
-            .on_press(move |state: &mut State| state.archive_child(&archive)),
+            .on_press(move |state: &mut State| match archive_host.as_deref() {
+                Some(host) => state.archive_child_on(&archive, Some(host)),
+                None => state.archive_child(&archive),
+            }),
         );
         line.push_child(actions);
     }

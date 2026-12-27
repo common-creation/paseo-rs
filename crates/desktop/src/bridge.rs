@@ -830,6 +830,15 @@ pub enum BridgeCommand {
     Track(TrackCommand),
     Terminal(TerminalCommand),
     ArchiveAgents(Vec<String>),
+    ArchiveHostAgents {
+        server_id: String,
+        agent_ids: Vec<String>,
+    },
+    DetachHostAgent {
+        server_id: String,
+        parent: String,
+        child: String,
+    },
     RenameAgent {
         agent_id: String,
         name: String,
@@ -1582,6 +1591,8 @@ impl std::fmt::Debug for BridgeCommand {
             // Terminal input is what the user types: keep it out of logs.
             Self::Terminal(_) => formatter.write_str("Terminal"),
             Self::ArchiveAgents(_) => formatter.write_str("ArchiveAgents"),
+            Self::ArchiveHostAgents { .. } => formatter.write_str("ArchiveHostAgents"),
+            Self::DetachHostAgent { .. } => formatter.write_str("DetachHostAgent"),
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
@@ -3085,8 +3096,13 @@ pub enum BridgeEvent {
     Track(TrackEvent),
     Terminal(TerminalEvent),
     AgentArchiveFinished {
+        server_id: Option<String>,
         agent_id: String,
         error: Option<String>,
+    },
+    HostAgentsArchiveFinished {
+        server_id: String,
+        results: Vec<(String, Option<String>)>,
     },
     ImportFeatures {
         workspace_target: bool,
@@ -6626,11 +6642,47 @@ fn drain_disconnected_commands(
                         events,
                         waker,
                         BridgeEvent::AgentArchiveFinished {
+                            server_id: None,
                             agent_id,
                             error: Some(tr(lang, "ホストが接続されていません").into()),
                         },
                     );
                 }
+            }
+            Ok(BridgeCommand::ArchiveHostAgents {
+                server_id,
+                agent_ids,
+            }) => {
+                let message: String = tr(lang, "ホストが接続されていません").into();
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::HostAgentsArchiveFinished {
+                        server_id,
+                        results: agent_ids
+                            .into_iter()
+                            .map(|agent_id| (agent_id, Some(message.clone())))
+                            .collect(),
+                    },
+                );
+            }
+            Ok(BridgeCommand::DetachHostAgent {
+                server_id,
+                parent,
+                child,
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::Track(TrackEvent::Finished {
+                        command: TrackCommand::Detach {
+                            parent,
+                            child,
+                            server_id: Some(server_id),
+                        },
+                        error: Some(tr(lang, "ホストとの接続が切断されました").into()),
+                    }),
+                );
             }
             Ok(BridgeCommand::RenameAgent { .. }) => {
                 let _ = emit(
@@ -7520,6 +7572,59 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         }
         BridgeCommand::FetchHostWorkspaceDirectory { server_id } => {
             host_remote_data::directory(connector, server_id).await
+        }
+        BridgeCommand::ArchiveHostAgents {
+            server_id,
+            agent_ids,
+        } => {
+            let mut results = Vec::with_capacity(agent_ids.len());
+            match host_client(connector, &server_id).await {
+                Ok(mut client) => {
+                    for agent_id in agent_ids {
+                        let error = client
+                            .archive_agent(&agent_id)
+                            .await
+                            .err()
+                            .map(|e| connected_host_error(connector.lang.get(), e));
+                        results.push((agent_id, error));
+                    }
+                    client.completed();
+                }
+                Err(error) => {
+                    for agent_id in agent_ids {
+                        results.push((agent_id, Some(error.clone())));
+                    }
+                }
+            }
+            BridgeEvent::HostAgentsArchiveFinished { server_id, results }
+        }
+        BridgeCommand::DetachHostAgent {
+            server_id,
+            parent,
+            child,
+        } => {
+            let result: Result<(), String> = async {
+                let mut client = host_client(connector, &server_id).await?;
+                let ack = client
+                    .detach_agent(&child)
+                    .await
+                    .map_err(|e| connected_host_error(connector.lang.get(), e))?;
+                client.completed();
+                if ack.accepted {
+                    Ok(())
+                } else {
+                    Err(tr(connector.lang.get(), "切り離しが拒否されました").to_owned())
+                }
+            }
+            .await;
+            BridgeEvent::Track(TrackEvent::Finished {
+                command: TrackCommand::Detach {
+                    parent,
+                    child,
+                    server_id: Some(server_id),
+                },
+                error: result.err(),
+            })
         }
         BridgeCommand::FetchRemoteSettings { server_id } => {
             remote_settings(connector, server_id, None).await
@@ -9426,6 +9531,7 @@ async fn run_connected(
                                 Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. } | BridgeCommand::ConfirmRestart { .. }
                                     | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectInspect { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
+                                    | BridgeCommand::ArchiveHostAgents { .. } | BridgeCommand::DetachHostAgent { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
                                     | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. } | BridgeCommand::McpServer { .. }
                                     | BridgeCommand::FetchHostProviders { .. }
@@ -12071,6 +12177,7 @@ async fn control_loop(
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
     let lang = &connector.lang;
+    let control_server_id = client.server_info().server_id.as_str().to_owned();
     // The manager's plugins run on a connection to it while another host is displayed.
     let plugin_host = connector.plugin_host.as_ref();
     let routed =
@@ -12339,7 +12446,11 @@ async fn control_loop(
                         .await
                         .err()
                         .map(|e| e.to_string());
-                    let event = BridgeEvent::AgentArchiveFinished { agent_id, error };
+                    let event = BridgeEvent::AgentArchiveFinished {
+                        server_id: Some(control_server_id.clone()),
+                        agent_id,
+                        error,
+                    };
                     if events
                         .send(ControlEvent::Emit(Box::new(event)))
                         .await
@@ -15461,6 +15572,15 @@ fn parent_agent_id(snapshot: &AgentSnapshot) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn parent_server_id(snapshot: &AgentSnapshot) -> Option<String> {
+    snapshot
+        .labels
+        .get("paseo.parent-server-id")
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 fn agent_session(lang: Lang, snapshot: &AgentSnapshot) -> AgentSession {
     let title = snapshot
         .title
@@ -15509,6 +15629,7 @@ fn agent_session(lang: Lang, snapshot: &AgentSnapshot) -> AgentSession {
             .to_owned()
         }),
         parent_agent_id: parent_agent_id(snapshot),
+        parent_server_id: parent_server_id(snapshot),
         background_count,
         idle_work: snapshot.background_work.as_ref().map_or(0, |work| {
             work.count

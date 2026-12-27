@@ -13,6 +13,8 @@ pub enum TrackCommand {
     Detach {
         parent: String,
         child: String,
+        /// Set when the child lives on another host than the displayed one.
+        server_id: Option<String>,
     },
     Stop {
         parent: String,
@@ -435,6 +437,7 @@ mod tests {
         let detach = requests.start(TrackCommand::Detach {
             parent: "parent".into(),
             child: "child".into(),
+            server_id: None,
         });
         assert!(
             matches!(detach, SessionInboundMessage::DetachAgent { agent_id, .. } if agent_id == "child")

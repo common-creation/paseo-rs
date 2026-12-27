@@ -355,7 +355,7 @@ pub(crate) fn session_content(
         return pane;
     }
     if focused {
-        viewport = outline::attach(viewport, state, agent, t);
+        viewport = outline::attach(viewport, state, agent, t, layer);
         if state.find.open_for(&agent.id) {
             viewport.push_child(find_panel::panel(&state.find, lang, t));
         }
@@ -2423,25 +2423,20 @@ fn work_detail_card(entry: &TimelineEntry, display_body: &str, max_height: f32, 
         .border_sides([0.0, 1.0, 1.0, 1.0], t.border)
         .corners([0.0, 0.0, 8.0, 8.0]);
     if entry.kind == TimelineKind::Reasoning {
-        // ScrollablePlainTextSection sits flush inside the attached detail wrapper.
+        // ScrollablePlainTextSection sits flush inside the attached detail wrapper; the outer
+        // card owns the frame, so the body is borderless.
         return card.child(
-            col()
-                .w_full()
-                .fill(t.surface2)
-                .radius(4.0)
-                .border(1.0, t.border)
-                .padding(12.0)
-                .child(
-                    text(entry.body.trim_end().to_owned())
-                        .font(
-                            type_scale::base()
-                                .lh((22.0 * theme::appearance().ui_base_font_size / 14.0).round()),
-                        )
-                        .color(t.foreground)
-                        .w_full()
-                        .wrap()
-                        .selectable(true),
-                ),
+            col().w_full().fill(t.surface2).padding(12.0).child(
+                text(entry.body.trim_end().to_owned())
+                    .font(
+                        type_scale::base()
+                            .lh((22.0 * theme::appearance().ui_base_font_size / 14.0).round()),
+                    )
+                    .color(t.foreground)
+                    .w_full()
+                    .wrap()
+                    .selectable(true),
+            ),
         );
     }
     card = card.padding(12.0).gap(6.0);

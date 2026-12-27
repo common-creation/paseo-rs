@@ -25,8 +25,9 @@ use crate::sidebar_layout::{
 };
 use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
-    StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count, effective_status,
-    format_pct, identity_color_index, pinned_usage, project_initial, usage_reset_label,
+    PullRequestHint, StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count,
+    effective_status, format_pct, identity_color_index, pinned_usage, project_initial,
+    usage_reset_label,
 };
 use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
 use crate::sidebar_project_menu as project_menu;
@@ -1567,12 +1568,18 @@ fn avatar_badge(key: &str, bucket: StatusBucket, backdrop: Color, t: &Theme) -> 
     )
 }
 
-fn meta_text(value: String, color: Color) -> El {
+pub(super) fn meta_text(value: String, color: Color) -> El {
     text(value).font(type_scale::sm()).color(color)
 }
 
 /// A glyph and a name that truncates when the line runs out of room.
-fn meta_item(key: String, glyph: &'static Icon, glyph_ink: Color, name: String, ink: Color) -> El {
+pub(super) fn meta_item(
+    key: String,
+    glyph: &'static Icon,
+    glyph_ink: Color,
+    name: String,
+    ink: Color,
+) -> El {
     row()
         .key(key)
         .gap(3.0)
@@ -1581,6 +1588,81 @@ fn meta_item(key: String, glyph: &'static Icon, glyph_ink: Color, name: String, 
         .min_w(0.0)
         .child(icon(glyph, metrics::ICON_XS).color(glyph_ink))
         .child(meta_text(name, ink).shrink().min_w(0.0).truncate())
+}
+
+/// A workspace meta line's pull request item: the state glyph and number, opening the forge link.
+pub(super) fn pr_item(state: &State, key: String, pull_request: &PullRequestHint, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let (glyph, color) = match pull_request.state {
+        PrState::Open => (&icons::GIT_PULL_REQUEST, t.status_success),
+        PrState::Merged => (&icons::GIT_MERGE, t.status_merged),
+        PrState::Closed => (&icons::GIT_PULL_REQUEST_CLOSED, t.status_danger),
+    };
+    let number = pull_request
+        .number
+        .map(|number| number.to_string())
+        .unwrap_or_default();
+    let label = format!("{number}{}", pull_request.state.badge_suffix(lang));
+    let url = pull_request.url.clone();
+    row()
+        .key(key)
+        .role("link")
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover_group()
+        .on_press(move |state: &mut State| {
+            sidebar_actions::open_pr_link(state, &url);
+        })
+        .label(trf(
+            lang,
+            "プルリクエスト {0} {1}",
+            &[&number, pull_request.state.label(pull_request.draft, lang)],
+        ))
+        .gap(3.0)
+        .center_y()
+        // The one item that navigates: hovering says where the click goes.
+        .child(
+            el().size(metrics::ICON_XS, metrics::ICON_XS)
+                .child(
+                    icon(glyph, metrics::ICON_XS)
+                        .color(color)
+                        .group_opacity(1.0, 0.0),
+                )
+                .child(
+                    icon(&icons::EXTERNAL_LINK, metrics::ICON_XS)
+                        .color(t.foreground)
+                        .group_opacity(0.0, 1.0)
+                        .pin(Some(0.0), Some(0.0), None, None),
+                ),
+        )
+        .child(meta_text(label, t.foreground_muted).group_color(t.foreground))
+}
+
+/// A workspace meta line's CI summary item.
+pub(super) fn checks_item(
+    lang: Lang,
+    key: String,
+    checks: CheckSummary,
+    quarters: u8,
+    show_label: bool,
+    t: &Theme,
+) -> El {
+    let (glyph, color) = match checks {
+        CheckSummary::Passed => (&icons::CIRCLE_CHECK, t.status_success),
+        CheckSummary::Failed => (&icons::CIRCLE_X, t.status_danger),
+        CheckSummary::Running => (
+            &icons::CHECK_PIE[usize::from(quarters.min(4))],
+            t.status_warning,
+        ),
+    };
+    row()
+        .key(key)
+        .role("text")
+        .label(checks.a11y_label(lang))
+        .gap(3.0)
+        .center_y()
+        .child(icon(glyph, metrics::ICON_XS).color(color))
+        .children(show_label.then(|| meta_text(checks.label(lang).to_owned(), color)))
 }
 
 /// Every plugin's row badge items: plugins in install order, items as they were registered.
@@ -1641,75 +1723,18 @@ fn meta_row(
     }
     if let Some(pull_request) = &workspace.pull_request {
         if prefs.change_request {
-            let (glyph, color) = match pull_request.state {
-                PrState::Open => (&icons::GIT_PULL_REQUEST, t.status_success),
-                PrState::Merged => (&icons::GIT_MERGE, t.status_merged),
-                PrState::Closed => (&icons::GIT_PULL_REQUEST_CLOSED, t.status_danger),
-            };
-            let number = pull_request
-                .number
-                .map(|number| number.to_string())
-                .unwrap_or_default();
-            let label = format!("{number}{}", pull_request.state.badge_suffix(lang));
-            let url = pull_request.url.clone();
-            items.push(
-                row()
-                    .key(format!("{row_key}-pr"))
-                    .role("link")
-                    .focusable(true)
-                    .cursor(rune::Cursor::Pointer)
-                    .hover_group()
-                    .on_press(move |state: &mut State| {
-                        sidebar_actions::open_pr_link(state, &url);
-                    })
-                    .label(trf(
-                        lang,
-                        "プルリクエスト {0} {1}",
-                        &[&number, pull_request.state.label(pull_request.draft, lang)],
-                    ))
-                    .gap(3.0)
-                    .center_y()
-                    // The one item that navigates: hovering says where the click goes.
-                    .child(
-                        el().size(metrics::ICON_XS, metrics::ICON_XS)
-                            .child(
-                                icon(glyph, metrics::ICON_XS)
-                                    .color(color)
-                                    .group_opacity(1.0, 0.0),
-                            )
-                            .child(
-                                icon(&icons::EXTERNAL_LINK, metrics::ICON_XS)
-                                    .color(t.foreground)
-                                    .group_opacity(0.0, 1.0)
-                                    .pin(Some(0.0), Some(0.0), None, None),
-                            ),
-                    )
-                    .child(meta_text(label, t.foreground_muted).group_color(t.foreground)),
-            );
+            items.push(pr_item(state, format!("{row_key}-pr"), pull_request, t));
         }
         let display = state.settings.sidebar_checks_display;
         if let Some(checks) = pull_request.checks.filter(|_| display != Checks::None) {
-            let (glyph, color) = match checks {
-                CheckSummary::Passed => (&icons::CIRCLE_CHECK, t.status_success),
-                CheckSummary::Failed => (&icons::CIRCLE_X, t.status_danger),
-                CheckSummary::Running => (
-                    &icons::CHECK_PIE[usize::from(pull_request.checks_quarters.min(4))],
-                    t.status_warning,
-                ),
-            };
-            items.push(
-                row()
-                    .key(format!("{row_key}-checks"))
-                    .role("text")
-                    .label(checks.a11y_label(lang))
-                    .gap(3.0)
-                    .center_y()
-                    .child(icon(glyph, metrics::ICON_XS).color(color))
-                    .children(
-                        (display == Checks::IconAndText)
-                            .then(|| meta_text(checks.label(lang).to_owned(), color)),
-                    ),
-            );
+            items.push(checks_item(
+                lang,
+                format!("{row_key}-checks"),
+                checks,
+                pull_request.checks_quarters,
+                display == Checks::IconAndText,
+                t,
+            ));
         }
     }
     if prefs.services

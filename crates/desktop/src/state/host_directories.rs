@@ -54,6 +54,8 @@ impl State {
             return;
         }
         if let Ok(directory) = result {
+            self.tracks
+                .retain_hidden_present(&server_id, &directory.workspaces);
             let command = BridgeCommand::HostEntities {
                 server_id: server_id.clone(),
                 entities: directory.entities.clone(),
