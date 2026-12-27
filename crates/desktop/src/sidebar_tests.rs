@@ -2066,7 +2066,7 @@ fn the_update_indicator_shows_the_new_release_and_opens_its_page() {
     state.update.available = Some(crate::updates::AvailableUpdate {
         rollout: None,
         version: "0.2.0".to_owned(),
-        url: "https://github.com/mohemohe/paseo-rs/releases/tag/v0.2.0".to_owned(),
+        url: "https://github.com/common-creation/paseo-rs/releases/tag/v0.2.0".to_owned(),
         install: None,
     });
     let mut rt = runtime(state);
@@ -2081,7 +2081,7 @@ fn the_update_indicator_shows_the_new_release_and_opens_its_page() {
     assert_eq!(
         rt.state.outgoing_actions.last(),
         Some(&MockOutgoingAction::ExternalUrlRequested {
-            url: "https://github.com/mohemohe/paseo-rs/releases/tag/v0.2.0".to_owned(),
+            url: "https://github.com/common-creation/paseo-rs/releases/tag/v0.2.0".to_owned(),
         })
     );
 }

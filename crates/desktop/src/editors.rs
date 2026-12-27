@@ -970,7 +970,7 @@ mod tests {
 
     #[test]
     fn urls_open_in_each_platforms_default_browser() {
-        let url = "https://github.com/mohemohe/paseo-rs/releases?q=a&b=c";
+        let url = "https://github.com/common-creation/paseo-rs/releases?q=a&b=c";
         assert_eq!(url_open_plan("macos", url), ("open", vec![url.to_owned()]));
         assert_eq!(
             url_open_plan("windows", url),
