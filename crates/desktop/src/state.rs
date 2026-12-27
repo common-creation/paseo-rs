@@ -167,6 +167,8 @@ pub struct AgentSession {
     /// the workspace row's status. Defaults to false.
     pub subagent: bool,
     pub parent_agent_id: Option<String>,
+    /// The host that owns `parent_agent_id`; `None` means this agent's own host.
+    pub parent_server_id: Option<String>,
     pub background_count: usize,
     /// Background work that is alive without running. Active heartbeats are always among it.
     pub idle_work: u64,
@@ -4632,6 +4634,8 @@ impl State {
     /// Replaces the live directory projection while retaining already-received timeline rows for
     /// agents that survive the replacement. Returns whether the selected agent changed.
     pub(crate) fn replace_live_workspaces(&mut self, mut workspaces: Vec<Workspace>) -> bool {
+        let host = displayed_host_id(self);
+        self.tracks.retain_hidden_present(&host, &workspaces);
         self.archived_until_removed.retain(|id| {
             workspaces
                 .iter()

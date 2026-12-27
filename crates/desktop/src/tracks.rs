@@ -5,7 +5,7 @@ use crate::{
     composer::{ControlsView, controls_view_for_agent, controls_view_for_remote, format_tokens},
     i18n::{Lang, tr},
     preferences::OpenSource,
-    sidebar_model::StatusBucket,
+    sidebar_model::{CheckSummary, DiffStat, PullRequestHint, StatusBucket},
     state::{
         AgentSession, AgentStatus, Page, RemoteAgentView, ShellMenu, TimelineEntry, TimelineKind,
         Workspace, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab, select_agent,
@@ -57,7 +57,7 @@ struct Parent {
     work_error: Option<String>,
     // A present key with no error means the request is in flight.
     stops: HashMap<String, Option<String>>,
-    detaches: HashMap<String, Option<String>>,
+    detaches: HashMap<ChildKey, Option<String>>,
     /// Finished provider children archived from the list. The provider keeps their record.
     dismissed: HashSet<String>,
     archive: Option<ArchiveFinished>,
@@ -72,12 +72,24 @@ impl Parent {
     }
 }
 
+/// Identifies a child by its actual host and id, so same-id children on different hosts and
+/// operations that finish after a host switch stay apart.
+type ChildKey = (String, String);
+
+fn child_host_key(server_id: Option<&str>, id: &str, displayed_host: &str) -> ChildKey {
+    let host = server_id
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .unwrap_or(displayed_host);
+    (host.to_owned(), id.to_owned())
+}
+
 /// A bulk archive of finished subagents (upstream `ArchiveFinishedStatus`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ArchiveFinished {
     pub total: usize,
     pub failed: usize,
-    pending: HashSet<String>,
+    pending: HashSet<ChildKey>,
 }
 
 impl ArchiveFinished {
@@ -97,9 +109,62 @@ pub(crate) struct Tracks {
     /// The provider children with a tab, by parent and id. One is read once its tab shows.
     children: BTreeMap<(String, String), ChildTimeline>,
     /// Subagents being archived, hidden until the daemon answers.
-    archiving: HashSet<String>,
+    archiving: HashSet<ChildKey>,
+    /// Children detached or archived successfully, hidden even if a stale directory still
+    /// names the parent.
+    hidden: HashSet<ChildKey>,
     /// The agent of the pane being drawn, while that is not the selected one.
     drawn: std::cell::RefCell<Option<String>>,
+}
+
+impl Tracks {
+    /// Drops hidden markers once a directory snapshot no longer lists the agent, so an
+    /// unarchived agent can return to the list.
+    pub(crate) fn retain_hidden_present(&mut self, host: &str, workspaces: &[Workspace]) {
+        let present: HashSet<&str> = workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.agents)
+            .map(|agent| agent.id.as_str())
+            .collect();
+        self.hidden
+            .retain(|(hidden_host, id)| hidden_host != host || present.contains(id.as_str()));
+    }
+}
+
+/// The workspace facts a child running outside the parent's workspace adds to its row
+/// (upstream `selectSubagentMetaItems`). Fixed items rather than the sidebar's display prefs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildMeta {
+    /// The host to name when the child runs on another host.
+    pub host: Option<String>,
+    /// The project, when the child belongs to another project.
+    pub project: Option<String>,
+    /// The workspace the child runs in (kept for every workspace other than the parent's).
+    pub workspace: Option<String>,
+    pub pull_request: Option<PullRequestHint>,
+    pub checks: Option<CheckSummary>,
+    pub diff: Option<DiffStat>,
+}
+
+impl ChildMeta {
+    fn is_empty(&self) -> bool {
+        self.host.is_none()
+            && self.project.is_none()
+            && self.workspace.is_none()
+            && self.pull_request.is_none()
+            && self.checks.is_none()
+            && self.diff.is_none()
+    }
+
+    /// How many icons the meta line draws before the text, for the panel's width estimate.
+    pub(crate) fn icon_count(&self) -> usize {
+        usize::from(self.host.is_some())
+            + usize::from(self.project.is_some())
+            + usize::from(self.workspace.is_some())
+            + usize::from(self.pull_request.is_some())
+            + usize::from(self.checks.is_some())
+            + usize::from(self.diff.is_some())
+    }
 }
 
 #[derive(Clone)]
@@ -109,10 +174,22 @@ pub(crate) struct ChildRow {
     pub status: &'static str,
     pub provider: bool,
     pub subtitle: Option<String>,
+    /// Where the child runs, when that is not the parent's workspace.
+    pub meta: Option<ChildMeta>,
+    /// The host the child runs on; empty for the displayed host and provider children.
+    pub server_id: Option<String>,
     /// The provider whose icon the row shows.
     pub icon: String,
     /// Upstream `isFinishedSubagent`: nothing of it runs, so it can be archived.
     pub finished: bool,
+}
+
+impl ChildRow {
+    /// The host the child runs on, when that is not the displayed host.
+    pub(crate) fn remote_host<'a>(&'a self, state: &State) -> Option<&'a str> {
+        let host = self.server_id.as_deref().filter(|host| !host.is_empty())?;
+        (host != crate::state::displayed_host_id(state).as_str()).then_some(host)
+    }
 }
 
 impl ChildRow {
@@ -175,6 +252,8 @@ fn provider_row(lang: Lang, row: &ProviderSubagentDescriptor) -> ChildRow {
         subtitle: label(&row.subtitle)
             .or(description.and(title))
             .map(str::to_owned),
+        meta: None,
+        server_id: None,
         status: match row.status {
             ProviderSubagentStatus::Running => "running",
             ProviderSubagentStatus::Completed => "completed",
@@ -211,8 +290,10 @@ impl State {
                 (id, kept)
             })
             .collect();
+        let hidden = std::mem::take(&mut self.tracks.hidden);
         self.tracks = Tracks {
             parents,
+            hidden,
             ..Tracks::default()
         };
         self.reconcile_track_menu();
@@ -300,28 +381,90 @@ impl State {
             return vec![];
         };
         let providers = self.provider_rows(&parent.id, None);
-        let local = self
+        let displayed_host = crate::state::displayed_host_id(self);
+        let parent_host = self
+            .selected_workspace()
+            .map(|workspace| {
+                crate::sidebar_model::workspace_host(workspace, &displayed_host).to_owned()
+            })
+            .unwrap_or_else(|| displayed_host.clone());
+        let mut workspaces: Vec<(String, &Workspace)> = self
             .visible_workspaces()
-            .flat_map(|w| w.agents.iter().map(move |a| (w, a)))
-            .filter(|(_, a)| self.sidebar_layout.show_background || !a.background)
-            .filter(|(_, a)| a.parent_agent_id.as_ref() == Some(&parent.id))
-            .filter(|(_, a)| !self.tracks.archiving.contains(&a.id))
-            .map(|(w, a)| ChildRow {
-                id: a.id.clone(),
-                title: a.title.clone(),
-                provider: false,
-                subtitle: self.child_facts(w, a),
-                icon: a.config.provider.clone(),
-                finished: !a.turn_running() && a.waiting_on == 0 && a.background_count == 0,
-                status: if a.status == AgentStatus::Error {
-                    "failed"
-                } else if a.turn_running() {
-                    "running"
-                } else if a.waiting_on > 0 {
-                    "waiting"
+            .map(|workspace| {
+                (
+                    crate::sidebar_model::workspace_host(workspace, &displayed_host).to_owned(),
+                    workspace,
+                )
+            })
+            .collect();
+        // Subagents on connected hosts are listed from the host directories kept for the sidebar.
+        for (server_id, directory) in &self.host_directories {
+            if *server_id == displayed_host || !directory.loaded {
+                continue;
+            }
+            for workspace in &directory.workspaces {
+                if !self.sidebar_layout.show_background && workspace.background {
+                    continue;
+                }
+                let host = crate::sidebar_model::workspace_host(workspace, server_id);
+                workspaces.push((host.to_owned(), workspace));
+            }
+        }
+        let filter_host = displayed_host.clone();
+        let map_host = displayed_host.clone();
+        let local = workspaces
+            .into_iter()
+            .flat_map(|(host, workspace)| {
+                workspace
+                    .agents
+                    .iter()
+                    .map(move |agent| (host.clone(), workspace, agent))
+            })
+            .filter(|(_, _, agent)| self.sidebar_layout.show_background || !agent.background)
+            .filter(|(host, _, agent)| {
+                if agent.parent_agent_id.as_ref() != Some(&parent.id) {
+                    return false;
+                }
+                let child_host = if host.is_empty() {
+                    filter_host.as_str()
                 } else {
-                    "completed"
-                },
+                    host.as_str()
+                };
+                let parent_server = agent
+                    .parent_server_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|server| !server.is_empty())
+                    .unwrap_or(child_host);
+                parent_server == parent_host
+            })
+            .filter(|(host, _, agent)| {
+                let key = child_host_key(Some(host.as_str()), &agent.id, &filter_host);
+                !self.tracks.archiving.contains(&key) && !self.tracks.hidden.contains(&key)
+            })
+            .map(|(host, workspace, agent)| {
+                let remote = !host.is_empty() && host != map_host;
+                ChildRow {
+                    id: agent.id.clone(),
+                    title: agent.title.clone(),
+                    provider: false,
+                    subtitle: self.child_facts(agent, remote),
+                    meta: self.child_meta(workspace, &host),
+                    server_id: (!host.is_empty()).then(|| host.clone()),
+                    icon: agent.config.provider.clone(),
+                    finished: !agent.turn_running()
+                        && agent.waiting_on == 0
+                        && agent.background_count == 0,
+                    status: if agent.status == AgentStatus::Error {
+                        "failed"
+                    } else if agent.turn_running() {
+                        "running"
+                    } else if agent.waiting_on > 0 {
+                        "waiting"
+                    } else {
+                        "completed"
+                    },
+                }
             });
         providers.chain(local).collect()
     }
@@ -361,16 +504,61 @@ impl State {
         self.reconcile_track_menu();
     }
 
-    /// The model, effort and mode a child runs with, after the workspace it runs in when that is
-    /// not its parent's.
-    fn child_facts(&self, workspace: &Workspace, agent: &AgentSession) -> Option<String> {
-        let mut facts = Vec::new();
-        if workspace.id != self.selected_workspace {
-            facts.push(workspace.name.clone());
+    /// The model, effort and mode a child runs with. Another host's child is read from its own
+    /// session, never from a same-id agent on the displayed host.
+    fn child_facts(&self, agent: &AgentSession, remote: bool) -> Option<String> {
+        let view = if remote {
+            Some(crate::composer::controls_view_for_remote_session(
+                self, agent,
+            ))
+        } else {
+            controls_view_for_agent(self, &agent.id)
+        };
+        let facts = control_facts(agent, view)?;
+        Some(facts.join(" · "))
+    }
+
+    /// What a child row says about the workspace it runs in when that is not its parent's
+    /// (upstream `selectSubagentMetaItems` plus the workspace name paseo-rs always showed):
+    /// where it lives, then its change request, CI and diff.
+    fn child_meta(&self, workspace: &Workspace, row_host: &str) -> Option<ChildMeta> {
+        let parent = self.selected_workspace()?;
+        let displayed_host = crate::state::displayed_host_id(self);
+        let parent_host = crate::sidebar_model::workspace_host(parent, &displayed_host);
+        let cross_host = row_host != parent_host;
+        if !cross_host && workspace.id == parent.id {
+            return None;
         }
-        let view = controls_view_for_agent(self, &agent.id);
-        facts.extend(control_facts(agent, view).into_iter().flatten());
-        (!facts.is_empty()).then(|| facts.join(" · "))
+        // Two workspaces with no project share nothing, so one is always elsewhere.
+        let other_project = cross_host
+            || workspace.project_id.is_empty()
+            || workspace.project_id != parent.project_id;
+        let mut meta = ChildMeta::default();
+        if cross_host {
+            meta.host = Some(row_host.to_owned());
+        }
+        if other_project {
+            let name = if workspace.project_name.trim().is_empty() {
+                &workspace.name
+            } else {
+                &workspace.project_name
+            };
+            if !name.trim().is_empty() {
+                meta.project = Some(name.clone());
+            }
+        }
+        let workspace_name = workspace.name.trim();
+        if !workspace_name.is_empty() && meta.project.as_deref() != Some(workspace_name) {
+            meta.workspace = Some(workspace_name.to_owned());
+        }
+        if let Some(pull_request) = &workspace.pull_request {
+            meta.pull_request = Some(pull_request.clone());
+            meta.checks = pull_request.checks;
+        }
+        if let Some(diff) = &workspace.diff_stat {
+            meta.diff = Some(diff.clone());
+        }
+        (!meta.is_empty()).then_some(meta)
     }
 
     /// What the composer's controls and context meter would show, as one line, for an agent
@@ -413,20 +601,46 @@ impl State {
     }
 
     pub(crate) fn archive_child(&mut self, id: &str) {
-        if self.tracks.archiving.contains(id)
-            || !self.bridge_commands.as_ref().is_some_and(|tx| {
+        self.archive_child_on(id, None);
+    }
+
+    pub(crate) fn archive_child_on(&mut self, id: &str, server_id: Option<&str>) {
+        let displayed = crate::state::displayed_host_id(self);
+        let host = server_id.map(str::to_owned).or_else(|| {
+            self.track_rows()
+                .into_iter()
+                .find(|row| !row.provider && row.id == id)
+                .and_then(|row| row.server_id)
+        });
+        let key = child_host_key(host.as_deref(), id, &displayed);
+        if self.tracks.archiving.contains(&key) {
+            return;
+        }
+        let remote = key.0 != displayed;
+        let sent = if remote {
+            self.bridge_commands.as_ref().is_some_and(|tx| {
+                tx.send(BridgeCommand::ArchiveHostAgents {
+                    server_id: key.0.clone(),
+                    agent_ids: vec![id.into()],
+                })
+                .is_ok()
+            })
+        } else {
+            self.bridge_commands.as_ref().is_some_and(|tx| {
                 tx.send(BridgeCommand::ArchiveAgents(vec![id.into()]))
                     .is_ok()
             })
-        {
+        };
+        if !sent {
             return;
         }
-        self.tracks.archiving.insert(id.into());
+        self.tracks.archiving.insert(key);
         self.reconcile_track_menu();
     }
 
-    /// Archives every finished child: provider rows leave the list, agents are archived one by
-    /// one. The count of failures stays on the action until it is retried.
+    /// Archives every finished child on the displayed host: provider rows leave the list,
+    /// agents are archived one by one. Another host's children are archived individually,
+    /// because its cached directory is not live enough to bulk-archive safely.
     pub(crate) fn archive_finished_children(&mut self) {
         if self
             .archive_finished()
@@ -437,39 +651,96 @@ impl State {
         let rows: Vec<_> = self
             .track_rows()
             .into_iter()
-            .filter(|row| row.finished)
+            .filter(|row| row.finished && row.remote_host(self).is_none())
             .collect();
         let (provider, local): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.provider);
-        let ids: Vec<String> = local.into_iter().map(|row| row.id).collect();
-        let sent = ids.is_empty()
-            || self
-                .bridge_commands
-                .as_ref()
-                .is_some_and(|tx| tx.send(BridgeCommand::ArchiveAgents(ids.clone())).is_ok());
-        let total = provider.len() + ids.len();
+        let displayed = crate::state::displayed_host_id(self);
+        let local_ids: Vec<String> = local.into_iter().map(|row| row.id).collect();
+        let total = provider.len() + local_ids.len();
+        let sent = local_ids.is_empty()
+            || self.bridge_commands.as_ref().is_some_and(|tx| {
+                tx.send(BridgeCommand::ArchiveAgents(local_ids.clone()))
+                    .is_ok()
+            });
         let parent = self.selected_agent.clone();
         let entry = self.tracks.parents.entry(parent).or_default();
         entry
             .dismissed
             .extend(provider.into_iter().map(|row| row.id));
-        entry.archive = (!ids.is_empty()).then(|| ArchiveFinished {
+        entry.archive = (!local_ids.is_empty()).then(|| ArchiveFinished {
             total,
-            failed: if sent { 0 } else { ids.len() },
+            failed: if sent { 0 } else { local_ids.len() },
             pending: if sent {
-                ids.iter().cloned().collect()
+                local_ids
+                    .iter()
+                    .map(|id| child_host_key(None, id, &displayed))
+                    .collect()
             } else {
                 HashSet::new()
             },
         });
         if sent {
-            self.tracks.archiving.extend(ids);
+            self.tracks.archiving.extend(
+                local_ids
+                    .into_iter()
+                    .map(|id| child_host_key(None, &id, &displayed)),
+            );
         }
         self.reconcile_track_menu();
     }
 
     /// The daemon answered one `ArchiveAgents` entry. A failed child returns to the list.
     pub(crate) fn finish_child_archive(&mut self, id: &str, error: Option<&str>) {
-        if !self.tracks.archiving.remove(id) {
+        self.finish_child_archive_on(None, id, error);
+    }
+
+    /// The daemon of another host answered one archive request.
+    pub(crate) fn finish_host_child_archive(
+        &mut self,
+        server_id: &str,
+        id: &str,
+        error: Option<&str>,
+    ) {
+        self.finish_child_archive_on(Some(server_id), id, error);
+    }
+
+    fn child_removed_from_cache(&self, server_id: Option<&str>, id: &str, displayed: &str) -> bool {
+        match server_id.map(str::trim).filter(|host| !host.is_empty()) {
+            Some(host) if host != displayed => {
+                self.host_directories.get(host).is_some_and(|directory| {
+                    !directory
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.agents.iter().any(|agent| agent.id == id))
+                })
+            }
+            _ => !self
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.agents.iter().any(|agent| agent.id == id)),
+        }
+    }
+
+    fn child_still_linked(&self, server_id: Option<&str>, id: &str, displayed: &str) -> bool {
+        let linked = |workspaces: &[Workspace]| {
+            workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.agents)
+                .any(|agent| agent.id == id && agent.parent_agent_id.is_some())
+        };
+        match server_id.map(str::trim).filter(|host| !host.is_empty()) {
+            Some(host) if host != displayed => self
+                .host_directories
+                .get(host)
+                .is_some_and(|directory| linked(&directory.workspaces)),
+            _ => linked(&self.workspaces),
+        }
+    }
+
+    fn finish_child_archive_on(&mut self, server_id: Option<&str>, id: &str, error: Option<&str>) {
+        let displayed = crate::state::displayed_host_id(self);
+        let key = child_host_key(server_id, id, &displayed);
+        if !self.tracks.archiving.remove(&key) {
             return;
         }
         let mut bulk = false;
@@ -477,7 +748,7 @@ impl State {
             let Some(archive) = &mut parent.archive else {
                 continue;
             };
-            if archive.pending.remove(id) {
+            if archive.pending.remove(&key) {
                 bulk = true;
                 archive.failed += usize::from(error.is_some());
                 if archive.pending.is_empty() {
@@ -492,10 +763,31 @@ impl State {
             Some(error) if !bulk => crate::sidebar_archive::toast(self, error),
             Some(_) => {}
             None => {
-                for workspace in &mut self.workspaces {
-                    workspace.agents.retain(|agent| agent.id != id);
+                let removed = self.child_removed_from_cache(server_id, id, &displayed);
+                if !removed {
+                    self.tracks.hidden.insert(key.clone());
                 }
-                if self.live_mode {
+                if let Some(server_id) = server_id {
+                    if server_id.is_empty() || server_id == displayed {
+                        for workspace in &mut self.workspaces {
+                            workspace.agents.retain(|agent| agent.id != id);
+                        }
+                    }
+                    if let Some(directory) = self.host_directories.get_mut(server_id) {
+                        for workspace in &mut directory.workspaces {
+                            workspace.agents.retain(|agent| agent.id != id);
+                        }
+                    }
+                } else {
+                    for workspace in &mut self.workspaces {
+                        workspace.agents.retain(|agent| agent.id != id);
+                    }
+                }
+                if self.live_mode
+                    && !removed
+                    && server_id
+                        .is_none_or(|server_id| server_id.is_empty() || server_id == displayed)
+                {
                     self.archived_until_removed.insert(id.to_owned());
                 }
             }
@@ -529,41 +821,83 @@ impl State {
         self.track_parent()?.work_error.as_deref()
     }
 
-    fn operation(&self, id: &str, stop: bool) -> Option<&Option<String>> {
+    fn operation(&self, id: &str, stop: bool, server_id: Option<&str>) -> Option<&Option<String>> {
         let parent = self.track_parent()?;
         if stop {
             parent.stops.get(id)
         } else {
-            parent.detaches.get(id)
+            let displayed = crate::state::displayed_host_id(self);
+            parent
+                .detaches
+                .get(&child_host_key(server_id, id, &displayed))
         }
     }
 
     pub(crate) fn track_pending(&self, id: &str, stop: bool) -> bool {
-        matches!(self.operation(id, stop), Some(None))
+        self.track_pending_on(id, stop, None)
+    }
+
+    pub(crate) fn track_pending_on(&self, id: &str, stop: bool, server_id: Option<&str>) -> bool {
+        matches!(self.operation(id, stop, server_id), Some(None))
     }
 
     pub(crate) fn track_error(&self, id: &str, stop: bool) -> Option<&str> {
-        self.operation(id, stop)?.as_deref()
+        self.track_error_on(id, stop, None)
+    }
+
+    pub(crate) fn track_error_on(
+        &self,
+        id: &str,
+        stop: bool,
+        server_id: Option<&str>,
+    ) -> Option<&str> {
+        self.operation(id, stop, server_id)?.as_deref()
     }
 
     pub(crate) fn detach_child(&mut self, id: &str) {
+        self.detach_child_on(id, None);
+    }
+
+    pub(crate) fn detach_child_on(&mut self, id: &str, server_id: Option<&str>) {
         if !self.tracks.features.detach
-            || self.track_pending(id, false)
+            || self.track_pending_on(id, false, server_id)
             || !self.track_rows().iter().any(|r| !r.provider && r.id == id)
         {
             return;
         }
+        let displayed = crate::state::displayed_host_id(self);
+        let host = server_id.map(str::to_owned).or_else(|| {
+            self.track_rows()
+                .into_iter()
+                .find(|row| !row.provider && row.id == id)
+                .and_then(|row| row.server_id)
+        });
+        let key = child_host_key(host.as_deref(), id, &displayed);
+        let remote = key.0 != displayed;
         let parent = self.selected_agent.clone();
-        if self.send_track(TrackCommand::Detach {
-            parent: parent.clone(),
-            child: id.into(),
-        }) {
+        let sent = if remote {
+            self.bridge_commands.as_ref().is_some_and(|tx| {
+                tx.send(BridgeCommand::DetachHostAgent {
+                    server_id: key.0.clone(),
+                    parent: parent.clone(),
+                    child: id.into(),
+                })
+                .is_ok()
+            })
+        } else {
+            self.send_track(TrackCommand::Detach {
+                parent: parent.clone(),
+                child: id.into(),
+                server_id: (!displayed.is_empty()).then(|| displayed.clone()),
+            })
+        };
+        if sent {
             self.tracks
                 .parents
                 .entry(parent)
                 .or_default()
                 .detaches
-                .insert(id.into(), None);
+                .insert(key, None);
         }
     }
 
@@ -596,6 +930,10 @@ impl State {
     pub(crate) fn open_child(&mut self, row: &ChildRow) {
         self.open_menu = None;
         if !row.provider {
+            if let Some(host) = row.remote_host(self).map(str::to_owned) {
+                crate::sidebar_actions::open_plugin_agent(self, &host, &row.id);
+                return;
+            }
             let (workspace, parent) = (self.selected_workspace.clone(), self.active_slot());
             let here = |ws: &Workspace| ws.agents.iter().any(|agent| agent.id == row.id);
             // A subagent of another workspace opens among that workspace's tabs.
@@ -794,12 +1132,48 @@ impl State {
                     self.send_track(TrackCommand::Background(parent));
                 }
             }
-            TrackCommand::Detach { parent, child } => {
-                let p = self.tracks.parents.entry(parent).or_default();
-                if error.is_some() {
-                    p.detaches.insert(child, error);
-                } else {
-                    p.detaches.remove(&child);
+            TrackCommand::Detach {
+                parent,
+                child,
+                server_id,
+            } => {
+                let displayed = crate::state::displayed_host_id(self);
+                let key = child_host_key(server_id.as_deref(), &child, &displayed);
+                let failed = error.is_some();
+                {
+                    let p = self.tracks.parents.entry(parent).or_default();
+                    if failed {
+                        p.detaches.insert(key.clone(), error);
+                    } else {
+                        p.detaches.remove(&key);
+                    }
+                }
+                if !failed {
+                    // The host may not announce a detached agent without a workspace id, so
+                    // clear the cached parent link instead of waiting for a directory refresh.
+                    // Keep the key hidden too, in case a directory read started before the
+                    // detach lands later with the old parent link.
+                    if self.child_still_linked(server_id.as_deref(), &child, &displayed) {
+                        self.tracks.hidden.insert(key.clone());
+                    }
+                    let detach_from = |agents: &mut Vec<AgentSession>| {
+                        for agent in agents {
+                            if agent.id == child {
+                                agent.parent_agent_id = None;
+                                agent.parent_server_id = None;
+                            }
+                        }
+                    };
+                    let host = key.0.as_str();
+                    if host == displayed {
+                        for workspace in &mut self.workspaces {
+                            detach_from(&mut workspace.agents);
+                        }
+                    } else if let Some(directory) = self.host_directories.get_mut(host) {
+                        for workspace in &mut directory.workspaces {
+                            detach_from(&mut workspace.agents);
+                        }
+                    }
                 }
             }
             TrackCommand::Background(parent) => {

@@ -108,6 +108,294 @@ fn tracks_hide_when_empty_and_count_both_kinds_of_children() {
     assert!(rt.find(WORK).is_none());
 }
 
+fn remote_child_state(rt: &mut Runtime<State>) {
+    rt.update(|state, _| {
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "local".into(),
+            ..Default::default()
+        });
+        let parent_workspace = state.selected_workspace.clone();
+        let mut child = {
+            let workspace = state
+                .workspaces
+                .iter_mut()
+                .find(|workspace| workspace.id == parent_workspace)
+                .unwrap();
+            let index = workspace
+                .agents
+                .iter()
+                .position(|agent| agent.id == "agent-review")
+                .unwrap();
+            workspace.agents.remove(index)
+        };
+        child.parent_agent_id = Some(PARENT.into());
+        child.parent_server_id = Some("local".into());
+        let mut remote = state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == "ws-awayuki-spec")
+            .unwrap()
+            .clone();
+        remote.id = "ws-remote".into();
+        remote.server_id = "remote".into();
+        remote.agents = vec![child];
+        state.host_directories.insert(
+            "remote".into(),
+            crate::state::HostWorkspaceDirectory {
+                workspaces: vec![remote],
+                loaded: true,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+#[test]
+fn another_hosts_child_row_carries_host_project_workspace_pr_checks_and_diff() {
+    use crate::sidebar_model::CheckSummary;
+
+    let (mut rt, _rx) = runtime();
+    remote_child_state(&mut rt);
+    let rows = rt.state.track_rows();
+    let row = rows
+        .iter()
+        .find(|row| row.id == "agent-review")
+        .expect("child in the other host's workspace");
+    assert_eq!(row.server_id.as_deref(), Some("remote"));
+    let meta = row.meta.as_ref().expect("workspace meta");
+    assert_eq!(meta.host.as_deref(), Some("remote"));
+    assert_eq!(meta.project.as_deref(), Some("awayuki-desktop"));
+    assert_eq!(
+        meta.workspace.as_deref(),
+        Some("awaiting-task-specification")
+    );
+    let pull_request = meta.pull_request.as_ref().expect("pull request");
+    assert_eq!(pull_request.number, Some(366));
+    assert_eq!(meta.checks, Some(CheckSummary::Passed));
+    assert_eq!(
+        meta.diff,
+        Some(crate::sidebar_model::DiffStat {
+            additions: 11,
+            deletions: 1
+        })
+    );
+
+    rt.frame(1.0 / 60.0);
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "child-row-remote-agent-review",
+        "child-meta-remote-agent-review",
+        "child-meta-remote-agent-review-host",
+        "child-meta-remote-agent-review-project",
+        "child-meta-remote-agent-review-workspace",
+        "child-meta-remote-agent-review-pr",
+        "child-meta-remote-agent-review-checks",
+        "child-meta-remote-agent-review-diff",
+    ] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn other_workspace_child_keeps_its_workspace_name_without_pr_or_diff() {
+    let (mut rt, _rx) = runtime();
+    rt.update(|state, _| {
+        let parent_workspace = state.selected_workspace.clone();
+        let mut child = {
+            let workspace = state
+                .workspaces
+                .iter_mut()
+                .find(|workspace| workspace.id == parent_workspace)
+                .unwrap();
+            let index = workspace
+                .agents
+                .iter()
+                .position(|agent| agent.id == "agent-review")
+                .unwrap();
+            workspace.agents.remove(index)
+        };
+        child.parent_agent_id = Some(PARENT.into());
+        let mut other = state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == "ws-awayuki-main")
+            .unwrap()
+            .clone();
+        other.id = "ws-other-worktree".into();
+        other.name = "other-worktree".into();
+        other.pull_request = None;
+        other.diff_stat = None;
+        other.agents = vec![child];
+        state.workspaces.push(other);
+    });
+    let row = rt
+        .state
+        .track_rows()
+        .into_iter()
+        .find(|row| row.id == "agent-review")
+        .expect("child in the other workspace");
+    let meta = row.meta.as_ref().expect("workspace meta");
+    assert_eq!(meta.host, None);
+    assert_eq!(meta.project, None);
+    assert_eq!(meta.workspace.as_deref(), Some("other-worktree"));
+    assert!(meta.pull_request.is_none());
+    assert!(meta.diff.is_none());
+
+    rt.frame(1.0 / 60.0);
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("child-meta-agent-review-workspace").is_some());
+}
+
+#[test]
+fn remote_child_must_name_the_parent_host_and_archive_state_is_per_host() {
+    let (mut rt, _rx) = runtime();
+    remote_child_state(&mut rt);
+    rt.update(|state, _| {
+        let remote = state.host_directories.get_mut("remote").unwrap();
+        remote.workspaces[0].agents[0].parent_server_id = Some("other-host".into());
+    });
+    assert!(rt.state.track_rows().is_empty());
+
+    // Same agent id on the displayed host and on the remote host: archiving one leaves the other.
+    rt.update(|state, _| {
+        let remote = state.host_directories.get_mut("remote").unwrap();
+        remote.workspaces[0].agents[0].parent_server_id = Some("local".into());
+        let parent_workspace = state.selected_workspace.clone();
+        let local = state
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == parent_workspace)
+            .unwrap();
+        local.agents.push(crate::state::AgentSession {
+            id: "agent-review".into(),
+            title: "Local sibling".into(),
+            parent_agent_id: Some(PARENT.into()),
+            ..Default::default()
+        });
+    });
+    assert_eq!(
+        rt.state
+            .track_rows()
+            .iter()
+            .filter(|row| row.id == "agent-review")
+            .count(),
+        2
+    );
+    rt.update(|state, _| state.archive_child_on("agent-review", Some("remote")));
+    let rows = rt.state.track_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Local sibling");
+    rt.update(|state, _| {
+        state.finish_host_child_archive("remote", "agent-review", Some("offline"));
+        state.detach_child_on("agent-review", Some("remote"));
+    });
+    assert!(
+        rt.state
+            .track_pending_on("agent-review", false, Some("remote"))
+    );
+    assert!(!rt.state.track_pending_on("agent-review", false, None));
+    rt.update(|state, _| {
+        state.apply_track(TrackEvent::Finished {
+            command: TrackCommand::Detach {
+                parent: PARENT.into(),
+                child: "agent-review".into(),
+                server_id: Some("remote".into()),
+            },
+            error: None,
+        });
+    });
+    let rows = rt.state.track_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Local sibling");
+    // A directory read that started before the detach must not bring the child back.
+    rt.update(|state, _| {
+        let remote = state.host_directories.get_mut("remote").unwrap();
+        let agent = &mut remote.workspaces[0].agents[0];
+        agent.parent_agent_id = Some(PARENT.into());
+        agent.parent_server_id = Some("local".into());
+    });
+    let rows = rt.state.track_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Local sibling");
+}
+
+#[test]
+fn bulk_archive_leaves_another_hosts_children_to_individual_actions() {
+    let (mut rt, rx) = runtime();
+    remote_child_state(&mut rt);
+    rt.update(|state, _| state.archive_finished_children());
+    assert!(rx.try_recv().is_err(), "remote bulk archive is not sent");
+    assert!(
+        rt.state
+            .track_rows()
+            .iter()
+            .any(|row| row.id == "agent-review"),
+        "the remote child stays listed for its explicit archive action"
+    );
+}
+
+#[test]
+fn remote_child_opens_on_its_host_and_actions_target_that_host() {
+    let (mut rt, rx) = runtime();
+    remote_child_state(&mut rt);
+    rt.update(|state, _| state.archive_child_on("agent-review", Some("remote")));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(BridgeCommand::ArchiveHostAgents {
+            server_id,
+            agent_ids,
+        }) if server_id == "remote" && agent_ids == ["agent-review"]
+    ));
+    rt.update(|state, _| state.finish_host_child_archive("remote", "agent-review", None));
+    assert!(rt.state.track_rows().is_empty());
+
+    let (mut rt2, rx2) = runtime();
+    remote_child_state(&mut rt2);
+    rt2.update(|state, _| state.detach_child_on("agent-review", Some("remote")));
+    assert!(matches!(
+        rx2.try_recv(),
+        Ok(BridgeCommand::DetachHostAgent { server_id, parent, child })
+            if server_id == "remote" && parent == PARENT && child == "agent-review"
+    ));
+    assert!(
+        rt2.state
+            .track_rows()
+            .iter()
+            .any(|row| row.id == "agent-review"),
+        "detach keeps the row while pending"
+    );
+
+    let (mut rt3, _rx3) = runtime();
+    remote_child_state(&mut rt3);
+    rt3.update(|state, _| {
+        state.connected_hosts = vec![
+            serde_json::from_value(serde_json::json!({
+                "registrationId": "r", "serverId": "remote", "label": "Remote",
+                "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                "status": "online", "targetDescription": "remote", "lastOnlineAt": null,
+                "nextRetryAt": null, "error": null
+            }))
+            .unwrap(),
+        ];
+    });
+    let row = rt3
+        .state
+        .track_rows()
+        .into_iter()
+        .find(|row| row.id == "agent-review")
+        .expect("remote child");
+    rt3.update(|state, _| state.open_child(&row));
+    assert!(
+        rt3.state
+            .pending_agent_link
+            .as_ref()
+            .is_some_and(|link| link.server_id == "remote" && link.agent_id == "agent-review")
+    );
+    assert_eq!(rt3.state.active_host.as_deref(), Some("remote"));
+}
+
 #[test]
 fn host_flags_gate_track_lists_and_actions_independently() {
     let (mut rt, rx) = runtime();
@@ -193,6 +481,7 @@ fn detach_targets_only_a_paseo_child_and_preserves_selection() {
     let command = TrackCommand::Detach {
         parent: PARENT.into(),
         child: "agent-review".into(),
+        server_id: None,
     };
     assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Track(sent)) if sent == command));
     receive(
