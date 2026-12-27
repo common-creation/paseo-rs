@@ -179,7 +179,7 @@ fn next_steps(home: &Path, paired: bool) -> String {
         "\nNext steps:\n\
          1. Open Paseo and {open}\n\
          2. Web app: https://app.paseo.sh\n\
-         3. Desktop app: https://github.com/mohemohe/paseo-rs/releases\n\
+         3. Desktop app: https://github.com/common-creation/paseo-rs/releases\n\
          4. Docs: https://paseo.sh/docs\n\
          5. Example: paseo-rs run --home {home} --output-schema schema.json \"extract fields\"\n\
          \nCLI quick reference:\n\

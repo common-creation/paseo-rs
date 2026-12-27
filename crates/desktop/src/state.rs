@@ -2578,6 +2578,7 @@ pub struct State {
     pub(crate) plugin_key: Option<crate::shortcuts::PluginKey>,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
+    pub(crate) window_size: crate::window_size::SaveState,
     pub(crate) provider_cache: PreferenceStore,
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
     /// The open pages of the sidebar's display menu.
@@ -3128,6 +3129,7 @@ impl Default for State {
             plugin_runs: 0,
             plugin_key: None,
             prefs: PreferenceStore::in_memory(),
+            window_size: Default::default(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
             sidebar_menu: Default::default(),

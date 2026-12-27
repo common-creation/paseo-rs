@@ -71,40 +71,40 @@ Client plugins run in [Boa](https://github.com/boa-dev/boa), and [Oxc](https://g
 - Voice: dictation, voice mode and the `speak` tool. The settings can be saved but do nothing. Not planned.
 - The web interface that the upstream daemon can serve, and a Docker image
 - Updating the daemon by remote request
-- A Nightly update channel ([#873](https://github.com/mohemohe/paseo-rs/issues/873))
+- A Nightly update channel ([#873](https://github.com/common-creation/paseo-rs/issues/873))
 - Interface languages other than English and Japanese
-- Markdown details: separate styles for h5 and h6, bullets that change with depth, and striped tables ([#64](https://github.com/mohemohe/paseo-rs/issues/64))
+- Markdown details: separate styles for h5 and h6, bullets that change with depth, and striped tables ([#64](https://github.com/common-creation/paseo-rs/issues/64))
 
 **On Linux and Windows**
 
 - Web pages inside the browser tab, which shows only the address bar, and therefore browser control by agents
-- HTML file previews and the plugin components `DocumentFrame` and `HtmlFrame` ([#958](https://github.com/mohemohe/paseo-rs/issues/958))
+- HTML file previews and the plugin components `DocumentFrame` and `HtmlFrame` ([#958](https://github.com/common-creation/paseo-rs/issues/958))
 - Desktop notifications
-- Windows only: terminals that survive a daemon restart ([#896](https://github.com/mohemohe/paseo-rs/issues/896))
+- Windows only: terminals that survive a daemon restart ([#896](https://github.com/common-creation/paseo-rs/issues/896))
 
 **In plugins**
 
 - Full React and React Native compatibility. The common components and hooks are there, but some are approximations.
 - Tunnel providers registered by plugins
 - Dynamic `import()` with a computed path
-- `Intl` in client plugins for languages other than English and Japanese, and `Intl.Segmenter`, `DisplayNames` and `DurationFormat` ([#958](https://github.com/mohemohe/paseo-rs/issues/958))
+- `Intl` in client plugins for languages other than English and Japanese, and `Intl.Segmenter`, `DisplayNames` and `DurationFormat` ([#958](https://github.com/common-creation/paseo-rs/issues/958))
 
 ## Implemented but not verified
 
-These exist in the code but have not been confirmed in real use. Reports are welcome in the [issues](https://github.com/mohemohe/paseo-rs/issues).
+These exist in the code but have not been confirmed in real use. Reports are welcome in the [issues](https://github.com/common-creation/paseo-rs/issues).
 
-- **Linux and Windows as a whole.** In particular: in-app updates, the native file dialogs, Windows named pipes, and the check of who connects to the browser proxy on Windows ([#873](https://github.com/mohemohe/paseo-rs/issues/873))
+- **Linux and Windows as a whole.** In particular: in-app updates, the native file dialogs, Windows named pipes, and the check of who connects to the browser proxy on Windows ([#873](https://github.com/common-creation/paseo-rs/issues/873))
 - **The Intel build for macOS**
 - **In-app updates from a published release.** v0.1.0 does not contain the updater, so no public release has been updated this way yet.
 - **Real agents and services.** Automated tests use stand-ins for the agent CLIs, GitHub, GitLab, Gitea, the usage APIs, Paseo Hub, the relay server, public tunnels and push notifications. They do not show that the real ones work in every case.
-- **Some native macOS actions.** Attaching files through the Open panel, dragging them from Finder, pasting from the system clipboard, and a full pass through the interface with the real Claude Code CLI still need a check by hand ([#30](https://github.com/mohemohe/paseo-rs/issues/30))
+- **Some native macOS actions.** Attaching files through the Open panel, dragging them from Finder, pasting from the system clipboard, and a full pass through the interface with the real Claude Code CLI still need a check by hand ([#30](https://github.com/common-creation/paseo-rs/issues/30))
 - **The upstream mobile and web apps with the Paseo.rs daemon.** Only the upstream CLI and daemon are part of the interoperability tests.
 
 ## Install
 
 Agents need their own CLI, installed and signed in by you, for example [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Codex](https://github.com/openai/codex). Server plugins that use Node.js APIs also need `node` on `PATH`.
 
-Download a build from the [releases page](https://github.com/mohemohe/paseo-rs/releases):
+Download a build from the [releases page](https://github.com/common-creation/paseo-rs/releases):
 
 - **macOS:** open the `.dmg` and drag `Paseo.rs.app` to Applications. It is signed and notarized. The CLI is at `Paseo.rs.app/Contents/MacOS/paseo-rs`.
 - **Linux and Windows:** unpack the archive and run `paseo-desktop` or `paseo-rs`. The builds are not signed. Keep the programs together in one folder.
@@ -116,7 +116,7 @@ v0.1.0 is much older than this README and has no Intel build for macOS. Build fr
 You need Git and [rustup](https://rustup.rs/); `rust-toolchain.toml` selects Rust 1.99.1. On Linux, also install the packages listed in the `build-linux` job of [`release.yml`](.github/workflows/release.yml).
 
 ```sh
-git clone https://github.com/mohemohe/paseo-rs.git
+git clone https://github.com/common-creation/paseo-rs.git
 cd paseo-rs
 cargo build --workspace --locked
 ```
@@ -150,7 +150,7 @@ On macOS, `scripts/build_macos.sh` builds `dist/macos/release/Paseo.rs.app`.
 - **Direct TCP connections are not encrypted.** Keep the daemon on loopback and use the relay or SSH for remote access.
 - **The relay can be on.** With an existing `config.json` that does not mention it, the daemon connects to `relay.paseo.sh` so that paired devices can reach it. Set `daemon.relay.enabled` to `false` to turn it off.
 - **Usage meters read your login.** The daemon reads the Claude Code login from the Keychain or `~/.claude`, and that of Pi, and sends the token to Anthropic's API. Set `daemon.usage.enabled` to `false` to turn this off.
-- **The app checks for updates** at `mohemohe.github.io`. You can turn this off in the settings.
+- **The app checks for updates** at `common-creation.github.io`. You can turn this off in the settings.
 - **Archiving a worktree can delete ignored files** such as `.env`. Undo does not bring them back.
 
 ## Documentation

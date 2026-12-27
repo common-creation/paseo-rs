@@ -19,10 +19,10 @@ use std::time::Duration;
 use install::Installation;
 
 /// The releases page the indicator falls back to when the feed has no release URL.
-pub(crate) const RELEASES_URL: &str = "https://github.com/mohemohe/paseo-rs/releases";
+pub(crate) const RELEASES_URL: &str = "https://github.com/common-creation/paseo-rs/releases";
 /// Where the files of a release are downloaded from.
-const DOWNLOADS_URL: &str = "https://github.com/mohemohe/paseo-rs/releases/download/";
-const FEED_HOST: &str = "mohemohe.github.io";
+const DOWNLOADS_URL: &str = "https://github.com/common-creation/paseo-rs/releases/download/";
+const FEED_HOST: &str = "common-creation.github.io";
 const FEED_PATH: &str = "/paseo-rs/update.json";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;

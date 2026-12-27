@@ -51,6 +51,7 @@ const PANEL_STATE_KEY: &str = "panel-state";
 pub(crate) const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
 pub(crate) const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
 const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
+pub(crate) const WINDOW_SIZE_KEY: &str = "@paseo:window-size";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +109,18 @@ impl PreferenceStore {
 
     pub fn default_path(home: &Path) -> PathBuf {
         home.join("desktop/storage.json")
+    }
+    pub(crate) fn window_size(&self) -> Option<(f32, f32)> {
+        let value = self.get(WINDOW_SIZE_KEY)?;
+        let width = value.get("width")?.as_f64()? as f32;
+        let height = value.get("height")?.as_f64()? as f32;
+        crate::window_size::valid_size(width, height)
+    }
+    pub(crate) fn save_window_size(&mut self, size: (f32, f32)) {
+        if self.corrupt || self.window_size() == Some(size) {
+            return;
+        }
+        self.set(WINDOW_SIZE_KEY, json!({"width": size.0, "height": size.1}));
     }
     pub(crate) fn cache_dir(home: &Path) -> PathBuf {
         home.join("desktop/cache")

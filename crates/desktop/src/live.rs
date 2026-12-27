@@ -1932,6 +1932,7 @@ pub(crate) fn disconnect_bridge(state: &mut State, _tx: &mut Tx) {
 pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx) {
     state.flush_composer();
     state.flush_layout();
+    crate::window_size::flush(state);
     state.flush_saved_timelines();
     disconnect_bridge(state, tx);
     let bridge = state.bridge_done.take();
