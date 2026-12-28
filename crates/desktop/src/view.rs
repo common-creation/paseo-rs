@@ -724,7 +724,7 @@ pub(crate) fn error_banner(state: &State, t: &Theme) -> Option<El> {
 }
 
 /// Upstream `hostRefusal`: the title and what to do.
-fn refusal_copy(reason: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn refusal_copy(reason: &str) -> Option<(&'static str, &'static str)> {
     Some(match reason {
         "password_required" => (
             "パスワードが必要です",

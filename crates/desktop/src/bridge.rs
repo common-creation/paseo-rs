@@ -7521,6 +7521,10 @@ fn provider_config(mut config: paseo_protocol::MutableDaemonConfig) -> serde_jso
 
 fn connected_host_error(lang: Lang, error: paseo_client::ClientError) -> String {
     let (code, message) = client_error_parts(lang, error);
+    // The daemon says these in English about the invitation of a link.
+    if let Some((_, text)) = code.as_deref().and_then(crate::view::refusal_copy) {
+        return tr(lang, text).to_owned();
+    }
     daemon_error_message(code, message)
 }
 

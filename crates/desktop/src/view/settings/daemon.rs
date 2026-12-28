@@ -1039,6 +1039,7 @@ mod tests {
         let saved = "relay://relay.example:443/srv?key=saved&ssl=true";
         for (link, asks, replaces) in [
             (saved.to_owned(), false, false),
+            (format!("{saved}&invite=x"), false, false),
             (saved.replace("&ssl=true", ""), true, false),
             (saved.replace("relay.example", "other.example"), true, false),
             (saved.replace("key=saved", "key=other"), true, true),

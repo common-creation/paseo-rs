@@ -148,6 +148,8 @@ fn with_credentials_of(saved: &str, next: String) -> String {
         return next;
     }
     offer.protected |= old.protected;
+    // An invitation is for an account of its own.
+    let old_password = old_password.filter(|_| offer.invite.is_none());
     offer.uri(password.or(old_password).as_deref())
 }
 
@@ -500,7 +502,8 @@ impl ConnectedHostsService {
             }
             // It takes a while, and the other hosts go on meanwhile.
             drop(state);
-            self.try_pairing(id, connection, pinned.as_deref())
+            *connection = self
+                .try_pairing(id, connection, pinned.as_deref())
                 .await?;
             state = self.writable().await?;
             index = state.index(id)?;

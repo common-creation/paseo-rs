@@ -426,7 +426,7 @@ pub(super) fn send_change(state: &mut State, command: impl FnOnce(String) -> Bri
         (!sent).then(|| tr(state.settings.lang(), "ホストが利用できません").into());
 }
 
-fn decode_query_component(value: &str) -> String {
+pub(super) fn decode_query_component(value: &str) -> String {
     let mut bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     while let Some((&byte, rest)) = bytes.split_first() {

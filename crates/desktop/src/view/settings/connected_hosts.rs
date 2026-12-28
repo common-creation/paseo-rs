@@ -59,7 +59,10 @@ fn registration_row(lang: Lang, host: &ConnectedHost, active: bool, t: &Theme) -
     }
     details.push(status_label(lang, host.status).into());
     if let Some(error) = host.error.as_option() {
-        details.push(error.message.clone());
+        details.push(match crate::view::refusal_copy(&error.code) {
+            Some((_, text)) => tr(lang, text).to_owned(),
+            None => error.message.clone(),
+        });
     }
     let id = host.registration_id.clone();
     let enabled = host.enabled;

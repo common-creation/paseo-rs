@@ -13,6 +13,8 @@ pub(super) struct Target {
     pub tls: bool,
     pub origin: String,
     pub password: Option<String>,
+    /// Lets this daemon in once and has the host remember its key.
+    pub invite: Option<String>,
     pub ssh: Option<SshTarget>,
     pub socket_path: Option<String>,
     pub pipe: bool,
@@ -196,6 +198,7 @@ fn parse_ssh(raw: &str) -> Result<Target, Error> {
         tls: false,
         origin: format!("ssh://{host_display}{ssh_port_suffix} (daemon port {daemon_port})"),
         password,
+        invite: None,
         ssh: Some(SshTarget {
             user,
             host,
@@ -231,6 +234,7 @@ fn parse_socket(raw: &str) -> Result<Option<Target>, Error> {
         tls: false,
         origin: format!("{scheme}://{socket_path}"),
         password: None,
+        invite: None,
         ssh: None,
         socket_path: Some(socket_path.to_owned()),
         pipe: pipe_prefix,
@@ -250,6 +254,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
             tls: false,
             origin: offer.description(),
             password,
+            invite: offer.invite.clone().filter(|invite| !invite.is_empty()),
             ssh: None,
             socket_path: None,
             pipe: false,
@@ -319,6 +324,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         path => path,
     };
     let mut password = None;
+    let mut invite = None;
     let mut query = Vec::new();
     for part in uri
         .query()
@@ -330,6 +336,9 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         match decode(key).as_str() {
             "password" => {
                 password.get_or_insert_with(|| decode(value));
+            }
+            "invite" if tcp => {
+                invite.get_or_insert_with(|| decode(value));
             }
             "ssl" if tcp && tcp_ssl.is_none() => tcp_ssl = Some(decode(value) == "true"),
             _ if tcp => (),
@@ -363,6 +372,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         tls,
         origin,
         password: password.filter(|s| !tcp || !s.is_empty()),
+        invite: invite.filter(|s| !s.is_empty()),
         ssh: None,
         socket_path: None,
         pipe: false,
@@ -370,9 +380,53 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     })
 }
 
+/// The connection once its invitation is used up. The password beside it is for the owner, and
+/// not for the account of the invitation.
+pub(super) fn without_invite(connection: &str) -> String {
+    if let Some(Ok((mut offer, _))) = paseo_relay::Offer::parse(connection) {
+        offer.invite = None;
+        return offer.uri(None);
+    }
+    let Some((address, query)) = connection.trim().split_once('?') else {
+        return connection.to_owned();
+    };
+    let kept = |part: &&str| {
+        let key = decode(part.split_once('=').map_or(*part, |(key, _)| key));
+        key != "invite" && key != "password"
+    };
+    let query: Vec<_> = query.split('&').filter(kept).collect();
+    match query.is_empty() {
+        true => address.to_owned(),
+        false => format!("{address}?{}", query.join("&")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invitation_is_read_and_removed() {
+        for (raw, invite, without) in [
+            (
+                "tcp://host:1?ssl=true&password=a%20b&%69nvite=x%2By",
+                "x+y",
+                "tcp://host:1?ssl=true",
+            ),
+            ("tcp://host:1?invite=x", "x", "tcp://host:1"),
+            (
+                "relay://relay.example:443/srv?key=k&password=p&invite=x",
+                "x",
+                "relay://relay.example:443/srv?key=k",
+            ),
+        ] {
+            assert_eq!(parse(raw).unwrap().invite.as_deref(), Some(invite));
+            assert_eq!(without_invite(raw), without);
+            assert_eq!(parse(without).unwrap().invite, None);
+        }
+        assert_eq!(parse("tcp://host:1?invite=").unwrap().invite, None);
+    }
+
     #[test]
     fn public_descriptions() {
         for (raw, expected) in [

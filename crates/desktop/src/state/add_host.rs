@@ -102,6 +102,20 @@ pub(crate) fn is_pairing_link(text: &str) -> bool {
         || text.contains("#connect=")
 }
 
+/// Whether the text is a `tcp://` address with an invitation, and then whether it can be used
+/// (upstream `readDirectInviteLink`).
+fn direct_invite(text: &str) -> Option<bool> {
+    let text = text.trim();
+    let scheme = text.get(..6)?;
+    let (_, query) = text.split_once('?')?;
+    let invited = scheme.eq_ignore_ascii_case("tcp://")
+        && query.split('&').any(|part| {
+            let key = part.split_once('=').map_or(part, |(key, _)| key);
+            connected_hosts::decode_query_component(key) == "invite"
+        });
+    invited.then(|| parse_daemon_endpoint(text).is_ok_and(|endpoint| endpoint.invite.is_some()))
+}
+
 /// Whether the fields for host, port and TLS cannot hold the address.
 fn only_uri(text: &str) -> bool {
     let text = text.trim();
@@ -110,7 +124,10 @@ fn only_uri(text: &str) -> bool {
             .iter()
             .any(|known| scheme.eq_ignore_ascii_case(known))
     });
-    is_pairing_link(text) || other_scheme || text.starts_with(['/', '~', '\\'])
+    is_pairing_link(text)
+        || direct_invite(text).is_some()
+        || other_scheme
+        || text.starts_with(['/', '~', '\\'])
 }
 
 fn split_address(text: &str) -> Address {
@@ -258,7 +275,7 @@ impl AddHostForm {
                 if link.is_empty() {
                     return Err("ペアリングリンクを貼り付けてください（.../#offer=...）");
                 }
-                if !is_pairing_link(link) {
+                if !is_pairing_link(link) && direct_invite(link) != Some(true) {
                     return Err("リンクには#offer=...が必要です");
                 }
                 parse_daemon_endpoint(link).map_err(|_| "無効なペアリングリンク")?;
@@ -273,6 +290,8 @@ impl AddHostForm {
             let uri = normalize_connected_host(self.connection.text.trim());
             return if uri.is_empty() {
                 Err("無効な接続")
+            } else if direct_invite(&uri) == Some(false) {
+                Err("無効な招待リンク")
             } else {
                 Ok(uri)
             };
@@ -333,7 +352,9 @@ pub(crate) fn submit_connected_host(state: &mut State) {
     let label = form.label.text.trim();
     let label = (!label.is_empty()).then(|| label.to_owned());
     let endpoint = parse_daemon_endpoint(&connection).ok();
-    let has_password = endpoint.as_ref().is_some_and(|own| own.password.is_some());
+    let has_credentials = endpoint
+        .as_ref()
+        .is_some_and(|own| own.password.is_some() || own.invite.is_some());
     let Some(DaemonTransport::Relay(offer)) = endpoint.map(|own| own.transport) else {
         connected_hosts::send_change(state, |server_id| BridgeCommand::AddConnectedHost {
             server_id,
@@ -380,7 +401,7 @@ pub(crate) fn submit_connected_host(state: &mut State) {
         return;
     };
     let online = saved.enabled && saved.status == HostStatus::Online;
-    if question.is_none() && online && label.is_none() && !has_password {
+    if question.is_none() && online && label.is_none() && !has_credentials {
         // It is connected this way already.
         management.close_dialog();
         return;
@@ -424,6 +445,24 @@ mod tests {
             connection: TextEdit::new(connection),
             ..AddHostForm::new(step)
         }
+    }
+
+    #[test]
+    fn an_address_with_an_invitation_is_a_link() {
+        let link = "tcp://host:1?ssl=true&invite=x";
+        for step in [AddHostStep::Link, AddHostStep::Direct] {
+            let mut form = form(step, link);
+            assert_eq!(form.target(), Ok(link.to_owned()));
+        }
+        let mut fields = form(AddHostStep::Direct, link);
+        fields.commit_host();
+        assert!(fields.uri && !fields.can_leave_uri());
+        for useless in ["tcp://host:1?invite=", "tcp://host:1?%69nvite"] {
+            let refused = form(AddHostStep::Direct, useless).target();
+            assert_eq!(refused, Err("無効な招待リンク"), "{useless}");
+            assert!(form(AddHostStep::Link, useless).target().is_err());
+        }
+        assert!(form(AddHostStep::Link, "tcp://host:1").target().is_err());
     }
 
     #[test]

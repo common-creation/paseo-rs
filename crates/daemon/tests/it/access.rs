@@ -168,6 +168,86 @@ async fn invite(socket: &mut ClientWebSocket, label: &str) -> String {
 }
 
 #[tokio::test]
+async fn an_invited_daemon_links_the_host_and_comes_back_with_its_key() {
+    let (home, manager_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let host = start_test_daemon(&home).await;
+    let mut owner = local(&host, &home).await;
+    let mut manager = Some(start_test_daemon(&manager_home).await);
+    let mut open = Device::new("open")
+        .admitted(manager.as_ref().unwrap(), json!({}))
+        .await
+        .0;
+    let address = format!("tcp://{}", host.local_addr());
+    let add = async |socket: &mut ClientWebSocket, link: String| {
+        let add = json!({"type":"hosts.add.request","input":{"connection":link}});
+        call(socket, add).await["host"]["registrationId"].clone()
+    };
+    let settled = async |socket: &mut ClientWebSocket, id: &Value| {
+        bounded(async {
+            loop {
+                let hosts = call(socket, json!({"type":"hosts.list.request"})).await;
+                let hosts = hosts["directory"]["hosts"].as_array().unwrap();
+                let host = hosts.iter().find(|host| host["registrationId"] == *id);
+                let host = host.unwrap().clone();
+                if host["status"] == "online" || host["status"] == "error" {
+                    return host;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    };
+    let stored = || std::fs::read_to_string(manager_home.path().join("hosts.json")).unwrap();
+
+    // An open host lets the daemon in, but not with the invitation.
+    let id = add(
+        &mut open,
+        format!("{address}?password=x&invite=paseo_inv_wrong"),
+    )
+    .await;
+    let refused = settled(&mut open, &id).await;
+    assert_eq!(refused["error"]["code"], "invalid_invite", "{refused}");
+    let remove = json!({"type":"hosts.remove.request","registrationId":id});
+    call(&mut open, remove).await;
+
+    set_mode(&mut owner, "protected").await;
+    let token = invite(&mut owner, "Manager").await;
+    let link = format!("{address}?invite={token}&password=unused");
+    let id = add(&mut open, link.clone()).await;
+    let online = settled(&mut open, &id).await;
+    assert_eq!(online["status"], "online", "{online}");
+    assert_eq!(
+        online["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+    let saved = stored();
+    assert!(
+        !saved.contains(&token) && !saved.contains("unused"),
+        "{saved}"
+    );
+    assert!(saved.contains(&address));
+
+    // The key alone gets in later, also when the daemon stopped before it saved that.
+    for forgot in [false, true] {
+        shutdown_cleanly(manager.take().unwrap()).await;
+        if forgot {
+            let mut rows: Value = serde_json::from_str(&stored()).unwrap();
+            rows[0]["connection"] = json!(link.replace("&password=unused", ""));
+            std::fs::write(manager_home.path().join("hosts.json"), rows.to_string()).unwrap();
+        }
+        let again = manager.insert(start_test_daemon(&manager_home).await);
+        let mut open = Device::new("open").admitted(again, json!({})).await.0;
+        let online = settled(&mut open, &id).await;
+        assert_eq!(online["status"], "online", "{online}");
+        assert!(!stored().contains(&token));
+    }
+    let accounts = call(&mut owner, json!({"type":"access.accounts.list.request"})).await;
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 2);
+    shutdown_cleanly(manager.unwrap()).await;
+    shutdown_cleanly(host).await;
+}
+
+#[tokio::test]
 async fn an_invited_device_joins_and_leaves_with_its_account() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start_test_daemon(&home).await;
