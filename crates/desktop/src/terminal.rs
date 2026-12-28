@@ -2560,11 +2560,11 @@ mod tests {
                 "{label} in {texts:?}"
             );
         }
-        // The terminal item shows upstream v0.20.3's Mod+Shift+T hint.
+        // The terminal item shows upstream's Ctrl+Shift+` hint.
         assert!(
             texts
                 .iter()
-                .any(|text| text.ends_with('T') && text.contains('⇧')),
+                .any(|text| text.ends_with('`') && text.contains('⇧')),
             "terminal shortcut hint in {texts:?}"
         );
         rt.click("new-tab-edit-terminal-profiles");

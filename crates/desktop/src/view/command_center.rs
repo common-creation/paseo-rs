@@ -286,6 +286,7 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                 ActionKind::File(_) => builtin(&icons::FILE),
                 ActionKind::Workspace(kind) => match kind {
                     WorkspaceAction::NewAgent => builtin(&icons::PLUS),
+                    WorkspaceAction::ReopenTab => builtin(icons::named("rotate-ccw")),
                     WorkspaceAction::Pin(true) => builtin(&icons::PIN),
                     WorkspaceAction::Pin(false) => builtin(&icons::PIN_OFF),
                     WorkspaceAction::Rename => builtin(&icons::PENCIL),

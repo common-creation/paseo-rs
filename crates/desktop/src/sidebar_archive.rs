@@ -978,6 +978,12 @@ pub(crate) fn tick(state: &mut State, tx: &mut Tx) -> bool {
             tx.wake_after_key(WakeKey::new(0x746f6173), toast.expires - now);
         }
     }
+    if state.closed_tabs.has_notice() {
+        match crate::closed_tabs::expire(state, now) {
+            Some(rest) => tx.wake_after_key(WakeKey::new(0x636c6f73), rest),
+            None => changed = true,
+        }
+    }
     clear_hidden_selection(state, f32::INFINITY) || changed
 }
 
@@ -1083,7 +1089,20 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
         )
 }
 
-fn notification(state: &State, t: &Theme, message: &str, key: &str, undoable: bool) -> El {
+/// What a notice's button undoes, and the shortcut that does the same.
+struct NoticeUndo {
+    key: &'static str,
+    shortcut: Option<&'static str>,
+    run: fn(&mut State),
+}
+
+fn notification(
+    state: &State,
+    t: &Theme,
+    message: &str,
+    key: &str,
+    undo: Option<NoticeUndo>,
+) -> El {
     let mut card = card(state, t)
         .key(key)
         .role("alert")
@@ -1096,20 +1115,13 @@ fn notification(state: &State, t: &Theme, message: &str, key: &str, undoable: bo
                 .min_w(0.0)
                 .wrap(),
         );
-    if undoable {
-        card.push_child(
-            button(
-                "workspace-archived-toast-undo",
-                tr(state.settings.lang(), "元に戻す"),
-                t,
-                true,
-            )
-            .help(tr(state.settings.lang(), "元に戻す"))
-            .help_keys(crate::shortcuts::caps(crate::shortcuts::UNDO, state))
-            .on_press(|state: &mut State| {
-                undo(state);
-            }),
-        );
+    if let Some(undo) = undo {
+        let label = tr(state.settings.lang(), "元に戻す");
+        let mut button = button(undo.key, label, t, true).help(label);
+        if let Some(shortcut) = undo.shortcut {
+            button = button.help_keys(crate::shortcuts::caps(shortcut, state));
+        }
+        card.push_child(button.on_press(undo.run));
     } else {
         card = card.px(12.0).py(8.0);
     }
@@ -1119,6 +1131,8 @@ fn notification(state: &State, t: &Theme, message: &str, key: &str, undoable: bo
 fn notifies(state: &State) -> bool {
     state.archive.notice.is_some()
         || state.archive.toast.is_some()
+        || !state.agent_reloads.is_empty()
+        || crate::closed_tabs::notice(state).is_some()
         || crate::terminal_files::uploading(state).is_some()
 }
 
@@ -1136,8 +1150,13 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
             t,
             message,
             "terminal-file-uploading",
-            false,
+            None,
         ));
+        clearance += 64.0;
+    }
+    if !state.agent_reloads.is_empty() {
+        let message = tr(state.settings.lang(), "エージェントを再読み込み中…");
+        cards.push_child(notification(state, t, message, "agent-reloading", None));
         clearance += 64.0;
     }
     if let Some(notice) = notice {
@@ -1146,7 +1165,7 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
             t,
             &notice.message,
             "sidebar-toast",
-            false,
+            None,
         ));
         clearance += 64.0;
     }
@@ -1156,7 +1175,33 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
             t,
             &toast.message,
             "workspace-archived-toast",
-            state.archive.batches.last().is_some_and(|b| b.undoable),
+            state
+                .archive
+                .batches
+                .last()
+                .is_some_and(|b| b.undoable)
+                .then_some(NoticeUndo {
+                    key: "workspace-archived-toast-undo",
+                    shortcut: Some(crate::shortcuts::UNDO),
+                    run: |state| {
+                        undo(state);
+                    },
+                }),
+        ));
+        clearance += 64.0;
+    }
+    if let Some((message, single)) = crate::closed_tabs::notice(state) {
+        let undo = NoticeUndo {
+            key: "agent-archived-toast-undo",
+            shortcut: single.then_some(crate::shortcuts::REOPEN_TAB),
+            run: crate::closed_tabs::undo,
+        };
+        cards.push_child(notification(
+            state,
+            t,
+            &message,
+            "agent-archived-toast",
+            Some(undo),
         ));
         clearance += 64.0;
     }

@@ -1222,9 +1222,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HistoryFailed {
                 request_id,
                 message,
-            } => sidebar_actions::history_failed(state, &request_id, message),
-            BridgeEvent::HistoryRefreshed { request_id } => {
-                sidebar_actions::reconcile_history_open(state, Some(&request_id))
+            } => {
+                if !crate::tab_menu::reloaded(state, &request_id, Err(&message))
+                    && !crate::closed_tabs::failed(state, &request_id, &message)
+                {
+                    sidebar_actions::history_failed(state, &request_id, message);
+                }
+            }
+            BridgeEvent::HistoryRefreshed {
+                request_id,
+                diverged,
+            } => {
+                if !crate::tab_menu::reloaded(state, &request_id, Ok(diverged))
+                    && !crate::closed_tabs::refreshed(state, &request_id, diverged)
+                {
+                    sidebar_actions::reconcile_history_open(state, Some(&request_id));
+                }
             }
             // The host being left still answers until the switch is done.
             BridgeEvent::UsageReports { .. } | BridgeEvent::UsageFailed { .. }

@@ -31,9 +31,9 @@ use paseo_protocol::workspace::{
     WorkspaceProjectDescriptor, WorkspaceStatus,
 };
 use paseo_protocol::{
-    AgentDirectoryFilter, AgentDirectoryResponseEntry, AgentSnapshot, AgentSort, AgentSortKey,
-    FetchAgentHistoryRequestPayload, OptionalNullable, PageRequest, SessionInboundMessage,
-    SessionOutboundMessage, SortDirection,
+    AgentDirectoryFilter, AgentDirectoryResponseEntry, AgentRefreshedStatusPayload, AgentSnapshot,
+    AgentSort, AgentSortKey, FetchAgentHistoryRequestPayload, OptionalNullable, PageRequest,
+    SessionInboundMessage, SessionOutboundMessage, SortDirection,
 };
 
 use crate::agent_usage::AgentRef;
@@ -918,8 +918,11 @@ impl SidebarRequests {
                     return None;
                 }
                 self.pending.remove(id);
+                let status = AgentRefreshedStatusPayload::from_status_value(&payload.to_value());
+                let diverged = status.is_some_and(|status| status.history_diverged == Some(true));
                 observed.events.push(BridgeEvent::HistoryRefreshed {
                     request_id: id.to_owned(),
+                    diverged,
                 });
             }
             SessionOutboundMessage::OtherStatus { payload } => {
@@ -2412,10 +2415,10 @@ mod tests {
             json!({"type":"refresh_agent_request","agentId":"a","requestId":"r"})
         );
         let reply = session(
-            json!({"type":"status","payload":{"status":"agent_refreshed","agentId":"a","requestId":"r"}}),
+            json!({"type":"status","payload":{"status":"agent_refreshed","agentId":"a","requestId":"r","historyDiverged":true}}),
         );
         assert!(
-            matches!(sidebar.observe(&reply).unwrap().events.as_slice(),[BridgeEvent::HistoryRefreshed{request_id}] if request_id=="r")
+            matches!(sidebar.observe(&reply).unwrap().events.as_slice(),[BridgeEvent::HistoryRefreshed{request_id, diverged: true}] if request_id=="r")
         );
         assert!(sidebar.observe(&reply).is_none());
         sidebar.refresh_request("f".into(), "a".into());

@@ -261,7 +261,7 @@ fn exact_modifiers_and_command_center_guard() {
     let mut rt = runtime(State::default());
     rt.click(crate::view::COMPOSER_INPUT_KEY);
     rt.update(|s, tx| {
-        // Cmd+Shift+T opens a terminal, as in upstream v0.20.3.
+        // Cmd+Shift+T opens a closed tab again, and Ctrl+Shift+` a terminal, as upstream does.
         for e in [alt('w'), alt('P'), alt('W'), cmd('O')] {
             assert!(!crate::on_key(s, &e, tx));
         }

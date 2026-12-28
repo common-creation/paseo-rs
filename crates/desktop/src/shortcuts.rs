@@ -253,6 +253,7 @@ enum Action {
     AdjacentTab(isize),
     Tab(usize),
     Close,
+    ReopenTab,
     SaveFile,
     Focus,
     Explorer,
@@ -309,7 +310,12 @@ pub(crate) const BROWSER_TAB: &str = if MAC {
 } else {
     "workspace-tab-target-browser-ctrl-shift-b-non-mac"
 };
-// Upstream v0.20.3 binds Cmd+Shift+T on macOS and Ctrl+Shift+T elsewhere.
+pub(crate) const REOPEN_TAB: &str = if MAC {
+    "workspace-tab-reopen-closed-cmd-shift-t-mac"
+} else {
+    "workspace-tab-reopen-closed-ctrl-shift-t-non-mac"
+};
+// As upstream, it keeps the id of its former Cmd/Ctrl+Shift+T, so what the user chose survives.
 pub(crate) const NEW_TERMINAL: &str = if MAC {
     "workspace-terminal-new-cmd-shift-t-mac"
 } else {
@@ -670,7 +676,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         NEW_TERMINAL,
         TABS,
         "新しいターミナル",
-        "mod+shift+t",
+        "ctrl+shift+`",
         NewTerminal,
     );
     add(
@@ -712,6 +718,13 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         "現在のタブを閉じる",
         "mod+w",
         Close,
+    );
+    add(
+        REOPEN_TAB,
+        TABS,
+        "閉じたタブを開く",
+        "mod+shift+t",
+        ReopenTab,
     );
     add(
         if MAC {
@@ -1082,6 +1095,10 @@ impl Binding {
                 panes_available(state)
                     && !(matches!(pane.action, PaneAction::FocusPane(_)) && tx.text_focused())
             }
+            // Elsewhere than on macOS a focused terminal keeps the chord.
+            ReopenTab => {
+                state.selected_workspace().is_some() && (MAC || !crate::terminal::focused(tx))
+            }
             NewTab | Explorer | BrowserTab | NewTerminal => {
                 state.selected_workspace().is_some()
                     && !matches!(
@@ -1429,7 +1446,9 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
                 binding.action.run(state);
             }
         }
-        NewTab | Explorer | BrowserTab | NewTerminal if tx.key_repeat() => return true,
+        NewTab | Explorer | BrowserTab | NewTerminal | ReopenTab if tx.key_repeat() => {
+            return true;
+        }
         Explorer => state.toggle_explorer(),
         NewTab => state::set_open_menu(
             state,
@@ -1446,6 +1465,9 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
         }
         Close => {
             state.close_active_tab();
+        }
+        ReopenTab => {
+            crate::closed_tabs::reopen(state);
         }
     }
     true

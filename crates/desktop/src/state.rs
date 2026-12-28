@@ -558,6 +558,8 @@ pub enum ShellMenu {
     Scripts,
     /// The tab bar's "+" new-tab menu.
     NewTab,
+    /// The "+" menu of the Explorer's tabs.
+    ExplorerNewTab,
     /// The header's open-in-editor chevron menu.
     Editor,
     /// The header's git actions chevron menu.
@@ -2568,11 +2570,13 @@ pub struct State {
     pub(crate) file_discard: Option<file_tab::Discard>,
     /// Takes edits of an annotation that is already gone.
     pub(crate) idle_annotation: TextEdit,
-    /// The Explorer tab to ask about before it closes with unsaved changes, and its workspace.
-    pub(crate) explorer_discard: Option<(String, (String, PluginPanelTarget))>,
+    pub(crate) explorer_tab_actions: crate::explorer_tabs::ExplorerTabActions,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
-    pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
-    pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
+    /// The Explorer's tabs of each workspace where they were changed.
+    pub(crate) explorer_strips: BTreeMap<String, crate::explorer_tabs::ExplorerTabs>,
+    pub(crate) closed_tabs: crate::closed_tabs::ClosedTabs,
+    /// The agents that reload, by the request that asked for it.
+    pub(crate) agent_reloads: BTreeMap<String, String>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) timeline_transforms:
         std::cell::RefCell<crate::timeline_transform::TimelineTransforms>,
@@ -3124,10 +3128,11 @@ impl Default for State {
             vim: Default::default(),
             file_discard: None,
             idle_annotation: TextEdit::default(),
-            explorer_discard: None,
+            explorer_tab_actions: Default::default(),
             file_events: None,
-            explorer_agent_tabs: BTreeMap::new(),
-            explorer_panels: BTreeMap::new(),
+            explorer_strips: BTreeMap::new(),
+            closed_tabs: Default::default(),
+            agent_reloads: BTreeMap::new(),
             plugin_rows: Default::default(),
             timeline_transforms: Default::default(),
             plugin_navigation: std::cell::RefCell::new((
@@ -3409,8 +3414,7 @@ impl State {
         self.explorers.clear();
         self.files.clear();
         self.publish_unsaved();
-        self.explorer_agent_tabs.clear();
-        self.explorer_panels.clear();
+        self.explorer_strips.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
         };
@@ -3964,16 +3968,19 @@ impl State {
                 }
             }
             if self.page == Page::Workspace && self.explorer_open {
-                for (plugin, target) in self.open_explorer_agent_tabs() {
-                    open_panels.insert((plugin.clone(), target.clone(), "explorer".into()));
-                }
-                if let crate::explorer::ExplorerTab::Plugin {
-                    plugin_id,
-                    panel_id,
-                    agent_id: None,
-                } = self.explorer_tab()
-                {
-                    open_panels.insert((plugin_id, panel_id.as_str().into(), "explorer".into()));
+                let shown = self.explorer_tab();
+                for tab in self.explorer_tabs() {
+                    let mounted = tab == shown;
+                    if let crate::explorer::ExplorerTab::Plugin {
+                        plugin_id,
+                        panel_id,
+                        agent_id,
+                    } = tab
+                        && (mounted || agent_id.is_some())
+                    {
+                        let target = PluginPanelTarget { panel_id, agent_id };
+                        open_panels.insert((plugin_id, target, "explorer".into()));
+                    }
                 }
             }
         }
@@ -4225,12 +4232,13 @@ impl State {
         self.plugin_runtime_snapshots = snapshots;
         self.publish_unsaved();
         self.sync_settings_screen();
-        for tabs in self.explorer_agent_tabs.values_mut() {
-            tabs.retain(|(id, _)| allowed(id));
+        let shown = self.explorer_tab();
+        for strip in self.explorer_strips.values_mut() {
+            strip.tabs.retain(|tab| {
+                !matches!(tab, crate::explorer::ExplorerTab::Plugin { plugin_id, .. } if !allowed(plugin_id))
+            });
         }
-        let had_plugin = self.explorer_panels.contains_key(&self.selected_workspace);
-        self.explorer_panels.retain(|_, (id, _)| allowed(id));
-        if had_plugin && !self.explorer_panels.contains_key(&self.selected_workspace) {
+        if shown != self.explorer_tab() {
             self.ensure_explorer_root();
         }
         // The tab of one that is blocked says so, and offers to allow it.
@@ -4789,6 +4797,7 @@ impl State {
     }
 
     pub(crate) fn finish_tab_archive(&mut self, id: &str, error: Option<String>) {
+        crate::closed_tabs::archive_finished(self, id, error.is_some());
         let Some((ws, pane_id, index)) = self.pending_archives.remove(id) else {
             return;
         };
@@ -4826,6 +4835,10 @@ impl State {
     }
 
     pub(crate) fn fail_tab_archives(&mut self, reason: &str) {
+        self.closed_tabs.disconnected();
+        if !std::mem::take(&mut self.agent_reloads).is_empty() {
+            crate::sidebar_archive::toast(self, reason);
+        }
         let mut pending: Vec<_> = self
             .pending_archives
             .iter()
@@ -4848,6 +4861,11 @@ impl State {
                 .flat_map(|ws| &ws.agents)
                 .any(|a| a.id == *id)
         });
+        let connected = self.is_connected();
+        self.closed_tabs.listed(connected, |id| {
+            let mut agents = workspaces.iter().flat_map(|ws| &ws.agents);
+            agents.any(|agent| agent.id == id)
+        });
         // Move paging state only along with the rows it describes.
         let mut previous_pages = std::mem::take(&mut self.timeline_pages);
         for workspace in &mut workspaces {
@@ -4861,6 +4879,12 @@ impl State {
             else {
                 continue;
             };
+            // An agent that was just brought back is listed only later.
+            for agent in self.closed_tabs.reviving(&workspace.id) {
+                if !workspace.agents.iter().any(|a| a.id == agent.id) {
+                    workspace.agents.push(agent.clone());
+                }
+            }
             // The subscription can observe removal before the RPC reply.
             if !self.pending_archives.is_empty() {
                 for agent in &existing_workspace.agents {
@@ -4919,8 +4943,8 @@ impl State {
             file.close(self.bridge_commands.as_ref());
             false
         });
-        self.explorer_agent_tabs.retain(|id, _| retained(id));
-        self.explorer_panels.retain(|id, _| retained(id));
+        self.explorer_strips.retain(|id, _| retained(id));
+        self.closed_tabs.retain(retained);
         self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -4930,6 +4954,7 @@ impl State {
         });
         self.workspaces = workspaces;
         self.directory_loaded = true;
+        crate::closed_tabs::resume(self);
         let saved = self.saved_directory.take();
         if self.projects_loaded {
             self.sync_sidebar_order();
@@ -5941,6 +5966,17 @@ impl State {
             page.fail_older();
         }
         true
+    }
+
+    /// Reads what the host added to the conversation of an agent that it loaded again.
+    pub(crate) fn reread_timeline(&self, agent_id: &str) {
+        let shown = self.visible_agent_ids().any(|id| id == agent_id)
+            || self.chats.agents().contains(agent_id);
+        if shown && let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::RetryTimeline {
+                agent_id: agent_id.to_owned(),
+            });
+        }
     }
 
     #[cfg(test)]
@@ -7269,7 +7305,7 @@ fn mock_workspace(project_id: &str, project_name: &str) -> Workspace {
 }
 
 /// A merged mock pull request whose checks passed, as the screenshot's libesim rows show.
-fn mock_pull_request(number: u64) -> PullRequestHint {
+pub(crate) fn mock_pull_request(number: u64) -> PullRequestHint {
     PullRequestHint {
         number: Some(number),
         url: format!("https://github.com/example/libesim/pull/{number}"),
@@ -8785,6 +8821,8 @@ fn reset_displayed_host(state: &mut State) {
     state.open_created_workspace = None;
     state.creating_workspace = None;
     state.pending_archives.clear();
+    state.closed_tabs = Default::default();
+    state.agent_reloads.clear();
     state.closed_child_tabs.clear();
     state.tab_parents.clear();
     state.expanded_groups.clear();
@@ -9607,6 +9645,7 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 }
 
 pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) {
+    crate::tab_menu::remember_closed(state, &[WorkspaceTabSlot::Other(tab.clone())], &[]);
     crate::tab_menu::finish_close(state, vec![WorkspaceTabSlot::Other(tab.clone())], false);
 }
 

@@ -6,11 +6,12 @@ mod file_tab;
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
+use std::rc::Rc;
 
 use crate::agent_chat::Place;
 use crate::browser_element::{self, Annotation, ElementPick};
 use crate::composer;
-use rune::{Color, El, Icon, Key, KeyEvent, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, Key, KeyEvent, PointerPress, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextArea, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
@@ -2138,89 +2139,134 @@ impl WorkspaceView<'_> {
     }
 }
 
-// Layout reads and Drag coordinates are both relative to the unscrolled strip once
-// its origin is removed. Keep identities across updates, resolving indices only at drop.
+type OnDrag<T> = Box<dyn Fn(&mut State, T)>;
+type OnMenu = Rc<dyn Fn(&mut State, PointerPress)>;
+
+/// How the tabs of a strip are dragged to another place.
+pub(super) struct StripDrag<T> {
+    /// The keys of the strip and of the mark where the tab drops.
+    pub(super) strip: String,
+    pub(super) indicator: String,
+    /// The tabs and the keys of their chips.
+    pub(super) tabs: Vec<(T, String)>,
+    /// The dragged tab and the one whose place it takes.
+    pub(super) dragged: Option<(T, T)>,
+    pub(super) start: OnDrag<T>,
+    pub(super) over: OnDrag<T>,
+    /// Told whether the tab was dropped, not cancelled.
+    pub(super) end: OnDrag<bool>,
+}
+
 fn reorderable_strip(
     state: &State,
-    mut strip: El,
+    strip: El,
     t: &Theme,
     slots: &[WorkspaceTabSlot],
     id: Option<u64>,
 ) -> El {
-    let origin = rune::memo::layout(&pane_key(id, "workspace-tab-strip")).map_or(0.0, |r| r[0]);
-    let slots: Vec<_> = slots
-        .iter()
-        .filter_map(|slot| {
-            let key = match slot {
-                WorkspaceTabSlot::Agent(id) | WorkspaceTabSlot::PendingAgent(id) => {
-                    format!("tab-{id}")
-                }
-                WorkspaceTabSlot::Other(tab) => tab.key(),
-            };
-            let [x, _, w, _] = rune::memo::layout(&pane_key(id, &key))?;
-            Some((slot.clone(), x - origin, w))
-        })
-        .collect();
-    if let Some((ws, pane, source, target)) = &state.tab_drag
-        && *pane == id
-        && ws == &state.selected_workspace
-        && source != target
-        && let Some(from) = slots.iter().position(|s| &s.0 == source)
-        && let Some(to) = slots.iter().position(|s| &s.0 == target)
-    {
-        let (_, x, w) = slots[to];
-        let edge = if to > from { x + w - 2.0 } else { x };
-        strip.push_child(
-            el().key(pane_key(id, "tab-drop-indicator"))
-                .absolute(edge, 4.0)
-                .size(2.0, metrics::TAB_HEIGHT)
-                .fill(t.accent),
-        );
-    }
-    let workspace = state.selected_workspace.clone();
-    strip
-        .claims_drag_axis(true)
-        .on_drag(move |s: &mut State, drag, _| {
-            let slot_at = |x: f32| {
-                slots
-                    .iter()
-                    .find(|(_, left, w)| x < left + w + 2.0)
-                    .or_else(|| slots.last())
-            };
-            match drag.phase {
-                rune::Phase::Down => {
-                    s.tab_drag = slot_at(drag.start_x)
-                        .map(|(slot, _, _)| (workspace.clone(), id, slot.clone(), slot.clone()));
-                }
-                rune::Phase::Move => {
-                    if let Some((_, pane, _, target)) = &mut s.tab_drag
-                        && *pane == id
-                        && let Some(slot) = slot_at(drag.x)
-                    {
-                        *target = slot.0.clone();
-                    }
-                }
-                rune::Phase::Up => {
-                    let Some((ws, pane, source, target)) = s.tab_drag.take() else {
-                        return;
-                    };
-                    let tabs = s.selected_workspace_tabs();
-                    if !drag.cancelled()
-                        && ws == s.selected_workspace
-                        && pane == id
-                        && let Some(from) = tabs.iter().position(|slot| slot == &source)
-                        && let Some(to) = tabs.iter().position(|slot| slot == &target)
-                    {
-                        s.move_workspace_tab(&ws, from, to);
-                    }
-                }
+    let key = |slot: &WorkspaceTabSlot| {
+        let key = match slot {
+            WorkspaceTabSlot::Agent(id) | WorkspaceTabSlot::PendingAgent(id) => {
+                format!("tab-{id}")
             }
-        })
+            WorkspaceTabSlot::Other(tab) => tab.key(),
+        };
+        pane_key(id, &key)
+    };
+    let workspace = state.selected_workspace.clone();
+    let dragged = state.tab_drag.as_ref();
+    StripDrag {
+        strip: pane_key(id, "workspace-tab-strip"),
+        indicator: pane_key(id, "tab-drop-indicator"),
+        tabs: slots.iter().map(|slot| (slot.clone(), key(slot))).collect(),
+        dragged: dragged
+            .filter(|(ws, pane, ..)| *pane == id && *ws == workspace)
+            .map(|(_, _, source, target)| (source.clone(), target.clone())),
+        start: Box::new(move |s, slot: WorkspaceTabSlot| {
+            s.tab_drag = Some((workspace.clone(), id, slot.clone(), slot));
+        }),
+        over: Box::new(move |s, slot| {
+            if let Some((_, pane, _, target)) = &mut s.tab_drag
+                && *pane == id
+            {
+                *target = slot;
+            }
+        }),
+        end: Box::new(move |s, dropped| {
+            let Some((ws, pane, source, target)) = s.tab_drag.take() else {
+                return;
+            };
+            let tabs = s.selected_workspace_tabs();
+            if dropped
+                && ws == s.selected_workspace
+                && pane == id
+                && let Some(from) = tabs.iter().position(|slot| slot == &source)
+                && let Some(to) = tabs.iter().position(|slot| slot == &target)
+            {
+                s.move_workspace_tab(&ws, from, to);
+            }
+        }),
+    }
+    .apply(strip, t)
+}
+
+impl<T: Clone + PartialEq + 'static> StripDrag<T> {
+    // Layout reads and Drag coordinates are both relative to the unscrolled strip once
+    // its origin is removed. Keep identities across updates, resolving indices only at drop.
+    pub(super) fn apply(self, mut strip: El, t: &Theme) -> El {
+        let origin = rune::memo::layout(&self.strip).map_or(0.0, |r| r[0]);
+        let tabs: Vec<_> = self
+            .tabs
+            .into_iter()
+            .filter_map(|(tab, key)| {
+                let [x, _, w, _] = rune::memo::layout(&key)?;
+                Some((tab, x - origin, w))
+            })
+            .collect();
+        if let Some((source, target)) = &self.dragged
+            && source != target
+            && let Some(from) = tabs.iter().position(|tab| &tab.0 == source)
+            && let Some(to) = tabs.iter().position(|tab| &tab.0 == target)
+        {
+            let (_, x, w) = tabs[to];
+            let edge = if to > from { x + w - 2.0 } else { x };
+            strip.push_child(
+                el().key(self.indicator)
+                    .absolute(edge, 4.0)
+                    .size(2.0, metrics::TAB_HEIGHT)
+                    .fill(t.accent),
+            );
+        }
+        let (start, over, end) = (self.start, self.over, self.end);
+        strip
+            .claims_drag_axis(true)
+            .on_drag(move |s: &mut State, drag, _| {
+                let tab_at = |x: f32| {
+                    tabs.iter()
+                        .find(|(_, left, w)| x < left + w + 2.0)
+                        .or_else(|| tabs.last())
+                        .map(|(tab, ..)| tab.clone())
+                };
+                match drag.phase {
+                    rune::Phase::Down => {
+                        if let Some(tab) = tab_at(drag.start_x) {
+                            start(s, tab);
+                        }
+                    }
+                    rune::Phase::Move => {
+                        if let Some(tab) = tab_at(drag.x) {
+                            over(s, tab);
+                        }
+                    }
+                    rune::Phase::Up => end(s, !drag.cancelled()),
+                }
+            })
+    }
 }
 
 /// What an idle tab still tells.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IdleMark {
+pub(super) enum IdleMark {
     None,
     /// An agent whose own work, or an agent it awaits, still runs.
     Waiting,
@@ -2331,25 +2377,57 @@ fn status_mark(
     Some(mark.key(format!("{key}-status")))
 }
 
-enum TabGlyph<'a> {
+pub(super) enum TabGlyph<'a> {
     Static(&'static Icon),
     Plugin(&'a State, Option<&'a paseo_plugin_ui::PluginIcon>),
     Provider(&'a str, Option<&'a str>),
 }
 
+impl TabGlyph<'_> {
+    pub(super) fn draw(self, size: f32, ink: Color) -> El {
+        match self {
+            Self::Static(symbol) => icon(symbol, size).color(ink),
+            Self::Plugin(state, source) => crate::plugin_icons::glyph(state, source, size, ink),
+            Self::Provider(provider, host) => {
+                crate::plugin_icons::agent_provider_glyph(provider, host, size, ink)
+            }
+        }
+    }
+}
+
+/// How a tab that can be closed does so.
+pub(super) struct ChipClose {
+    /// The label of the close control, for the tabs that show one.
+    pub(super) label: Option<String>,
+    pub(super) menu: OnMenu,
+    pub(super) close: Rc<dyn Fn(&mut State)>,
+}
+
+impl ChipClose {
+    fn slot(slot: WorkspaceTabSlot, label: String) -> Self {
+        let target = slot.clone();
+        Self {
+            label: Some(label),
+            menu: Rc::new(move |s, point| crate::tab_menu::open(s, target.clone(), point)),
+            close: Rc::new(move |s| {
+                crate::tab_menu::close(s, slot.clone());
+            }),
+        }
+    }
+}
+
 /// What a tab chip shows besides its title.
-struct ChipParts<'a> {
-    glyph: TabGlyph<'a>,
-    status: AgentStatus,
-    idle: IdleMark,
-    /// The tab the close control closes, and the control's label, for tabs that can be closed.
-    close: Option<(WorkspaceTabSlot, String)>,
+pub(super) struct ChipParts<'a> {
+    pub(super) glyph: TabGlyph<'a>,
+    pub(super) status: AgentStatus,
+    pub(super) idle: IdleMark,
+    pub(super) close: Option<ChipClose>,
 }
 
 /// A 28 pt tab chip: 14 pt glyph (with the agent's status mark), truncated title,
 /// `surfaceSelected` while active. A closable chip shows its close control only while hovered
 /// or focused, over a fade at its trailing edge, so the title keeps the chip's whole width.
-fn tab_chip(
+pub(super) fn tab_chip(
     lang: Lang,
     key: String,
     label: String,
@@ -2377,21 +2455,16 @@ fn tab_chip(
     let mut glyph = el()
         .size(metrics::ICON_SM, metrics::ICON_SM)
         .center()
-        .child(match parts.glyph {
-            TabGlyph::Static(symbol) => icon(symbol, metrics::ICON_SM)
-                .key(format!("{key}-{}", symbol.name))
-                .color(ink),
-            TabGlyph::Plugin(state, source) => {
-                crate::plugin_icons::glyph(state, source, metrics::ICON_SM, ink)
-                    .key(format!("{key}-plugin-icon"))
-            }
-            TabGlyph::Provider(provider, host) => {
-                crate::plugin_icons::agent_provider_glyph(provider, host, metrics::ICON_SM, ink)
-                    .key(format!(
-                        "{key}-{}",
-                        crate::plugin_icons::agent_provider_key(provider)
-                    ))
-            }
+        .child({
+            let name = match &parts.glyph {
+                TabGlyph::Static(symbol) => symbol.name,
+                TabGlyph::Plugin(..) => "plugin-icon",
+                TabGlyph::Provider(provider, _) => {
+                    crate::plugin_icons::agent_provider_key(provider)
+                }
+            };
+            let key = format!("{key}-{name}");
+            parts.glyph.draw(metrics::ICON_SM, ink).key(key)
         });
     if let Some(mark) = status_mark(&key, parts.status, parts.idle, rest, t) {
         glyph.push_child(mark);
@@ -2419,45 +2492,44 @@ fn tab_chip(
                 .shrink()
                 .truncate(),
         );
-    if let Some((tab, close_label)) = parts.close {
+    if let Some(ChipClose { label, menu, close }) = parts.close {
         // The chip's fill under the pointer: what the fade blends the title into.
         let backdrop = if active { selected } else { t.surface_hover };
-        let target = tab.clone();
+        let middle = close.clone();
         chip = chip
-            .on_secondary_press(move |s: &mut State, point, _| {
-                crate::tab_menu::open(s, target.clone(), point)
-            })
-            .hover_group()
-            .child(
-                el().key(format!("{key}-close-overlay"))
-                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                    .w(48.0)
-                    .radius(6.0)
-                    .linear_gradient(
-                        FRAC_PI_2,
-                        [
-                            (0.0, backdrop.alpha(0.0)),
-                            (0.55, backdrop),
-                            (1.0, backdrop),
-                        ],
-                    )
-                    .group_opacity(0.0, 1.0)
-                    .child(
-                        el().key(format!("{key}-close"))
-                            .role("button")
-                            .label(close_label)
-                            .focusable(true)
-                            .pin(None, Some(5.0), Some(4.0), None)
-                            .size(18.0, 18.0)
-                            .center()
-                            .radius(4.0)
-                            .hover_fill(t.interaction_highlight)
-                            .child(icon(&icons::X, metrics::ICON_XS).color(t.foreground_muted))
-                            .on_press(move |state: &mut State| {
-                                crate::tab_menu::close(state, tab.clone());
-                            }),
-                    ),
-            );
+            .on_secondary_press(move |s: &mut State, point, _| menu(s, point))
+            .on_middle_press(move |s: &mut State, _| middle(s));
+        let Some(close_label) = label else {
+            return chip;
+        };
+        chip = chip.hover_group().child(
+            el().key(format!("{key}-close-overlay"))
+                .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                .w(48.0)
+                .radius(6.0)
+                .linear_gradient(
+                    FRAC_PI_2,
+                    [
+                        (0.0, backdrop.alpha(0.0)),
+                        (0.55, backdrop),
+                        (1.0, backdrop),
+                    ],
+                )
+                .group_opacity(0.0, 1.0)
+                .child(
+                    el().key(format!("{key}-close"))
+                        .role("button")
+                        .label(close_label)
+                        .focusable(true)
+                        .pin(None, Some(5.0), Some(4.0), None)
+                        .size(18.0, 18.0)
+                        .center()
+                        .radius(4.0)
+                        .hover_fill(t.interaction_highlight)
+                        .child(icon(&icons::X, metrics::ICON_XS).color(t.foreground_muted))
+                        .on_press(move |state: &mut State| close(state)),
+                ),
+        );
     }
     chip
 }
@@ -2487,7 +2559,7 @@ fn agent_tab(
             glyph: TabGlyph::Provider(&agent.provider, host),
             status: agent.status,
             idle: IdleMark::waiting(agent.waiting_on > 0),
-            close: Some((
+            close: Some(ChipClose::slot(
                 WorkspaceTabSlot::Agent(agent.id.clone()),
                 trf(lang, "{0}を閉じる", &[&agent.title]),
             )),
@@ -2649,7 +2721,7 @@ fn other_tab(
             glyph,
             status,
             idle,
-            close: Some((
+            close: Some(ChipClose::slot(
                 WorkspaceTabSlot::Other(tab.clone()),
                 trf(lang, "{0}を閉じる", &[&title]),
             )),
@@ -2752,6 +2824,17 @@ fn new_tab_menu(
             );
         }
     }
+    menu = menu.separator().item(hint(
+        MenuItem::new(tr(lang, "閉じたタブを開く"))
+            .key(pane_key(id, "new-tab-reopen-closed"))
+            .icon(icons::named("rotate-ccw"))
+            .disabled(!crate::closed_tabs::can_reopen(state))
+            .on_select(|s: &mut State| {
+                set_open_menu(s, None);
+                crate::closed_tabs::reopen(s);
+            }),
+        crate::shortcuts::REOPEN_TAB,
+    ));
     let profiles = crate::terminal::displayed_profiles(state);
     if !profiles.is_empty() {
         menu = menu

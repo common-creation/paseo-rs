@@ -46,6 +46,8 @@ pub(crate) enum ExplorerTab {
         panel_id: String,
         agent_id: Option<String>,
     },
+    /// Shows while no tab is open.
+    Launcher,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,8 +123,6 @@ pub(crate) struct DiffMenu {
 #[derive(Debug)]
 pub(crate) struct Model {
     sheet: Option<ExplorerSheet>,
-    changes_selected: bool,
-    pull_request_selected: bool,
     pub(crate) pull_request: crate::pull_request::Pane,
     changes_request: Option<u64>,
     /// The base branch that request named.
@@ -167,8 +167,6 @@ impl Default for Model {
         Self {
             listings: BTreeMap::new(),
             sheet: None,
-            changes_selected: false,
-            pull_request_selected: false,
             pull_request: Default::default(),
             changes_request: None,
             changes_base: OptionalNullable::Missing,
@@ -432,36 +430,6 @@ pub(crate) fn visible_rows(model: &Model) -> Vec<Row> {
 }
 
 impl State {
-    pub(crate) fn explorer_tab(&self) -> ExplorerTab {
-        if self.explorer_model().is_some_and(|m| m.changes_selected) {
-            return ExplorerTab::Changes;
-        }
-        if self.selected_pull_request().is_some()
-            && !self.pull_request_in_main()
-            && self
-                .explorer_model()
-                .is_some_and(|m| m.pull_request_selected)
-        {
-            return ExplorerTab::PullRequest;
-        }
-        self.explorer_panels
-            .get(&self.selected_workspace)
-            .filter(|(plugin, target)| {
-                // Agent panels only get a tree after we request their exact target.
-                target.agent_id.is_some()
-                    || self
-                        .plugin_panel(plugin, &target.panel_id, None, "explorer")
-                        .is_some()
-            })
-            .map_or(ExplorerTab::Files, |(plugin_id, target)| {
-                ExplorerTab::Plugin {
-                    plugin_id: plugin_id.clone(),
-                    panel_id: target.panel_id.clone(),
-                    agent_id: target.agent_id.clone(),
-                }
-            })
-    }
-
     pub(crate) fn selected_pull_request(&self) -> Option<&PullRequestHint> {
         self.selected_workspace()?.pull_request.as_ref()
     }
@@ -578,63 +546,6 @@ impl State {
         self.notify_plugin_workspace();
     }
 
-    pub(crate) fn open_explorer_agent_tabs(
-        &self,
-    ) -> impl Iterator<Item = &(String, crate::state::PluginPanelTarget)> {
-        self.explorer_agent_tabs
-            .get(&self.selected_workspace)
-            .into_iter()
-            .flatten()
-    }
-
-    /// Asks first when the panel has unsaved changes.
-    pub(crate) fn request_explorer_agent_tab_close(
-        &mut self,
-        tab: &(String, crate::state::PluginPanelTarget),
-    ) {
-        if self.explorer_agent_panel(tab).is_some_and(|p| p.modified) {
-            self.explorer_discard = Some((self.selected_workspace.clone(), tab.clone()));
-        } else {
-            self.close_explorer_agent_tab(tab);
-        }
-    }
-
-    pub(crate) fn resolve_explorer_discard(&mut self, discard: bool) {
-        if let Some((workspace, tab)) = self.explorer_discard.take()
-            && discard
-            && workspace == self.selected_workspace
-        {
-            self.close_explorer_agent_tab(&tab);
-        }
-    }
-
-    pub(crate) fn explorer_agent_panel(
-        &self,
-        (plugin, target): &(String, crate::state::PluginPanelTarget),
-    ) -> Option<&crate::state::PluginWorkspacePanelSnapshot> {
-        let agent = target.agent_id.as_deref();
-        self.plugin_panel(plugin, &target.panel_id, agent, "explorer")
-    }
-
-    fn close_explorer_agent_tab(&mut self, tab: &(String, crate::state::PluginPanelTarget)) {
-        if let Some(tabs) = self.explorer_agent_tabs.get_mut(&self.selected_workspace) {
-            tabs.remove(tab);
-        }
-        crate::plugin_view::forget_text_inputs(self, &tab.0, &tab.1, "explorer");
-        if self.explorer_panels.get(&self.selected_workspace) == Some(tab) {
-            self.select_explorer_tab(ExplorerTab::Files);
-        } else {
-            self.notify_plugin_workspace();
-        }
-        if let Some(commands) = &self.bridge_commands {
-            let (plugin_id, target) = tab;
-            let _ = commands.send(BridgeCommand::PluginPanelTabClosed {
-                plugin_id: plugin_id.clone(),
-                tab: crate::plugin_panel::panel_tab(target, "explorer", &self.selected_workspace),
-            });
-        }
-    }
-
     /// Whether a pane beside the explorer has the pull request; it is never in both.
     pub(crate) fn pull_request_in_main(&self) -> bool {
         let tab = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
@@ -649,9 +560,7 @@ impl State {
         if !self.pull_request_in_main() && (narrow || location == PullRequestLocation::Explorer) {
             return self.select_explorer_tab(ExplorerTab::PullRequest);
         }
-        if self.explorer_tab() == ExplorerTab::PullRequest {
-            self.select_explorer_tab(ExplorerTab::Files);
-        }
+        self.take_explorer_pull_request();
         if narrow && self.explorer_open {
             self.toggle_explorer();
         }
@@ -659,35 +568,6 @@ impl State {
             self.focus_side_pane_for(&WorkspaceTabSlot::Other(WorkspaceTab::PullRequest));
         }
         open_workspace_tab(self, WorkspaceTab::PullRequest);
-    }
-
-    pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {
-        let model = self.explorer_model_mut();
-        model.menu = None;
-        model.changes_selected = tab == ExplorerTab::Changes;
-        model.pull_request_selected = tab == ExplorerTab::PullRequest;
-        match tab {
-            ExplorerTab::Files | ExplorerTab::Changes | ExplorerTab::PullRequest => {
-                self.explorer_panels.remove(&self.selected_workspace);
-            }
-            ExplorerTab::Plugin {
-                plugin_id,
-                panel_id,
-                agent_id,
-            } => {
-                let target = crate::state::PluginPanelTarget { panel_id, agent_id };
-                if target.agent_id.is_some() {
-                    self.explorer_agent_tabs
-                        .entry(self.selected_workspace.clone())
-                        .or_default()
-                        .insert((plugin_id.clone(), target.clone()));
-                }
-                self.explorer_panels
-                    .insert(self.selected_workspace.clone(), (plugin_id, target));
-            }
-        }
-        self.ensure_explorer_root();
-        self.notify_plugin_workspace();
     }
 
     pub(crate) fn ensure_explorer_root(&mut self) {

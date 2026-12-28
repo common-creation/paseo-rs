@@ -327,6 +327,7 @@ pub(crate) struct CommandAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkspaceAction {
     NewAgent,
+    ReopenTab,
     Pane(PaneAction),
     Pin(bool),
     Rename,
@@ -360,6 +361,15 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
         true,
         NewAgent,
     );
+    if crate::closed_tabs::can_reopen(state) {
+        push(
+            "reopen-closed-tab",
+            tr(lang, "閉じたタブを開く"),
+            &["tab reopen closed restore undo"],
+            false,
+            ReopenTab,
+        );
+    }
     if state.row_actions.pinning {
         let pinned = workspace.pinned_at.is_some();
         push(
@@ -447,6 +457,10 @@ fn run_workspace_action(state: &mut State, kind: &WorkspaceAction, tx: &mut Tx) 
         NewAgent => {
             state.page = Page::Workspace;
             crate::state::open_draft_tab(state, None);
+        }
+        ReopenTab => {
+            state.page = Page::Workspace;
+            crate::closed_tabs::reopen(state);
         }
         Pane(action) => action.run(state),
         Pin(pinned) => sidebar_actions::set_workspace_pinned(state, &id, *pinned),

@@ -486,6 +486,18 @@ impl State {
         }
     }
 
+    pub(crate) fn focused_pane_id(&self) -> Option<u64> {
+        Some(self.selected_workspace_layout()?.focused_pane_id)
+    }
+
+    /// The pane of the selected workspace that has the tab.
+    pub(crate) fn pane_of(&self, slot: &Slot) -> Option<u64> {
+        let mut panes = self.selected_workspace_layout()?.panes();
+        panes
+            .find(|(pane, _)| pane.slots.contains(slot))
+            .map(|(pane, _)| pane.id)
+    }
+
     pub fn visible_agent_ids(&self) -> impl Iterator<Item = &str> {
         self.selected_workspace_layout()
             .into_iter()

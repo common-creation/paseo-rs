@@ -2691,6 +2691,11 @@ fn explorer_tab_strip_scrolls_horizontally_on_vertical_wheel() {
         panel.locations = vec!["explorer".into()];
         panel.agent_id = None;
         state.plugin_runtime_snapshots[0].panels.push(panel);
+        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
+            plugin_id: "local-example".into(),
+            panel_id: format!("extra-{i}"),
+            agent_id: None,
+        });
     }
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -4171,7 +4176,7 @@ fn explorer_plugin_agent_chips_select_and_close_independently() {
     assert!(matches!(rt.state.explorer_tab(),
         crate::explorer::ExplorerTab::Plugin { agent_id: Some(id), .. } if id == "agent-review"
     ));
-    rt.click("explorer-close-local-example:details:agent:agent-claude");
+    rt.click(&format!("{first}-close"));
     rt.frame(0.016);
     assert!(rt.find(first).is_none());
     assert!(rt.find(second).is_some());
@@ -5698,12 +5703,16 @@ fn tab_menu_agent_actions_and_boundaries() {
             "tab-menu-left",
             "tab-menu-right",
             "tab-menu-others",
+            "tab-menu-reload",
             "tab-menu-close"
         ]
     );
     rt.click("tab-menu-left");
-    assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    assert!(!rt.state.tab_actions.asks_to_close());
     rt.click("tab-menu-right");
+    rt.frame(1.);
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    rt.click("tab-archive");
     assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
     let mut rt = tab_menu_runtime(rt.state, "tab-agent-claude");
     for key in ["tab-menu-left", "tab-menu-right", "tab-menu-others"] {
@@ -5729,6 +5738,9 @@ fn tab_menu_draft_and_plugin() {
         assert!(rt.find("tab-menu-resume").is_none());
         rt.click("tab-menu-right");
         rt.click("tab-menu-others");
+        rt.frame(1.);
+        rt.click("tab-archive");
+        rt.frame(1.);
         assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
         assert!(rt.find(key).is_some());
     }

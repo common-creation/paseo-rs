@@ -1151,7 +1151,7 @@ fn history_archived_click_waits_for_refresh_and_directory() {
                     message: "Agent reopen cannot be refreshed because it lacks persistence".into(),
                 }
             } else {
-                BridgeEvent::HistoryRefreshed { request_id }
+                BridgeEvent::HistoryRefreshed { request_id, diverged: false }
             },
             BridgeEvent::Directory { workspaces },
         ];
@@ -3186,7 +3186,8 @@ fn pull_request_tab_shows_the_review_and_groups_checks_by_what_they_need() {
     state.workspaces[0].pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
     state.toggle_explorer();
     let mut rt = runtime(state);
-    rt.click("explorer-tab-pull-request");
+    rt.click("explorer-new-tab-button");
+    rt.click("explorer-new-tab-pull-request");
     rt.frame(0.1);
     assert_eq!(rt.state.explorer_tab(), ExplorerTab::PullRequest);
     for key in [

@@ -163,7 +163,11 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let next = target(state);
     let lang = state.settings.lang();
     let changes = matches!(&state.command_center, Some(c) if c.archived.target != next);
-    let latest = changes.then(|| known(state)).unwrap_or_default();
+    let latest = if changes {
+        known(state)
+    } else {
+        Default::default()
+    };
     let head = &state.archived_agents;
     let Some(center) = state.command_center.as_mut() else {
         return false;

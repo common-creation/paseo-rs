@@ -3712,6 +3712,8 @@ pub enum BridgeEvent {
     },
     HistoryRefreshed {
         request_id: String,
+        /// The provider's history no longer matches the agent's, which stays as it was.
+        diverged: bool,
     },
     HistoryFailed {
         request_id: String,

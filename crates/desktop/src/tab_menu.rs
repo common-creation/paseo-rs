@@ -1,4 +1,6 @@
 //! Tab actions keep identities across reordering and directory updates.
+use crate::closed_tabs::ClosedTab;
+use crate::explorer_tabs::Closes;
 use crate::i18n::{Lang, tr, trf};
 use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
@@ -137,15 +139,7 @@ pub(crate) fn copy_resume_command(s: &mut State, tx: &mut Tx, command: Option<St
     }
 }
 
-#[derive(Clone, Copy)]
-enum Scope {
-    Left,
-    Right,
-    Others,
-    Single,
-}
-
-fn targets(tabs: &[Slot], anchor: &Slot, scope: Scope) -> Vec<Slot> {
+fn targets(tabs: &[Slot], anchor: &Slot, scope: Closes) -> Vec<Slot> {
     let Some(index) = tabs.iter().position(|tab| tab == anchor) else {
         return vec![];
     };
@@ -154,10 +148,10 @@ fn targets(tabs: &[Slot], anchor: &Slot, scope: Scope) -> Vec<Slot> {
         .filter(|(i, tab)| {
             !matches!(tab, Slot::PendingAgent(_))
                 && match scope {
-                    Scope::Left => *i < index,
-                    Scope::Right => *i > index,
-                    Scope::Others => *i != index,
-                    Scope::Single => *i == index,
+                    Closes::Left => *i < index,
+                    Closes::Right => *i > index,
+                    Closes::Others => *i != index,
+                    Closes::Itself => *i == index,
                 }
         })
         .map(|(_, tab)| tab.clone())
@@ -183,7 +177,10 @@ fn send(s: &mut State, command: BridgeCommand) -> bool {
 }
 
 pub(crate) fn close(s: &mut State, tab: Slot) -> bool {
-    request_close(s, targets(s.selected_workspace_tabs(), &tab, Scope::Single))
+    request_close(
+        s,
+        targets(s.selected_workspace_tabs(), &tab, Closes::Itself),
+    )
 }
 
 fn archive_id<'a>(s: &State, tab: &'a Slot) -> Option<&'a str> {
@@ -199,7 +196,8 @@ struct CloseWarning {
     action: &'static str,
 }
 
-fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
+/// `together` is the question to ask before closing tabs at once.
+fn close_warning(s: &State, tabs: &[Slot], together: Option<&'static str>) -> Option<CloseWarning> {
     let lang = s.settings.lang();
     let dirty_files: Vec<_> = tabs
         .iter()
@@ -248,7 +246,7 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
         )
         .to_owned()
     };
-    if pane {
+    if let Some(title) = together {
         let others = tabs.len() - agents;
         let mut message = match (agents, others) {
             (0, _) => trf(lang, "{0}件のタブを閉じます。", &[&others.to_string()]),
@@ -277,7 +275,7 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
             message.push_str(&terminal_notice);
         }
         return Some(CloseWarning {
-            title: tr(lang, "ペインを閉じますか？").to_owned(),
+            title: tr(lang, title).to_owned(),
             message,
             action: tr(lang, "閉じる"),
         });
@@ -369,13 +367,13 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
 }
 
 fn request_close(s: &mut State, tabs: Vec<Slot>) -> bool {
-    let warning = close_warning(s, &tabs, false);
+    let warning = close_warning(s, &tabs, None);
     request_close_with_warning(s, tabs, warning)
 }
 
 pub(crate) fn request_pane_close(s: &mut State) -> bool {
     let tabs = s.selected_workspace_tabs().to_vec();
-    let warning = close_warning(s, &tabs, true);
+    let warning = close_warning(s, &tabs, Some("ペインを閉じますか？"));
     request_close_with_warning(s, tabs, warning)
 }
 
@@ -416,14 +414,16 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         }
         current.contains(tab)
     });
-    let agents: Vec<_> = tabs
+    let mut agents: Vec<_> = tabs
         .iter()
         .filter_map(|tab| archive_id(s, tab))
         .map(str::to_owned)
         .collect();
-    if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents)) {
+    if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents.clone())) {
         tabs.retain(|tab| archive_id(s, tab).is_none());
+        agents.clear();
     }
+    remember_closed(s, &tabs, &agents);
     let terminals: Vec<String> = tabs
         .iter()
         .filter_map(|tab| match tab {
@@ -433,6 +433,14 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         .collect();
     crate::terminal::closed(s, &terminals);
     finish_close(s, tabs, false);
+}
+
+/// Remembers tabs of the focused pane that are about to close, for opening them again.
+pub(crate) fn remember_closed(s: &mut State, tabs: &[Slot], archived: &[String]) {
+    let pane = s.focused_pane_id().unwrap_or_default();
+    let closed = |tabs: &[Slot]| -> Vec<_> { tabs.iter().cloned().map(ClosedTab::Main).collect() };
+    let order = closed(s.selected_workspace_tabs());
+    crate::closed_tabs::remember(s, pane, &order, &closed(tabs), archived);
 }
 
 /// Closes the tabs. An active one gives way to the tab it was opened from, then to the tab on its
@@ -529,6 +537,41 @@ pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: boo
         }
     }
     s.sync_composer_owner();
+}
+
+/// Starts the agent again, for new skills, MCP servers and logins (upstream `useReloadAgent`).
+fn reload_agent(s: &mut State, id: &str) {
+    let request_id = paseo_client::new_request_id();
+    let command = BridgeCommand::RefreshHistoryAgent {
+        request_id: request_id.clone(),
+        agent_id: id.to_owned(),
+    };
+    if send(s, command) && s.live_mode {
+        s.agent_reloads.insert(request_id, id.to_owned());
+    }
+}
+
+/// The host answered, telling whether it left a history alone that no longer matches the chat.
+/// Whether the reply was to a reload.
+pub(crate) fn reloaded(s: &mut State, request_id: &str, result: Result<bool, &str>) -> bool {
+    let Some(id) = s.agent_reloads.remove(request_id) else {
+        return false;
+    };
+    let lang = s.settings.lang();
+    match result {
+        Ok(diverged) => {
+            s.reread_timeline(&id);
+            let message = if diverged {
+                crate::closed_tabs::DIVERGED
+            } else {
+                "エージェントを再読み込みしました"
+            };
+            toast(s, tr(lang, message));
+        }
+        Err("") => toast(s, tr(lang, "エージェントの再読み込みに失敗しました")),
+        Err(message) => toast(s, message),
+    }
+    true
 }
 
 pub(crate) fn dismiss(s: &mut State) {
@@ -922,12 +965,24 @@ pub(crate) fn wrap(
         }
         menu = menu.separator();
         for (key, label, scope) in [
-            ("left", tr(lang, "左のタブを閉じる"), Scope::Left),
-            ("right", tr(lang, "右のタブを閉じる"), Scope::Right),
-            ("others", tr(lang, "他のタブを閉じる"), Scope::Others),
-            ("close", tr(lang, "閉じる"), Scope::Single),
+            ("left", tr(lang, "左のタブを閉じる"), Closes::Left),
+            ("right", tr(lang, "右のタブを閉じる"), Closes::Right),
+            ("others", tr(lang, "他のタブを閉じる"), Closes::Others),
+            ("close", tr(lang, "閉じる"), Closes::Itself),
         ] {
-            if matches!(scope, Scope::Single) {
+            if matches!(scope, Closes::Itself) {
+                if let Slot::Agent(id) = slot {
+                    let id = id.clone();
+                    menu = menu.item(
+                        MenuItem::new(tr(lang, "エージェントを再読み込み"))
+                            .key(pane_key(pane, "tab-menu-reload"))
+                            .icon(&crate::icons::ROTATE_CW)
+                            .on_select(move |s: &mut State| {
+                                s.tab_actions.menu = None;
+                                reload_agent(s, &id);
+                            }),
+                    );
+                }
                 menu = menu.separator();
             }
             let slot = slot.clone();
@@ -939,7 +994,9 @@ pub(crate) fn wrap(
                     .on_select(move |s: &mut State| {
                         s.tab_actions.menu = None;
                         if ws == s.selected_workspace {
-                            request_close(s, targets(s.selected_workspace_tabs(), &slot, scope));
+                            let tabs = targets(s.selected_workspace_tabs(), &slot, scope);
+                            let warning = close_warning(s, &tabs, scope.question());
+                            request_close_with_warning(s, tabs, warning);
                         }
                     }),
             );
@@ -1108,7 +1165,7 @@ mod tests {
 
     #[test]
     fn bulk_close_confirms_all_dirty_files_before_closing_clean_tabs_or_agents() {
-        for scope in [Scope::Others, Scope::Right] {
+        for scope in [Closes::Others, Closes::Right] {
             let mut s = State::default();
             let anchor = s.selected_workspace_tabs()[0].clone();
             s.open_file_tab("clean.txt");
@@ -1185,7 +1242,7 @@ mod tests {
                 attachments: vec![],
             },
         );
-        assert!(close_warning(&s, &tabs, false).is_none());
+        assert!(close_warning(&s, &tabs, None).is_none());
     }
 
     #[test]
@@ -1336,9 +1393,9 @@ mod tests {
         assert!(s.tab_actions.confirm.take().is_some());
         crate::state::open_new_agent_tab(&mut s);
         let anchor = s.selected_workspace_tabs().last().unwrap().clone();
-        let tabs = targets(s.selected_workspace_tabs(), &anchor, Scope::Left);
+        let tabs = targets(s.selected_workspace_tabs(), &anchor, Closes::Left);
         assert!(
-            close_warning(&s, &tabs, false)
+            close_warning(&s, &tabs, None)
                 .unwrap()
                 .message
                 .contains("下書き")
@@ -1372,7 +1429,7 @@ mod tests {
         let tabs = targets(
             s.selected_workspace_tabs(),
             &Slot::Agent("agent-review".into()),
-            Scope::Right,
+            Closes::Right,
         );
         assert!(request_close(&mut s, tabs));
         assert_eq!(rx.try_recv().unwrap(), BridgeCommand::ArchiveAgents(ids));
@@ -1468,9 +1525,9 @@ mod tests {
         let b = Slot::Other(crate::state::WorkspaceTab::NewAgent { id: 42 });
         let c = Slot::Agent("c".into());
         let tabs = [a.clone(), b.clone(), c.clone()];
-        assert_eq!(targets(&tabs, &b, Scope::Left), std::slice::from_ref(&a));
-        assert_eq!(targets(&tabs, &b, Scope::Right), std::slice::from_ref(&c));
-        assert_eq!(targets(&tabs, &b, Scope::Others), [a, c]);
-        assert!(targets(&tabs[..1], &b, Scope::Others).is_empty());
+        assert_eq!(targets(&tabs, &b, Closes::Left), std::slice::from_ref(&a));
+        assert_eq!(targets(&tabs, &b, Closes::Right), std::slice::from_ref(&c));
+        assert_eq!(targets(&tabs, &b, Closes::Others), [a, c]);
+        assert!(targets(&tabs[..1], &b, Closes::Others).is_empty());
     }
 }

@@ -374,18 +374,21 @@ fn sections_fold_and_count_what_they_hold() {
 #[test]
 fn the_pull_request_opens_where_the_setting_says() {
     let (mut state, received) = fixture();
-    state.select_explorer_tab(ExplorerTab::Files);
+    state.select_explorer_tab(ExplorerTab::Changes);
     state.settings.pull_request_location = crate::preferences::PullRequestLocation::Main;
     let (_, request) = reads(&received).remove(0);
     answer(&mut state, request, Ok(timeline()));
     let chat = state.selected_composer_key().unwrap();
     let mut rt = rune::Runtime::new(state, crate::view, (1280., 1600.), rune::Env::new(true, 1.));
     rt.frame(0.);
-    rt.click("explorer-tab-pull-request");
+    rt.click("explorer-open-pull-request");
     rt.frame(0.1);
     let tab = WorkspaceTab::PullRequest;
     assert_eq!(rt.state.active_tab, ActiveTab::Other(tab.clone()));
-    assert_eq!(rt.state.explorer_tab(), ExplorerTab::Files);
+    assert_eq!(
+        rt.state.explorer_tabs(),
+        [ExplorerTab::Files, ExplorerTab::Changes]
+    );
     assert!(rt.find("pr-pane-root").is_some());
 
     // What it adds goes to the chat it was opened over.
@@ -402,7 +405,7 @@ fn the_pull_request_opens_where_the_setting_says() {
     // A narrow window and another setting find the tab where it is.
     rt.state.settings.pull_request_location = Default::default();
     rt.state.active_tab = ActiveTab::Agent;
-    rt.click("explorer-tab-pull-request");
+    rt.click("explorer-open-pull-request");
     assert_eq!(rt.state.active_tab, ActiveTab::Other(tab.clone()));
     crate::state::close_workspace_tab(&mut rt.state, &tab);
     rt.state.open_pull_request(true);
@@ -424,7 +427,7 @@ fn a_pull_request_found_for_the_side_panel_loads_its_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, received) = fixture();
     state.explorer_open = false;
-    state.select_explorer_tab(ExplorerTab::Files);
+    state.explorer_strips.clear();
     state.settings.pull_request_location = crate::preferences::PullRequestLocation::Side;
     state.set_layout_store_path(dir.path().join("desktop-layout.json"));
     state.connect_layout("srv", "local mock endpoint");
