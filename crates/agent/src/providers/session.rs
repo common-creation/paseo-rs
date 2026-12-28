@@ -630,6 +630,14 @@ impl ProviderSession {
         }
     }
 
+    /// Has the history of [`Self::take_child_history`] read now, for a caller that lacks it.
+    /// Most providers read it without being asked.
+    pub fn read_child_history(&self) {
+        if let Self::Codex(s) = self {
+            s.read_child_history();
+        }
+    }
+
     /// What the subagents of a resumed session did before, once it is read.
     pub fn take_child_history(&mut self) -> Option<UnboundedReceiver<Vec<ChildHistoryEntry>>> {
         match self {

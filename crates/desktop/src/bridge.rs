@@ -5252,6 +5252,8 @@ enum ControlEvent {
 enum ControlFailureKind {
     Operation,
     Protocol,
+    /// The connection went away before the daemon answered a sent message.
+    SendUnconfirmed,
 }
 
 impl ControlEvent {
@@ -5298,7 +5300,20 @@ fn agent_failure_event(
                 &[message, agent_id],
             ),
         },
+        ControlFailureKind::SendUnconfirmed => BridgeEvent::Error {
+            title: tr(lang, crate::composer::FAILED_TO_SEND).to_owned(),
+            message: message.to_owned(),
+        },
     }
+}
+
+/// Upstream `describeSendError`: what to say when the connection was lost under a sent message.
+fn send_connection_lost(lang: Lang, error: &paseo_client::ClientError) -> Option<&'static str> {
+    matches!(
+        error,
+        paseo_client::ClientError::Closed { .. } | paseo_client::ClientError::Connect { .. }
+    )
+    .then(|| tr(lang, crate::composer::SEND_UNCONFIRMED))
 }
 
 /// Reads of agent timelines, run by [`timeline_loop`].
@@ -14374,7 +14389,14 @@ fn send_prompt_response_event(
                 "プロンプトに対してデーモンから予期しない応答がありました",
             ),
         )),
-        Err(error) => Some(ControlEvent::agent_client_failed(agent_id, error)),
+        Err(error) => Some(match send_connection_lost(lang, &error) {
+            Some(message) => ControlEvent::Failed {
+                agent_id,
+                kind: ControlFailureKind::SendUnconfirmed,
+                message: message.to_owned(),
+            },
+            None => ControlEvent::agent_client_failed(agent_id, error),
+        }),
     }
 }
 
@@ -16453,7 +16475,10 @@ async fn remote_send_message(
     let response = client
         .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
-        .map_err(|error| connected_host_error(lang, error));
+        .map_err(|error| match send_connection_lost(lang, &error) {
+            Some(message) => message.to_owned(),
+            None => connected_host_error(lang, error),
+        });
     client.completed();
     let result = match message_outcome(response?) {
         Some((accepted, error)) => {
@@ -17549,6 +17574,26 @@ mod protocol_error_tests {
                 message: "Agent agent-1: daemon request request-1 timed out".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn a_connection_lost_under_a_prompt_leaves_it_unconfirmed() {
+        let message = "gone".to_owned();
+        for error in [
+            paseo_client::ClientError::Closed {
+                message: message.clone(),
+            },
+            paseo_client::ClientError::Connect { message },
+        ] {
+            assert_eq!(
+                prompt_failure_event(Err(error)),
+                BridgeEvent::Error {
+                    title: "Failed to send message".to_owned(),
+                    message: "Connection lost. Paseo could not confirm that your message was sent."
+                        .to_owned(),
+                }
+            );
+        }
     }
 
     #[test]

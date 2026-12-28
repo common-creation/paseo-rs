@@ -220,6 +220,14 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
 }
 
 /// Shows the subagents again that a resumed session had before.
+/// Whether the subagents of the agent are known without reading its session again.
+pub(super) async fn holds_child_history(inner: &Weak<AgentServiceInner>, id: &str) -> bool {
+    let Some(inner) = inner.upgrade() else {
+        return true;
+    };
+    child_store(&inner).await.holds_history(id)
+}
+
 pub(super) async fn restore_children(
     inner: &Weak<AgentServiceInner>,
     id: &str,
@@ -236,7 +244,7 @@ pub(super) async fn apply_history(
     record: &StoredAgentRecord,
     history: children::ChildHistory,
 ) {
-    if history.is_empty() || record.internal == Some(true) {
+    if record.internal == Some(true) {
         return;
     }
     let mut store = child_store(inner).await;

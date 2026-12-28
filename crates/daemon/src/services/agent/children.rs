@@ -26,6 +26,8 @@ pub(super) type Children = std::sync::Arc<tokio::sync::Mutex<ChildStore>>;
 pub(super) struct ChildStore {
     parents: HashMap<String, HashMap<String, ProviderSubagentDescriptor>>,
     retired: HashMap<String, HashSet<String>>,
+    /// The parents whose stored history was applied.
+    read: HashSet<String>,
     // Use the same incremental projection and cursor rules as the main timeline,
     // while keeping child history scoped to the lifetime of the descriptors.
     timelines: OnceCell<Result<DaemonDatabase, String>>,
@@ -111,11 +113,16 @@ impl ChildStore {
         operation(&backend, &scope).map_err(|e| e.to_string())
     }
 
+    pub(super) fn holds_history(&self, parent: &str) -> bool {
+        self.read.contains(parent)
+    }
+
     pub(super) fn apply_history(
         &mut self,
         parent: &str,
         history: ChildHistory,
     ) -> Vec<SessionOutboundMessage> {
+        self.read.insert(parent.to_owned());
         // Snapshot once so the declaration of a new child doesn't suppress its own rows.
         let mut held = self.retired.get(parent).cloned().unwrap_or_default();
         if let Some(children) = self.parents.get(parent) {

@@ -1870,6 +1870,7 @@ static EN: &[(&str, &str)] = &[
     ("接続", "Connection"),
     ("接続URI", "Connection URI"),
     ("接続が切断されました", "Disconnected"),
+    ("接続が切断されました。Paseo はメッセージが送信されたことを確認できませんでした。", "Connection lost. Paseo could not confirm that your message was sent."),
     ("接続されていません", "Not connected"),
     ("接続されているホスト", "Connected hosts"),
     ("接続する", "Connect"),

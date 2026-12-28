@@ -69,7 +69,7 @@ for line in sys.stdin:
         if params["threadId"] in (saved["id"], "fork"):
             result = {"thread": {"id": params["threadId"]}, "model": "gpt-x", "reasoningEffort": "low",
                 "collaborationMode": {"mode": "plan", "settings": {"model": "gpt-x"}}}
-        elif params["threadId"] == "019-empty" and "excludeTurns" in params:
+        elif params["threadId"] == "019-empty" and "persistExtendedHistory" not in params:
             result = {"thread": {"id": "019-empty"}}
         else:
             error = {"code": -32600, "message": "no rollout found for thread id " + params["threadId"]}

@@ -2293,11 +2293,23 @@ fn an_accepted_send_is_forgotten_and_a_newer_draft_is_kept() {
 
 #[test]
 fn a_disconnect_puts_an_unanswered_send_back() {
-    let (state, received) = live_state();
-    let mut rt = runtime(state);
-    send_with_file(&mut rt, &received, "lost in transit");
-    rt.update(|state, _| fail_in_flight(state, "socket closed"));
-    assert_eq!(rt.state.composer.text, "lost in transit");
+    for dispatched in [false, true] {
+        let (state, received) = live_state();
+        let mut rt = runtime(state);
+        let id = send_with_file(&mut rt, &received, "lost in transit");
+        if dispatched {
+            let dispatch = &rt.state.compose.pending_sends[&id].dispatch;
+            assert!(dispatch.try_dispatch());
+        }
+        rt.update(|state, _| fail_in_flight(state, "socket closed"));
+        assert_eq!(rt.state.composer.text, "lost in transit");
+        // Only one that was on its way may have arrived.
+        let error = rt.state.visible_error.as_ref();
+        assert_eq!(
+            error.map(|error| (error.title.as_str(), error.message.as_str())),
+            dispatched.then_some((FAILED_TO_SEND, SEND_UNCONFIRMED))
+        );
+    }
 }
 
 #[test]

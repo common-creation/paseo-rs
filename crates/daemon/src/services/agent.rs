@@ -8741,6 +8741,9 @@ async fn monitor_session(
         }
         if let Some(receiver) = session.take_child_history() {
             child_history = Some(receiver);
+            if !provider_work::holds_child_history(&inner, &agent_id).await {
+                session.read_child_history();
+            }
         }
         // A prompt after rewind can replace the CLI and its usage channel.
         if let Some(receiver) = session.take_usage_observations() {

@@ -1250,8 +1250,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::AgentTimelineCurrent { agent_id } => {
                 let page = state.timeline_pages.entry(agent_id).or_default();
-                page.history_ready = true;
-                page.load = TimelineLoad::Idle;
+                page.synced();
             }
             BridgeEvent::AgentTimelineFailed {
                 agent_id,

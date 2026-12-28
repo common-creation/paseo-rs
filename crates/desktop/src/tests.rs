@@ -989,6 +989,50 @@ fn check_timeline_prepend(visible: u64) {
 }
 
 #[test]
+fn rows_that_came_before_the_history_stay_covered_until_it_is_read() {
+    let id = "agent-claude";
+    let history = || BridgeEvent::AgentTimelineHistory {
+        epoch: None,
+        retirements: vec![],
+        active_segment_start_seq: None,
+        agent_id: id.to_owned(),
+        entries: vec![],
+        start_cursor: None,
+        has_older: false,
+        older_request: None,
+    };
+    let loading = || BridgeEvent::AgentTimelineLoading {
+        agent_id: id.to_owned(),
+    };
+    for created in [false, true] {
+        let mut state = live_agent_state();
+        state.live_mode = true;
+        let (events, received) = std::sync::mpsc::channel();
+        state.bridge_events = Some(received);
+        state.timeline_pages.entry(id.into()).or_default().created = created;
+        state.workspaces[0].agents[0].timeline = daemon_rows("a", 3..=5);
+        let mut rt = runtime(state);
+        let mut shown = |event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+            rt.frame(0.0);
+            ["agent-initial-fill", "timeline-sync-status"].map(|key| rt.find(key).is_some())
+        };
+        // The first read covers the rows, unless the agent was created here.
+        assert_eq!(shown(loading()), [!created, false]);
+        assert_eq!(shown(history()), [false, false]);
+        // A later one only says that it runs, as long as there are rows.
+        assert_eq!(shown(loading()), [false, true]);
+        rt.state.clear_live_agent_timeline(id, None, None);
+        rt.update(|_, _| {});
+        rt.frame(0.0);
+        assert!(rt.find("agent-initial-fill").is_some());
+    }
+}
+
+#[test]
 fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
     let mut state = live_agent_state();
     state.live_mode = true;

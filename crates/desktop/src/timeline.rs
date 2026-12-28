@@ -1125,7 +1125,7 @@ fn fold_compaction(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry) {
 
 /// Upstream `appendAssistantMessage`'s choice of the message a chunk continues: the last row
 /// when it is assistant text of the same message (or the chunk names none); live, also the
-/// message a steering prompt interrupted.
+/// message that notices interrupted (`findContinuedAssistantIndex`), never one before a prompt.
 fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -> Option<usize> {
     let last = rows.len().checked_sub(1)?;
     let last_row = &rows[last];
@@ -1139,29 +1139,15 @@ fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -
     if !live {
         return None;
     }
-    match &chunk.message_id {
-        // `findSteeredAssistantIndex`: the same message right before the prompts after it.
-        Some(message_id) => {
-            let mut index = last;
-            while rows[index].kind == TimelineKind::User {
-                index = index.checked_sub(1)?;
-            }
-            let candidate = &rows[index];
-            (index < last
-                && candidate.kind == TimelineKind::Assistant
-                && candidate.message_id.as_ref() == Some(message_id)
-                && candidate.turn_id == chunk.turn_id)
-                .then_some(index)
-        }
-        // Upstream never resumes a chunk without a message id across a prompt; a prompt that
-        // steered the same turn (both rows say so) is the one exception kept here.
-        None => (last_row.kind == TimelineKind::User
-            && last >= 1
-            && rows[last - 1].kind == TimelineKind::Assistant
-            && chunk.turn_id.is_some()
-            && rows[last - 1].turn_id == chunk.turn_id)
-            .then(|| last - 1),
-    }
+    let message_id = chunk.message_id.as_ref()?;
+    let notice = |row: &TimelineEntry| row.notified || row.kind == TimelineKind::Plugin;
+    let index = rows.iter().rposition(|row| !notice(row))?;
+    let candidate = &rows[index];
+    (index < last
+        && candidate.kind == TimelineKind::Assistant
+        && candidate.message_id.as_ref() == Some(message_id)
+        && candidate.turn_id == chunk.turn_id)
+        .then_some(index)
 }
 
 /// Finds rows by id and tool call while a whole timeline folds again. A hash only says where to
@@ -1210,7 +1196,7 @@ fn locate(
 }
 
 /// Folds one row into `rows` as upstream's reducer folds a stream event; `live` rows may also
-/// continue a message a steering prompt interrupted.
+/// continue a message that notices interrupted.
 fn fold(rows: &mut Vec<TimelineEntry>, entry: TimelineEntry, live: bool) {
     fold_indexed(rows, entry, live, None);
 }
@@ -3429,14 +3415,44 @@ mod tests {
     }
 
     #[test]
-    fn steered_assistant_chunks_continue_the_message_before_the_prompt() {
-        let mut rows = vec![chunk(1, TimelineKind::Assistant, "Hello", Some("m1"))];
-        apply_live_row(&mut rows, chunk(2, TimelineKind::User, "wait", None));
-        apply_live_row(
-            &mut rows,
-            chunk(3, TimelineKind::Assistant, " world", Some("m1")),
+    fn assistant_chunks_continue_their_message_across_notices_only() {
+        let notice = |seq| TimelineEntry {
+            notified: true,
+            ..chunk(seq, TimelineKind::System, "Working", None)
+        };
+        let shown = |between: Vec<TimelineEntry>, id: Option<&str>| {
+            let mut rows = vec![chunk(1, TimelineKind::Assistant, "Hello", Some("m1"))];
+            let next = between.len() as u64 + 2;
+            for row in between {
+                apply_live_row(&mut rows, row);
+            }
+            apply_live_row(
+                &mut rows,
+                chunk(next, TimelineKind::Assistant, " world", id),
+            );
+            bodies(&rows)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let plugin = |seq| chunk(seq, TimelineKind::Plugin, "Card", None);
+        let prompt = |seq| chunk(seq, TimelineKind::User, "wait", None);
+        assert_eq!(
+            shown(vec![notice(2), plugin(3)], Some("m1")),
+            ["Hello world", "Working", "Card"]
         );
-        assert_eq!(bodies(&rows), ["Hello world", "wait"]);
+        assert_eq!(
+            shown(vec![notice(2)], Some("m2")),
+            ["Hello", "Working", " world"]
+        );
+        assert_eq!(shown(vec![notice(2)], None), ["Hello", "Working", " world"]);
+        for id in [Some("m1"), None] {
+            assert_eq!(shown(vec![prompt(2)], id), ["Hello", "wait", " world"]);
+        }
+        assert_eq!(
+            shown(vec![prompt(2), notice(3)], Some("m1")),
+            ["Hello", "wait", "Working", " world"]
+        );
     }
 
     #[test]
@@ -4157,15 +4173,18 @@ mod tests {
         assert_eq!(bodies(&rows), ["A", "Tool call completed", "C"]);
         assert_eq!(rows[2].id, "agent-epoch-a-3");
 
-        // A row already shown (a steering prompt the live chunk continued across) splits
-        // nothing.
+        // A row already shown (a notice the live chunk continued across) splits nothing.
+        let notice = TimelineEntry {
+            notified: true,
+            ..chunk(2, TimelineKind::System, "wait", None)
+        };
         let mut rows = vec![chunk(1, TimelineKind::Assistant, "Hello", Some("m1"))];
-        apply_live_row(&mut rows, chunk(2, TimelineKind::User, "wait", None));
+        apply_live_row(&mut rows, notice.clone());
         apply_live_row(
             &mut rows,
             chunk(3, TimelineKind::Assistant, " world", Some("m1")),
         );
-        merge_history(&mut rows, vec![chunk(2, TimelineKind::User, "wait", None)]);
+        merge_history(&mut rows, vec![notice]);
         assert_eq!(bodies(&rows), ["Hello world", "wait"]);
     }
 

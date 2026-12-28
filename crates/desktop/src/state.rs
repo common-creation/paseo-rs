@@ -2276,6 +2276,11 @@ pub(crate) struct TimelinePage {
     requested_start: Option<AgentTimelineCursor>,
     pub load: TimelineLoad,
     pub(crate) history_ready: bool,
+    /// Whether the history was shown before, from the daemon or a saved copy (upstream
+    /// `hasHydratedHistoryBefore`). Reading it again leaves the rows in view.
+    pub(crate) hydrated: bool,
+    /// The agent was just created here, so its first rows need no history.
+    pub(crate) created: bool,
     /// Whether the agent's tab is scrolled up, and what it shows.
     pub away: bool,
     pub viewport: Rc<Cell<Option<TimelineViewport>>>,
@@ -2367,8 +2372,7 @@ impl TimelinePage {
                 return false;
             }
         } else {
-            self.history_ready = true;
-            self.load = TimelineLoad::Idle;
+            self.synced();
             // An 'after' response describes the right edge, not the oldest loaded page.
             if self.start_cursor.is_none() {
                 self.has_older = has_older && start.is_some();
@@ -2378,6 +2382,13 @@ impl TimelinePage {
         // Wait for a measurement of the new layout, even if the old one was underfilled.
         self.forget_viewports();
         true
+    }
+
+    /// The rows are the daemon's current ones.
+    pub(crate) fn synced(&mut self) {
+        self.history_ready = true;
+        self.hydrated = true;
+        self.load = TimelineLoad::Idle;
     }
 
     pub fn status(&self) -> TimelineLoad {
@@ -3445,8 +3456,9 @@ impl State {
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
         let message = tr(self.settings.lang(), "ホストとの接続が切れました").to_owned();
         // A disconnect keeps a queued remote refresh so it can run once the host is back (#547).
-        self.fail_remote_agent_read(message.clone(), true);
-        self.fail_remote_message_send(message);
+        self.fail_remote_agent_read(message, true);
+        let unconfirmed = tr(self.settings.lang(), crate::composer::SEND_UNCONFIRMED);
+        self.fail_remote_message_send(unconfirmed.to_owned());
         self.remote_permission_responses.clear();
         self.remote_agent_disconnected();
         self.branch_switch = None;
@@ -5918,6 +5930,8 @@ impl State {
         let TimelinePage {
             mut outline,
             mut retirements,
+            hydrated,
+            created,
             ..
         } = self.timeline_pages.remove(agent_id).unwrap_or_default();
         retirements.retain(|(epoch, _), _| Some(epoch.as_str()) == keep_epoch);
@@ -5927,6 +5941,8 @@ impl State {
             TimelinePage {
                 outline,
                 retirements,
+                hydrated,
+                created,
                 load: TimelineLoad::Loading,
                 ..Default::default()
             },

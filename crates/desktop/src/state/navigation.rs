@@ -221,6 +221,7 @@ impl State {
         self.merge_live_agent_history(&saved.agent_id, entries, false);
         if let Some(page) = self.timeline_pages.get_mut(&saved.agent_id) {
             page.unsaved = false;
+            page.hydrated = true;
         }
     }
 

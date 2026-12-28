@@ -123,29 +123,35 @@ fn refresh_commands(
     });
 }
 
-/// Reads what the subagents of a resumed thread did before.
+/// What the subagents of a resumed thread did before, until it is read.
+type UnreadChildren =
+    Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<Vec<ChildHistoryEntry>>>>>;
+
+/// Reads what the subagents of a resumed thread did before, once (upstream
+/// `ensureHistoryIndexed`). A read under way is waited for.
 async fn restore_subagents(
-    provider: String,
-    rpc: Weak<JsonRpcProcess>,
-    shared: Arc<Mutex<CodexSharedState>>,
-    history: mpsc::UnboundedSender<Vec<ChildHistoryEntry>>,
-) {
+    provider: &str,
+    rpc: &JsonRpcProcess,
+    shared: &Mutex<CodexSharedState>,
+    unread: &UnreadChildren,
+) -> Result<(), String> {
+    let mut unread = unread.lock().await;
+    let Some(history) = unread.as_ref() else {
+        return Ok(());
+    };
     let state = || shared.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rpc) = rpc.upgrade() else { return };
     let Some(id) = state().thread_id.clone() else {
-        return;
+        return Ok(());
     };
-    let read = async {
-        let thread = import::read_thread(&rpc, &id, false).await?;
-        import::read_items(&rpc, &thread, &id).await
-    };
-    // The session works without them.
-    let Ok(items) = read.await else { return };
+    let thread = import::read_thread(rpc, &id, false).await?;
+    let items = import::read_items(rpc, &thread, &id).await?;
     let images = state().images.clone();
     let mut root = subagents::project(&items, images.as_ref());
-    let children = subagents::read_children(&rpc, &id, &mut root, images.as_ref()).await;
+    let children = subagents::read_children(rpc, &id, &mut root, images.as_ref()).await;
     state().subagents.restore(&children);
-    let _ = history.send(subagents::child_history(&provider, children));
+    let _ = history.send(subagents::child_history(provider, children));
+    *unread = None;
+    Ok(())
 }
 
 /// Live Codex app-server agent session.
@@ -166,6 +172,7 @@ pub struct CodexAgentSession {
     commands: Arc<CommandSource>,
     command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
     child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
+    unread_children: UnreadChildren,
     /// Holds back what Codex reports while something else goes first.
     reports: Arc<tokio::sync::Mutex<()>>,
 }
@@ -227,6 +234,8 @@ impl CodexAgentSession {
             let mut params = json!({
                 "threadId": thread_id,
                 "cwd": spec.cwd.to_string_lossy(),
+                // The history is read apart from this, and only when it is needed.
+                "excludeTurns": true,
                 "persistExtendedHistory": true,
             });
             apply_mode(&mut params, mode_id.as_deref());
@@ -329,16 +338,13 @@ impl CodexAgentSession {
             subagents: subagents::Subagents::default(),
         }));
         refresh_commands(&commands, &Arc::downgrade(&rpc), &shared);
-        let child_history = spec.resume_session_id.as_ref().map(|_| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            tokio::spawn(restore_subagents(
-                spec.provider_id.clone(),
-                Arc::downgrade(&rpc),
-                shared.clone(),
-                tx,
-            ));
-            rx
-        });
+        let (unread, child_history) = match spec.resume_session_id {
+            Some(_) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
@@ -428,6 +434,7 @@ impl CodexAgentSession {
             commands,
             command_updates: Some(command_updates),
             child_history,
+            unread_children: Arc::new(tokio::sync::Mutex::new(unread)),
             reports,
         })
     }
@@ -513,6 +520,12 @@ impl CodexAgentSession {
             }
             _ => {}
         }
+        self.restore_subagents()
+            .await
+            .map_err(|reason| ClaudeError::Unsupported {
+                feature: "thread/read",
+                reason,
+            })?;
         let (items, _) = self.input_items(&input).await;
         let mut params = json!({ "threadId": thread_id, "input": items });
         if let Some(mode_id) = &mode_id {
@@ -660,6 +673,10 @@ impl CodexAgentSession {
         };
         let mut params = params;
         params["threadId"] = json!(thread_id);
+        // A goal runs turns of its own.
+        if let Err(error) = self.restore_subagents().await {
+            return format!("Failed to update goal: {error}\n\n");
+        }
         let sent = self.rpc.request(method, params, CONTROL_TIMEOUT).await;
         let text = sent.map_or_else(|error| format!("Failed to update goal: {error}"), |_| done);
         format!("{text}\n\n")
@@ -834,6 +851,22 @@ impl CodexAgentSession {
         &mut self,
     ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
         self.child_history.take()
+    }
+
+    /// Reads the child history now. It is read anyway before a turn needs it.
+    pub fn read_child_history(&self) {
+        let (provider, unread) = (self.provider_id.clone(), self.unread_children.clone());
+        let (rpc, shared) = (Arc::downgrade(&self.rpc), self.shared.clone());
+        tokio::spawn(async move {
+            let Some(rpc) = rpc.upgrade() else { return };
+            // The next turn tries again, and says why it can not start.
+            let _ = restore_subagents(&provider, &rpc, &shared, &unread).await;
+        });
+    }
+
+    async fn restore_subagents(&self) -> Result<(), String> {
+        let (rpc, shared) = (&self.rpc, &self.shared);
+        restore_subagents(&self.provider_id, rpc, shared, &self.unread_children).await
     }
 
     pub fn can_stop_runtime(&self) -> bool {

@@ -1762,6 +1762,8 @@ fn merge_reasoning_chunks(entries: Vec<ProjectedTimelineRow>) -> Vec<ProjectedTi
     output
 }
 
+/// Upstream `assistantContinuationIndex`: a chunk continues the message right before it. One with
+/// a message id also continues its message across notices, but never across a prompt or tool call.
 fn assistant_continuation_index(
     rows: &[ProjectedTimelineRow],
     entry: &ProjectedTimelineRow,
@@ -1771,7 +1773,7 @@ fn assistant_continuation_index(
     }
     let mut index = rows.len() as isize - 1;
     let mut covered_through = rows[index as usize].seq_end;
-    while index >= 0 && item_type(&rows[index as usize].row.item) == "user_message" {
+    while index >= 0 && interrupts_assistant_stream(&rows[index as usize].row.item) {
         index -= 1;
         if index >= 0 {
             covered_through = covered_through.max(rows[index as usize].seq_end);
@@ -1790,11 +1792,16 @@ fn assistant_continuation_index(
     ) {
         return None;
     }
-    let skips_user_rows = index < rows.len() - 1;
-    if skips_user_rows && item_string(&entry.row.item, "messageId").is_none() {
+    // `continues_assistant_message` has compared the ids when the entry has one.
+    let skips_rows = index < rows.len() - 1;
+    if skips_rows && item_string(&entry.row.item, "messageId").is_none() {
         return None;
     }
     (covered_through + 1 == entry.seq_start).then_some(index)
+}
+
+fn interrupts_assistant_stream(item: &Value) -> bool {
+    matches!(item_type(item), "notification" | "plugin")
 }
 
 fn merge_assistant_entries(
@@ -3011,7 +3018,8 @@ fn last_active_text_row(
         .transpose()
 }
 
-fn find_steered_assistant_row(
+/// The stored counterpart of [`assistant_continuation_index`], for an entry with a message id.
+fn find_continuing_assistant_row(
     connection: &Connection,
     scope_id: i64,
     entry: &ProjectedTimelineRow,
@@ -3019,7 +3027,8 @@ fn find_steered_assistant_row(
     let Some(candidate) = connection
         .query_row(
             "SELECT seq_start, item_type, row FROM timeline_rows \
-             WHERE scope_id = ? AND retired_by IS NULL AND item_type != 'user_message' \
+             WHERE scope_id = ? AND retired_by IS NULL \
+             AND item_type NOT IN ('notification', 'plugin') \
              ORDER BY seq_start DESC LIMIT 1",
             [scope_id],
             read_row_record,
@@ -3140,15 +3149,15 @@ fn fold_source_row(
         | TimelineRowFold::New(row) => row,
     };
 
-    let steered_assistant = if item_type(&folded.row.item) == "assistant_message"
+    let continuing_assistant = if item_type(&folded.row.item) == "assistant_message"
         && item_string(&folded.row.item, "messageId").is_some()
     {
-        find_steered_assistant_row(connection, record.id, &folded)?
+        find_continuing_assistant_row(connection, record.id, &folded)?
     } else {
         None
     };
-    if let Some(steered) = steered_assistant {
-        let mut updated = merge_assistant_entries(&steered, &folded);
+    if let Some(continuing) = continuing_assistant {
+        let mut updated = merge_assistant_entries(&continuing, &folded);
         updated.row.seq = updated.seq_end;
         insert_text(connection, record.id, updated.seq_start, row.seq, &updated)?;
         save_row(connection, record.id, &updated)?;

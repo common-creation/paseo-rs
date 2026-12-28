@@ -304,12 +304,19 @@ pub(crate) fn session_content(
         .min_h(0.0)
         .items_center()
         .child(scroll);
-    if status == TimelineLoad::Loading
-        && agent.timeline.is_empty()
-        && composer::pending_rows(state, &agent.id).is_empty()
-    {
+    // Upstream `resolveCatchingUpUi`: rows that came before the history stay covered.
+    let hydrated = page.is_some_and(|page| page.hydrated);
+    let covered = if hydrated {
+        // The history was dropped to be read anew.
+        agent.timeline.is_empty() && composer::pending_rows(state, &agent.id).is_empty()
+    } else {
+        page.is_some_and(|page| !page.created)
+    };
+    if status == TimelineLoad::Loading && covered {
         viewport.push_child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            el().key(session.key("agent-history-overlay"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(t.surface0)
                 .center()
                 .child(history_spinner(
                     session.key("agent-initial-fill"),
@@ -322,7 +329,7 @@ pub(crate) fn session_content(
     if state.live_mode && page.is_some() && !agent.timeline.is_empty() {
         let label = match status {
             _ if !connected => Some(tr(lang, "再接続中")),
-            TimelineLoad::Loading => Some(tr(lang, "メッセージを更新中")),
+            TimelineLoad::Loading if hydrated => Some(tr(lang, "メッセージを更新中")),
             _ => None,
         };
         if let Some(label) = label {

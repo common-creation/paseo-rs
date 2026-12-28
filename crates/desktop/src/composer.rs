@@ -52,6 +52,9 @@ use crate::state::{
 pub(crate) const FAILED_TO_CREATE_AGENT: &str = "エージェントの作成に失敗しました";
 /// Upstream ja `composer.errors.failedToSend`.
 pub(crate) const FAILED_TO_SEND: &str = "メッセージの送信に失敗しました";
+/// Upstream `sendConnectionLost`.
+pub(crate) const SEND_UNCONFIRMED: &str =
+    "接続が切断されました。Paseo はメッセージが送信されたことを確認できませんでした。";
 
 /// Default provider on a paseo-rs daemon.
 pub const PROVIDER_CLAUDE: &str = "claude";
@@ -578,6 +581,10 @@ impl SendDispatch {
 
     pub(crate) fn withdrawn(&self) -> bool {
         self.state.load(Ordering::Relaxed) == Self::WITHDRAWN
+    }
+
+    fn dispatched(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == Self::DISPATCHED
     }
 
     pub(crate) fn try_dispatch(&self) -> bool {
@@ -3883,8 +3890,9 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     // (several to one composer all come back, oldest first). An accepted send's pending row
     // goes: the next connection reads the timeline again.
     let pending: Vec<u64> = state.compose.pending_sends.keys().copied().collect();
+    let mut unconfirmed = false;
     for send_id in pending {
-        restore_pending_send(state, send_id);
+        unconfirmed |= restore_pending_send(state, send_id);
     }
     for attachments in state.compose.attachments.values_mut() {
         for attachment in attachments.iter_mut() {
@@ -3909,6 +3917,11 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
                 "デーモンとの接続が切れました: {0}",
                 &[reason],
             ),
+        });
+    } else if unconfirmed {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), FAILED_TO_SEND).to_owned(),
+            message: tr(state.settings.lang(), SEND_UNCONFIRMED).to_owned(),
         });
     } else if reverted {
         state.visible_error = Some(VisibleError {
@@ -5406,6 +5419,8 @@ fn finish_creation(
     agent_id: &str,
 ) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
+    let page = state.timeline_pages.entry(agent_id.to_owned());
+    page.or_default().created = true;
     let creation = state.compose.creating.remove(&key);
     let tab_closed = creation
         .as_ref()
@@ -5939,9 +5954,10 @@ fn load_message_thumbnails_at(
 }
 
 /// Puts a sent message's text and attachments back into its composer (see [`put_back`]).
-fn restore_pending_send(state: &mut State, send_id: u64) {
+/// Whether the message that goes back into its composer may have reached the daemon.
+fn restore_pending_send(state: &mut State, send_id: u64) -> bool {
     let Some(pending) = state.compose.pending_sends.remove(&send_id) else {
-        return;
+        return false;
     };
     if pending.queued
         && let Some(queue) = state.queues.get_mut(&pending.agent_id)
@@ -5956,8 +5972,9 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
             provider_switch::delivered(state, &pending.key, pending.queued);
         }
         state.compose.drop_thumbnails(&pending.attachments);
-        return;
+        return false;
     }
+    let unanswered = pending.dispatch.dispatched();
     if pending.switch.is_some() {
         state.compose.sent_switches.remove(&pending.key);
     }
@@ -5985,6 +6002,7 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
             },
         );
     }
+    unanswered
 }
 
 /// Restore in lane order. Only withdrawals may precede newer user input.
