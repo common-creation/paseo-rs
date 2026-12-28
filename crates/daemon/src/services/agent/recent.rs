@@ -6,7 +6,7 @@ use crate::services::access::scope::Guard;
 use crate::services::workspace::iso8601_to_unix_ms;
 use paseo_agent::providers::{
     ImportListOptions, ImportableSession, bare_session_id, find_builtin_def,
-    list_importable_sessions, list_plugin_sessions, session_import_needs_cli,
+    list_importable_sessions, list_plugin_sessions, opencode_server_url, session_import_needs_cli,
     supports_session_import,
 };
 use paseo_agent::{PersistedSession, list_persisted_sessions};
@@ -252,6 +252,7 @@ async fn list_provider(
         if session_import_needs_cli(provider.kind)
             && let Some(program) = provider.program()
             && let Err(error) = locate_executable(Path::new(program), &provider.env)
+            && opencode_server_url(provider).await.is_none()
         {
             // A provider the user never installed has no sessions. A configured command that
             // is missing is a mistake to report.

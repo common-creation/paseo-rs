@@ -34,7 +34,8 @@ use super::common::{
 };
 use super::import::user_message;
 use super::manifest::{
-    AUTO_ACCEPT, OPENCODE_MODES, ResolvedProviderConfig, apply_merged_env, auto_accept,
+    AUTO_ACCEPT, OPENCODE_MODES, ProviderKind, ResolvedProviderConfig, apply_merged_env,
+    auto_accept,
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
@@ -398,13 +399,16 @@ fn server_env<const N: usize>(env: &BTreeMap<String, String>, keys: [&str; N]) -
 }
 
 /// The address of the server that takes the sessions, when it is not one that Paseo starts.
-pub async fn opencode_server_url(provider: &ResolvedProviderConfig) -> Option<String> {
+/// Such a provider needs no OpenCode on this machine.
+pub async fn opencode_server_url(
+    provider: &ResolvedProviderConfig,
+) -> Option<Result<String, String>> {
+    if provider.kind != ProviderKind::OpenCode {
+        return None;
+    }
     if let Some(url) = server_env(&provider.env, SERVER_URL_ENV) {
         let url = url.trim();
-        return Some(match HttpTarget::from_url(url, None) {
-            Ok(_) => url.to_owned(),
-            Err(error) => format!("Error - {error}"),
-        });
+        return Some(HttpTarget::from_url(url, None).map(|_| url.to_owned()));
     }
     if !provider.opencode_service {
         return None;
@@ -415,7 +419,7 @@ pub async fn opencode_server_url(provider: &ResolvedProviderConfig) -> Option<St
         base_path,
         ..
     } = v2::service::running(&provider.env, [2, 0, 10]).await?;
-    Some(format!("http://{host}:{port}{base_path}"))
+    Some(Ok(format!("http://{host}:{port}{base_path}")))
 }
 
 impl Server {

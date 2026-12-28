@@ -64,7 +64,7 @@ use futures_util::future::BoxFuture;
 use paseo_agent::providers::{
     ProviderKind, ProviderLaunchSpec, ProviderModelOverride, ProviderOverrideInput,
     ProviderSession, ResolvedProviderConfig, derive_provider, launch_wrap_unsupported,
-    locate_executable, merge_provider_options, resolve_provider_registry,
+    locate_executable, merge_provider_options, opencode_server_url, resolve_provider_registry,
 };
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
@@ -1166,14 +1166,21 @@ impl AgentService {
     pub(crate) async fn active_usage_providers(&self) -> Option<BTreeSet<String>> {
         // A plugin's provider is registered only while the plugin runs.
         let (registry, plugins) = all_providers(&self.inner).await.ok()?;
+        let mut served = BTreeSet::new();
+        for provider in registry.iter().filter(|provider| provider.enabled) {
+            if let Some(Ok(_)) = opencode_server_url(provider).await {
+                served.insert(provider.id.clone());
+            }
+        }
         tokio::task::spawn_blocking(move || {
             registry
                 .into_iter()
                 .filter(|provider| {
                     provider.enabled
-                        && provider.program().is_some_and(|program| {
-                            locate_executable(Path::new(program), &provider.env).is_ok()
-                        })
+                        && (served.contains(&provider.id)
+                            || provider.program().is_some_and(|program| {
+                                locate_executable(Path::new(program), &provider.env).is_ok()
+                            }))
                 })
                 .flat_map(|provider| [Some(provider.id), provider.derived_from])
                 .flatten()
@@ -7466,7 +7473,11 @@ async fn launch_non_claude(
         let program = provider
             .program()
             .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
-        locate_executable(Path::new(program), &env)?
+        match locate_executable(Path::new(program), &env) {
+            // OpenCode may run elsewhere, and looks for its own command when it does not.
+            Err(_) if provider.kind == ProviderKind::OpenCode => PathBuf::from(program),
+            located => located?,
+        }
     };
     let sys_prompt = [
         config

@@ -223,7 +223,10 @@ async fn open_source(
             .ok_or_else(|| format!("Provider '{}' has empty command", provider.id))?;
         let mut search = provider.env.clone();
         search.extend(env.clone());
-        locate_executable(Path::new(program), &search)?;
+        // OpenCode may run elsewhere, and looks for its own command when it does not.
+        if provider.kind != ProviderKind::OpenCode {
+            locate_executable(Path::new(program), &search)?;
+        }
     }
     read_session(inner, provider, &input.handle, &input.cwd, env)
         .await
@@ -252,9 +255,7 @@ pub(super) async fn read_history(
         ProviderKind::GenericAcp
         | ProviderKind::Antigravity
         | ProviderKind::MistralVibe
-        | ProviderKind::Muse => {
-            bare_session_id(handle.session_id.clone())
-        }
+        | ProviderKind::Muse => bare_session_id(handle.session_id.clone()),
         _ => handle.session_id.clone(),
     };
     let env = paseo_mcp::provider_env(inner, record).await?;

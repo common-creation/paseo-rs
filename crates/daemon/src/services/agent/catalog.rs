@@ -47,6 +47,11 @@ async fn check_provider(provider: &ResolvedProviderConfig) -> Result<(), String>
 
 /// The availability of an enabled provider other than Claude.
 async fn cli_availability(provider: &ResolvedProviderConfig) -> (bool, OptionalNullable<String>) {
+    match paseo_agent::providers::opencode_server_url(provider).await {
+        Some(Ok(_)) => return (true, OptionalNullable::Null),
+        Some(Err(error)) => return (false, OptionalNullable::Value(error)),
+        None => {}
+    }
     let installed = provider
         .program()
         .is_some_and(|program| locate_executable(Path::new(program), &provider.env).is_ok());
@@ -693,9 +698,20 @@ impl CatalogTarget {
             entry.error = Some("Empty provider command".to_owned());
             return entry;
         };
-        let Ok(executable) = locate_executable(Path::new(program), &resolved.env) else {
-            entry.status = ProviderStatus::Unavailable;
-            return entry;
+        let executable = match locate_executable(Path::new(program), &resolved.env) {
+            Ok(executable) => executable,
+            // What is wrong with the address of a server shows when it is asked for its models.
+            Err(_)
+                if paseo_agent::providers::opencode_server_url(resolved)
+                    .await
+                    .is_some() =>
+            {
+                PathBuf::from(program)
+            }
+            Err(_) => {
+                entry.status = ProviderStatus::Unavailable;
+                return entry;
+            }
         };
 
         if let Err(error) = check_provider(resolved).await {

@@ -216,6 +216,7 @@ impl ProviderInstallationService {
         if command.kind == ProviderKind::OpenCode
             && let Some(url) = paseo_agent::providers::opencode_server_url(config).await
         {
+            let url = url.unwrap_or_else(|error| format!("Error - {error}"));
             rows.add("OpenCode server", url);
             return (name.to_owned(), rows);
         }
