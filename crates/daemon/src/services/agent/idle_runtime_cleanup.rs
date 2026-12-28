@@ -372,8 +372,12 @@ async fn snapshot<T>(
             busy.insert(id.clone());
             continue;
         };
-        let eligible = record.last_status == paseo_core::agent_storage::AgentStatus::Idle
-            && record.archived_at.as_option().is_none()
+        // A turn that ended in an error leaves nothing running either.
+        let eligible = matches!(
+            record.last_status,
+            paseo_core::agent_storage::AgentStatus::Idle
+                | paseo_core::agent_storage::AgentStatus::Error
+        ) && record.archived_at.as_option().is_none()
             && record.internal != Some(true)
             && !live.internal
             && live.session_generation == handle.generation
@@ -634,6 +638,30 @@ mod tests {
         release_agent_lifecycle_lock(inner.clone(), ID, &lock).await;
         enqueue_test_message(&inner, "queued").await;
         vetoed().await;
+    }
+
+    #[tokio::test]
+    async fn failed_agents_are_collected_like_idle_ones() {
+        use paseo_core::agent_storage::AgentStatus;
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let _parent = register(&inner, ID, None).await;
+        let _child = register(&inner, "child", Some(ID)).await;
+        for (parent, child, expected) in [
+            (AgentStatus::Idle, AgentStatus::Error, true),
+            (AgentStatus::Error, AgentStatus::Idle, true),
+            (AgentStatus::Running, AgentStatus::Idle, false),
+            (AgentStatus::Idle, AgentStatus::Running, false),
+        ] {
+            for (id, status) in [(ID, parent), ("child", child)] {
+                inner
+                    .storage
+                    .update_with(id, |record| record.last_status = status)
+                    .unwrap();
+            }
+            let eligible = snapshot(&inner, None, |s| s.idle_family(ID).is_some());
+            assert_eq!(eligible.await.unwrap(), expected, "{parent:?} {child:?}");
+        }
     }
 
     #[tokio::test]

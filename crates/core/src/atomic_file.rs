@@ -32,6 +32,10 @@ impl AtomicPlatform {
 /// depending on operating-system timing.
 pub trait AtomicFileOperations {
     fn platform(&self) -> AtomicPlatform;
+    /// Flush the temporary file to the device before it replaces the destination.
+    fn sync(&mut self, file: &fs::File) -> io::Result<()> {
+        file.sync_all()
+    }
     fn rename(&mut self, source: &Path, destination: &Path) -> io::Result<()>;
     /// Publish `source` at `destination` without replacing an existing
     /// destination.
@@ -86,8 +90,8 @@ impl AtomicFileOperations for SystemAtomicFileOperations {
     }
 }
 
-/// Write bytes through a sibling temporary file and replace `file_path` with a
-/// rename. Windows EPERM/EACCES/EBUSY-style replacement failures are retried
+/// Write bytes through a sibling temporary file, flush it to the device, and
+/// replace `file_path` with a rename. A failed flush keeps the old file. Windows EPERM/EACCES/EBUSY-style replacement failures are retried
 /// for one second with 10ms exponential backoff capped at 100ms, as upstream.
 ///
 /// This writer does not impose private permissions; use the private-file module
@@ -129,7 +133,10 @@ pub(crate) fn write_file_atomic_with_publication_check(
     fs::create_dir_all(parent)?;
     let temporary = temporary_path(file_path);
     let result = (|| {
-        fs::File::create(&temporary)?.write_all(data.as_ref())?;
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(data.as_ref())?;
+        operations.sync(&file)?;
+        drop(file);
         let publication = check(&temporary)?;
         publish_file(&temporary, file_path, operations, publication, &mut check)
     })();
@@ -664,6 +671,42 @@ mod tests {
             assert!(operations.waits.is_empty());
             assert_eq!(fs::read_to_string(&file).expect("preserved"), "old");
         }
+    }
+
+    #[test]
+    fn failed_sync_preserves_the_old_file() {
+        struct FailedSync(FakeOperations);
+        impl AtomicFileOperations for FailedSync {
+            fn platform(&self) -> AtomicPlatform {
+                self.0.platform()
+            }
+            fn sync(&mut self, _file: &fs::File) -> io::Result<()> {
+                Err(io::Error::other("disk failed"))
+            }
+            fn rename(&mut self, source: &Path, destination: &Path) -> io::Result<()> {
+                self.0.rename(source, destination)
+            }
+            fn now_ms(&mut self) -> u64 {
+                self.0.now_ms()
+            }
+            fn sleep_ms(&mut self, milliseconds: u64) {
+                self.0.sleep_ms(milliseconds);
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("state");
+        fs::write(&file, "old").expect("seed");
+        let mut operations = FailedSync(FakeOperations::new(
+            AtomicPlatform::current(),
+            ErrorKind::Other,
+            0,
+        ));
+        let error = write_file_atomic_with(&file, "new", &mut operations).expect_err("sync");
+        assert_eq!(error.to_string(), "disk failed");
+        assert!(operations.0.attempts.is_empty());
+        assert_eq!(fs::read_to_string(&file).expect("preserved"), "old");
+        assert_eq!(fs::read_dir(temp.path()).expect("directory").count(), 1);
     }
 
     #[test]
