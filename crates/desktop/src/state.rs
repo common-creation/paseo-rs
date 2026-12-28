@@ -2003,6 +2003,11 @@ impl ComposerDraftKey {
         Self::new(workspace_id, &format!("{}empty", Self::DRAFT_PREFIX))
     }
 
+    /// Holds what waits for the workspace's next chat. No composer shows it.
+    pub(crate) fn between_chats(workspace_id: &str) -> Self {
+        Self::new(workspace_id, &format!("{}waiting", Self::DRAFT_PREFIX))
+    }
+
     /// The composer of the agent's own tab, whose settings its chats share.
     pub(crate) fn of_agent(&self) -> Self {
         Self {
@@ -2529,6 +2534,8 @@ pub struct State {
     pub(crate) files: file_tab::Files,
     pub(crate) vim: crate::vim::Memory,
     pub(crate) file_discard: Option<file_tab::Discard>,
+    /// Takes edits of an annotation that is already gone.
+    pub(crate) idle_annotation: TextEdit,
     /// The Explorer tab to ask about before it closes with unsaved changes, and its workspace.
     pub(crate) explorer_discard: Option<(String, (String, PluginPanelTarget))>,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
@@ -3090,6 +3097,7 @@ impl Default for State {
             files: Default::default(),
             vim: Default::default(),
             file_discard: None,
+            idle_annotation: TextEdit::default(),
             explorer_discard: None,
             file_events: None,
             explorer_agent_tabs: BTreeMap::new(),
@@ -6782,6 +6790,7 @@ impl State {
             self.sync_timeline_selection(false);
         }
         self.sync_review();
+        self.carry_browser_elements();
         let selected = self.selected_composer_key();
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;

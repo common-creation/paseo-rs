@@ -499,6 +499,10 @@ impl BrowserTabs {
     pub fn focus(&self, id: &str) -> Result<(), String> {
         self.view(id)?.focus()
     }
+    /// Gives the keyboard back to the app's own controls.
+    pub fn focus_app(&self, id: &str) -> Result<(), String> {
+        self.view(id)?.focus_app()
+    }
 
     pub fn sinks(&self) -> impl Fn(&str) -> WebviewEventSink + use<> {
         let handle = self.handle.clone();
@@ -515,9 +519,14 @@ impl BrowserTabs {
                     queue_event(&pending, event, |event, slot| {
                         let id = id.clone();
                         let source = Arc::downgrade(&lifetime);
-                        handle.update(move |state, _| {
+                        handle.update(move |state, tx| {
                             if source.upgrade().is_some() {
+                                let before = state.browser_annotation_key(&id);
                                 state.apply_browser_event(&id, event);
+                                let comment = state.browser_annotation_key(&id);
+                                if let Some(key) = comment.filter(|_| before.is_none()) {
+                                    tx.focus(&key, false);
+                                }
                             }
                             drop(slot);
                         });

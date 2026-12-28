@@ -19,8 +19,10 @@ const window = { getComputedStyle: () => ({ opacity: 1 }) };
 const location = { href: "https://example.com/form" };
 const button = new Element("button", "Save changes");
 const text = { nodeType: Node.TEXT_NODE, textContent: "Connected as Maya" };
+let fileInputs = [];
 const document = {
   title: "Fixture",
+  querySelectorAll: () => fileInputs,
   body: { childNodes: [new Element("h1", "Settings"), text, button, { nodeType: 8 }] },
 };
 
@@ -44,6 +46,34 @@ const document = {
   assert.equal(runtime.fingerprintMatches("@e1", button), true);
   button.textContent = "Delete";
   assert.equal(runtime.fingerprintMatches("@e1", button), false);
+
+  const fileInput = label => {
+    const input = new Element("input", "");
+    const attributes = { type: "file", "aria-label": label };
+    input.getAttribute = name => attributes[name] ?? null;
+    return input;
+  };
+  const shown = fileInput("Avatar");
+  const hidden = fileInput("Resume");
+  const disabled = fileInput("Old");
+  disabled.closest = selector => (selector === '[aria-disabled="true"]' ? disabled : null);
+  const wrapper = new Element("div", "");
+  wrapper.getAttribute = name => (name === "aria-hidden" ? "true" : null);
+  wrapper.childNodes = [hidden, disabled];
+  document.body.childNodes = [shown, wrapper];
+  fileInputs = [shown, hidden, disabled];
+  const files = await snapshot({}, runtime);
+  assert.equal(
+    files.snapshot,
+    [
+      '- document "Fixture"',
+      '  - textbox "Avatar" [ref=@e1]',
+      '  - textbox "Resume" [hidden ref=@e2]',
+    ].join("\n"),
+  );
+  assert.equal(runtime.refs.get("@e2"), hidden);
+  assert.equal(runtime.fingerprintMatches("@e2", hidden), true);
+  fileInputs = [];
 
   document.body.childNodes = [{ ...text, textContent: "A".repeat(81_000) }];
   const capped = await snapshot({}, runtime);

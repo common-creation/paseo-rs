@@ -223,6 +223,9 @@ impl BrowserWebview for WryBrowserWebview {
     fn focus(&self) -> Result<(), String> {
         self.view.focus().map_err(|e| e.to_string())
     }
+    fn focus_app(&self) -> Result<(), String> {
+        self.view.focus_parent().map_err(|e| e.to_string())
+    }
     fn take_screenshot(&self, call_id: &str, target: ScreenshotTarget) -> Result<(), String> {
         let events = self.events.clone();
         let call_id = call_id.to_owned();

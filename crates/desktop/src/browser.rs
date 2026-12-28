@@ -1,4 +1,5 @@
 //! Browser tabs keep an editable address separate from the last committed URL.
+use crate::browser_element::ElementPick;
 use crate::i18n::{Lang, tr, trf};
 use paseo_core::http_url::{HttpUrlError, normalize_address_bar_input, parse_http_url};
 use rune::TextEdit;
@@ -54,6 +55,7 @@ pub(crate) struct BrowserState {
     pub loading: bool,
     loading_since_ms: u64,
     pub webview_error: Option<String>,
+    pub element: Option<ElementPick>,
 }
 
 impl Default for BrowserState {
@@ -77,6 +79,7 @@ impl BrowserState {
             loading: false,
             loading_since_ms: 0,
             webview_error: None,
+            element: None,
         }
     }
 
@@ -98,6 +101,9 @@ impl BrowserState {
         self.loading_since_ms = now_ms;
         self.loading = true;
         self.webview_error = None;
+        // The page being picked from is gone. A picked element keeps its card.
+        self.element
+            .take_if(|pick| matches!(pick, ElementPick::Selecting { .. }));
     }
 
     pub(crate) fn poll_loading(&mut self, now_ms: u64) -> Option<u64> {

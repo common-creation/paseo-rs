@@ -856,6 +856,7 @@ fn attachment_pill(
             tr(lang, "画像添付ファイルを削除")
         }
         AttachmentKind::Restored { .. } if review => tr(lang, "レビュー添付ファイルを削除"),
+        AttachmentKind::BrowserElement { .. } => tr(lang, "ブラウザ要素の添付ファイルを削除"),
         AttachmentKind::Image(_) => tr(lang, "画像添付ファイルを削除"),
         AttachmentKind::WorkspaceFile { .. }
         | AttachmentKind::File { .. }
@@ -865,7 +866,7 @@ fn attachment_pill(
         AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
             sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
-        AttachmentKind::Restored { .. } => {
+        AttachmentKind::Restored { .. } | AttachmentKind::BrowserElement { .. } => {
             sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
         AttachmentKind::File { status, .. } => {
@@ -1290,6 +1291,13 @@ pub(crate) fn sent_attachment(
                 .label(tr(lang, "画像を開く"))
                 .on_press(move |state: &mut State| composer::open_image(state, &source))
         }
+        AttachmentKind::BrowserElement { .. } => resource_label(
+            &attachment.name,
+            tr(lang, "要素").to_owned(),
+            t.foreground_muted,
+            t,
+            icon(&icons::GLOBE, metrics::ICON_SM).color(t.foreground_muted),
+        ),
         AttachmentKind::WorkspaceFile { .. }
         | AttachmentKind::File { .. }
         | AttachmentKind::Restored { .. } => file_label(

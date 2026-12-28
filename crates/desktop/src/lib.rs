@@ -21,6 +21,7 @@ pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
 mod browser;
+mod browser_element;
 pub(crate) mod browser_automation;
 pub mod browser_proxy;
 mod browser_tabs;

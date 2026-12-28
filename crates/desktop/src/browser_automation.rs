@@ -550,7 +550,9 @@ impl AutomationRunner {
             match result {
                 Ok(image) if !image.png.is_empty() && image.width > 0 && image.height > 0 => {
                     let (width, height) = match target {
-                        ScreenshotTarget::Viewport => (image.width, image.height),
+                        ScreenshotTarget::Viewport | ScreenshotTarget::Element(_) => {
+                            (image.width, image.height)
+                        }
                         ScreenshotTarget::FullDocument(size) => {
                             (size.width.min(image.width), size.height.min(image.height))
                         }

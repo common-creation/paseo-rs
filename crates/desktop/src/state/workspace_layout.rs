@@ -592,6 +592,7 @@ impl State {
         browser.page_title = None;
         browser.loading = false;
         browser.webview_error = None;
+        browser.element = None;
         self.browser_tabs.borrow_mut().set_profile(id, profile);
         self.layout.dirty = true;
     }

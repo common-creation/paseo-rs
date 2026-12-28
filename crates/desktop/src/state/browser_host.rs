@@ -83,12 +83,16 @@ impl State {
         self.browser_tabs.borrow_mut().remove(id);
     }
 
+    pub(crate) fn toggle_browser_element(&mut self, id: &str) {
+        self.toggle_browser_element_at(id, now_ms());
+    }
+
     pub(crate) fn poll_browser_loads(&mut self) -> (bool, Option<Duration>) {
         self.poll_browser_loads_at(now_ms())
     }
 
     fn poll_browser_loads_at(&mut self, now: u64) -> (bool, Option<Duration>) {
-        let mut changed = false;
+        let (mut changed, next_element) = self.expire_browser_elements(now);
         let next = self
             .browsers
             .values_mut()
@@ -98,6 +102,7 @@ impl State {
                 changed |= loading != browser.loading;
                 remaining
             })
+            .chain(next_element)
             .min();
         (changed, next.map(Duration::from_millis))
     }

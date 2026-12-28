@@ -58,16 +58,27 @@ pub struct FullDocumentSize {
     pub height: u32,
 }
 
+/// CSS pixels from the top left of the page viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElementArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotTarget {
     Viewport,
+    /// What shows of an area of the viewport.
+    Element(ElementArea),
     FullDocument(FullDocumentSize),
 }
 
 impl ScreenshotTarget {
     pub(crate) fn document_size(self) -> Option<FullDocumentSize> {
         match self {
-            Self::Viewport => None,
+            Self::Viewport | Self::Element(_) => None,
             Self::FullDocument(size) => Some(size),
         }
     }
@@ -180,6 +191,10 @@ pub trait BrowserWebview {
     }
     fn set_visible(&self, visible: bool) -> Result<(), String>;
     fn focus(&self) -> Result<(), String>;
+    /// Moves the keyboard from the page to the window that holds it.
+    fn focus_app(&self) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
     /// Start a viewport or full-document PNG capture at native resolution.
     /// Completion arrives as `WebviewEvent::Screenshot` with the same call ID.
     fn take_screenshot(&self, _call_id: &str, _target: ScreenshotTarget) -> Result<(), String> {
@@ -238,6 +253,7 @@ pub mod fake {
         SetWhole([f32; 4]),
         SetVisible(bool),
         Focus,
+        FocusApp,
         /// Records the requested CSS size for full documents, None for the viewport.
         TakeScreenshot(String, Option<FullDocumentSize>),
         SendInput(Vec<NativeInput>),
@@ -422,6 +438,10 @@ pub mod fake {
         }
         fn focus(&self) -> Result<(), String> {
             self.record(FakeCall::Focus);
+            Ok(())
+        }
+        fn focus_app(&self) -> Result<(), String> {
+            self.record(FakeCall::FocusApp);
             Ok(())
         }
         fn take_screenshot(&self, call_id: &str, target: ScreenshotTarget) -> Result<(), String> {

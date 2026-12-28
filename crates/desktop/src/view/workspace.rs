@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 use crate::agent_chat::Place;
+use crate::browser_element::{self, Annotation, ElementPick};
 use crate::composer;
-use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
+use rune::{Color, El, Icon, Key, KeyEvent, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextArea, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
 use super::{
@@ -738,6 +739,25 @@ fn browser_tab(
     {
         toolbar.push_child(browser_profile_picker(state, browser_id, t, kit, id, layer));
     }
+    if state.browser_webview_available {
+        let selecting = matches!(browser.element, Some(ElementPick::Selecting { .. }));
+        let label = if selecting {
+            tr(lang, "要素セレクターをキャンセル")
+        } else {
+            tr(lang, "要素に注釈を付ける")
+        };
+        let mut pick = control(
+            "browser-element",
+            icons::named("mouse-pointer-2"),
+            label,
+            State::toggle_browser_element,
+        )
+        .checked(selecting);
+        if selecting {
+            pick = pick.fill(t.accent.alpha(0.125));
+        }
+        toolbar.push_child(pick);
+    }
     toolbar.push_child(super::action_button(
         pane_key(id, "browser-open"),
         open,
@@ -775,13 +795,17 @@ fn browser_tab(
         );
     }
     if state.browser_webview_available {
-        return pane.child(
+        pane.push_child(
             el().key(pane_key(id, &format!("browser-viewport-{browser_id}")))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .fill(t.surface0),
         );
+        if let Some(ElementPick::Annotating(annotation)) = &browser.element {
+            pane.push_child(annotation_card(lang, browser_id, annotation, t, kit));
+        }
+        return pane;
     }
     // While editing, keep the button's actual destination visible.
     if !browser.url.is_empty() && browser.address.text != browser.url {
@@ -800,6 +824,106 @@ fn browser_tab(
         .font(type_scale::sm())
         .color(t.foreground_muted),
     )
+}
+
+/// Upstream `BrowserElementAnnotationCard`. It sits below the page, whose native view would
+/// cover it.
+fn annotation_card(
+    lang: Lang,
+    browser_id: &str,
+    annotation: &Annotation,
+    t: &Theme,
+    kit: &Kit,
+) -> El {
+    let owner = || browser_id.to_owned();
+    let (edit, keys, close, cancel, submit) = (owner(), owner(), owner(), owner(), owner());
+    let placeholder = tr(lang, "この要素についてエージェントへのメッセージ…");
+    let comment = TextArea::new(&annotation.comment)
+        .width(None)
+        .auto_grow(3, 8)
+        .return_inserts_newline(true)
+        .label(placeholder)
+        .placeholder(placeholder)
+        .on_edit(move |state: &mut State| state.browser_annotation_comment(&edit))
+        .on_key_preview(move |state: &mut State, event: &KeyEvent, _: &mut Tx| {
+            if event.key == Key::Escape {
+                state.cancel_browser_annotation(&keys);
+            } else if event.key == Key::Enter && (event.mods.cmd || event.mods.ctrl) {
+                state.attach_browser_element(&keys);
+            } else {
+                return false;
+            }
+            true
+        })
+        .build(kit)
+        .key(browser_element::comment_key(browser_id))
+        .w_full();
+    let title = tr(lang, "要素に注釈を付ける");
+    let cancel_label = tr(lang, "キャンセル");
+    col()
+        .key(format!("browser-annotation-{browser_id}"))
+        .role("group")
+        .label(title)
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(t.surface2)
+        .border(1.0, t.border_accent)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(title)
+                        .font(type_scale::base_medium())
+                        .color(t.foreground)
+                        .grow(1.0),
+                )
+                .child(
+                    icon_button(
+                        format!("browser-annotation-close-{browser_id}"),
+                        &icons::X,
+                        cancel_label,
+                        26.0,
+                        metrics::ICON_MD,
+                        t.foreground_muted,
+                        t,
+                    )
+                    .on_press(move |state: &mut State| state.cancel_browser_annotation(&close)),
+                ),
+        )
+        .child(
+            text(annotation.element.label())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .truncate(),
+        )
+        .child(comment)
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(super::action_button(
+                    format!("browser-annotation-cancel-{browser_id}"),
+                    cancel_label,
+                    cancel_label,
+                    true,
+                    t.surface2,
+                    t.foreground,
+                    move |state, _| state.cancel_browser_annotation(&cancel),
+                ))
+                .child(super::action_button(
+                    format!("browser-annotation-submit-{browser_id}"),
+                    tr(lang, "添付"),
+                    tr(lang, "添付"),
+                    true,
+                    t.accent,
+                    t.accent_foreground,
+                    move |state, _| state.attach_browser_element(&submit),
+                )),
+        )
 }
 
 /// The composer owner a split pane's selected tab shows, matching `State`'s pane lookup.

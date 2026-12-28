@@ -85,6 +85,9 @@ impl State {
         };
         match event {
             WebviewEvent::Screenshot { call_id, result } => {
+                if self.browser_element_captured(id, &call_id, &result) {
+                    return;
+                }
                 let reply = self.browser_automation.on_screenshot(
                     id,
                     call_id,
@@ -123,6 +126,8 @@ impl State {
                     }) {
                         self.focus_pane(pane_id);
                     }
+                } else if value["paseoElement"] == 1 {
+                    self.browser_element_reported(id, value);
                 } else if value["paseoLocation"] == 1
                     && let Some(href) = value["href"].as_str()
                     && browser.update_location(href).is_some()

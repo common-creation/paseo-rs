@@ -105,6 +105,20 @@ pub(super) fn load_document(
         .ok_or("Cannot load the document".into())
 }
 
+/// The part of `area` inside a view with `bounds`, in the view's coordinates.
+fn visible_area(area: super::ElementArea, bounds: NSRect) -> Option<NSRect> {
+    let (x, y) = (f64::from(area.x), f64::from(area.y));
+    let (left, top) = (x.max(0.), y.max(0.));
+    let right = (x + f64::from(area.width)).min(bounds.size.width);
+    let bottom = (y + f64::from(area.height)).min(bounds.size.height);
+    (left < right && top < bottom).then(|| {
+        NSRect::new(
+            NSPoint::new(bounds.origin.x + left, bounds.origin.y + top),
+            NSSize::new(right - left, bottom - top),
+        )
+    })
+}
+
 pub(super) fn take_screenshot(
     webview: &WKWebView,
     target: ScreenshotTarget,
@@ -126,6 +140,18 @@ pub(super) fn take_screenshot(
         let pixels =
             webview.convertSizeToBacking(NSSize::new(size.width.into(), size.height.into()));
         (Some(configuration), Some((pixels, size)))
+    } else if let ScreenshotTarget::Element(area) = target {
+        let Some(rect) = visible_area(area, webview.bounds()) else {
+            done(Err(ScreenshotError::NoFrame));
+            return;
+        };
+        // SAFETY: The live view supplies the main-thread marker, and the rectangle is inside it.
+        let configuration = unsafe {
+            let configuration = WKSnapshotConfiguration::new(webview.mtm());
+            configuration.setRect(rect);
+            configuration
+        };
+        (Some(configuration), None)
     } else {
         (None, None)
     };

@@ -455,6 +455,11 @@ pub enum AttachmentKind {
         subtitle: Option<String>,
     },
     Image(ComposerImage),
+    /// An element of a browser tab's page, which goes with its picture.
+    BrowserElement {
+        value: Box<AgentAttachment>,
+        screenshot: Option<ComposerImage>,
+    },
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
         path: PathBuf,
@@ -1372,7 +1377,9 @@ pub(crate) fn prompt_display<'a>(
                     AgentAttachment::UploadedFile { role: None, .. }
                 )
             }
-            AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => false,
+            AttachmentKind::Image(_)
+            | AttachmentKind::BrowserElement { .. }
+            | AttachmentKind::WorkspaceFile { .. } => false,
         })
     {
         let names = attachments
@@ -1764,7 +1771,7 @@ impl ComposerStore {
         self.waker.clone()
     }
 
-    fn next_attachment_id(&mut self) -> u64 {
+    pub(crate) fn next_attachment_id(&mut self) -> u64 {
         let id = self.next_attachment_id;
         self.next_attachment_id += 1;
         id
@@ -1858,6 +1865,11 @@ impl ComposerStore {
             !matches!(attachment.kind, AttachmentKind::Image(_))
                 && attachment.restored_image_path().is_none()
         });
+        for attachment in &mut attachments {
+            if let AttachmentKind::BrowserElement { screenshot, .. } = &mut attachment.kind {
+                *screenshot = None;
+            }
+        }
         if !attachments.is_empty() {
             self.recorded_attachments.insert(message_id, attachments);
         }
@@ -4220,7 +4232,11 @@ pub(crate) fn sync_review_attachment(
     push_attachment(state, &key, attachment);
 }
 
-fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: ComposerAttachment) {
+pub(crate) fn push_attachment(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    attachment: ComposerAttachment,
+) {
     state
         .compose
         .attachments
@@ -4721,6 +4737,10 @@ pub(crate) fn outgoing_attachments(
                 ));
             }
             AttachmentKind::Image(image) => images.push(image.clone()),
+            AttachmentKind::BrowserElement { value, screenshot } => {
+                images.extend(screenshot.clone());
+                ready.push((**value).clone());
+            }
             AttachmentKind::File {
                 status: UploadStatus::Uploaded(file),
                 ..
