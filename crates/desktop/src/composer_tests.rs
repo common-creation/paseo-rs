@@ -19,7 +19,7 @@ fn runtime(state: State) -> Runtime<State> {
 
 /// The mock state switched to live mode with a connected bridge whose commands `received`
 /// collects.
-fn live_state() -> (State, Receiver<BridgeCommand>) {
+pub(super) fn live_state() -> (State, Receiver<BridgeCommand>) {
     let mut state = State::default();
     let (commands, received) = channel();
     state.live_mode = true;
@@ -554,8 +554,15 @@ fn workspace_picker_pr_source_and_attachment_follow_selection() {
             (!checkout).then_some("review")
         );
     }
+    // The start is kept for when the user goes back to a worktree.
     choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Directory);
-    assert!(state.compose.attachments[&key].is_empty());
+    let form = workspace_form_mut(&mut state, &key).unwrap().clone();
+    let source = serde_json::to_value(form.into_source()).unwrap();
+    assert!(source.get("checkoutSource").is_none());
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+    let form = workspace_form_mut(&mut state, &key).unwrap();
+    assert!(form.worktree.pull_request.is_some());
+    assert_eq!(state.compose.attachments[&key].len(), 1);
 }
 
 #[test]
@@ -7418,9 +7425,12 @@ fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
         kind: Some(paseo_protocol::SlashCommandKind::Skill),
     });
     commands_loaded(&mut state, &q.request_id, Some(commands.to_vec()));
-    let rows = &popup(&state).unwrap().rows;
-    assert_eq!(rows.len(), names.len());
+    // Enter must not run one of them before anything is typed.
+    assert!(popup(&state).unwrap().rows.is_empty());
     for name in names {
+        state.composer.replace_text(format!("/{name}"));
+        state.composer_changed(&mut tx);
+        let rows = &popup(&state).unwrap().rows;
         assert!(rows.iter().any(
             |row| matches!(row, Row::Command(c, Source::App) if c.name == name && c.kind.is_none())
         ));
@@ -7437,6 +7447,128 @@ fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
             .try_iter()
             .any(|c| matches!(c, BridgeCommand::ArchiveAgents(_)))
     );
+}
+
+fn slash_commands(names: &[&str]) -> Vec<paseo_protocol::AgentSlashCommand> {
+    let command = |name: &&str| paseo_protocol::AgentSlashCommand {
+        name: (*name).to_owned(),
+        description: String::new(),
+        argument_hint: String::new(),
+        kind: None,
+    };
+    names.iter().map(command).collect()
+}
+
+fn command_requests(
+    received: &Receiver<BridgeCommand>,
+) -> Vec<paseo_protocol::ListCommandsRequest> {
+    let commands = received.try_iter().filter_map(|command| match command {
+        BridgeCommand::ListCommands(request) => Some(request),
+        _ => None,
+    });
+    commands.collect()
+}
+
+#[test]
+fn a_bare_slash_selects_the_agents_commands_before_paseos() {
+    use crate::completion::{Row, Source, commands_loaded, popup};
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    state.composer.replace_text("/");
+    state.composer_changed(&mut tx);
+    let request = command_requests(&received).remove(0);
+    let commands = slash_commands(&["compact", "exit", "review"]);
+    commands_loaded(&mut state, &request.request_id, Some(commands));
+    let popup = popup(&state).unwrap();
+    let names = popup.rows.iter().rev().map(|row| match row {
+        Row::Command(command, source) => (command.name.as_str(), *source == Source::App),
+        Row::File(_) => panic!("a command"),
+    });
+    let names: Vec<_> = names.collect();
+    assert_eq!(
+        names[..3],
+        [("compact", false), ("review", false), ("exit", true)]
+    );
+    assert_eq!(popup.selected, popup.rows.len() - 1);
+}
+
+#[test]
+fn a_command_in_a_reply_goes_to_the_prompt() {
+    use crate::completion::{commands_loaded, poll};
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.agent_by_id_mut(&agent).unwrap().timeline = vec![crate::state::TimelineEntry {
+        id: "reply".into(),
+        kind: TimelineKind::Assistant,
+        body: "Run `/compact`, [review](/review) or `/other`.".into(),
+        ..Default::default()
+    }];
+    let mut rt = runtime(state);
+    rt.update(|state, tx| {
+        poll(state, tx);
+    });
+    let mut requests = command_requests(&received);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].agent_id, agent);
+    rt.frame(0.0);
+    let link = "paseo-command:/compact";
+    assert!(rt.find(link).is_none());
+
+    // Typing a slash meanwhile waits for the same answer.
+    let id = requests.remove(0).request_id;
+    rt.update(|state, tx| {
+        state.composer.replace_text("/");
+        state.composer_changed(tx);
+        commands_loaded(state, &id, Some(slash_commands(&["compact", "review"])));
+        assert_eq!(crate::completion::popup(state).unwrap().rows.len(), 7);
+        state.composer.replace_text("please");
+        state.composer_changed(tx);
+        poll(state, tx);
+    });
+    assert!(command_requests(&received).is_empty());
+    rt.frame(0.1);
+    assert!(rt.find("paseo-command:/other").is_none());
+    rt.click(link);
+    assert_eq!(rt.state.composer.text, "please /compact ");
+    rt.frame(0.2);
+    rt.click("/review");
+    assert_eq!(rt.state.composer.text, "please /compact /review ");
+    assert!(rt.state.pending_timeline_link.is_none());
+
+    // Another provider has commands of its own.
+    rt.update(|state, tx| {
+        state.agent_by_id_mut(&agent).unwrap().provider = "codex".into();
+        poll(state, tx);
+    });
+    let id = command_requests(&received).remove(0).request_id;
+    rt.frame(0.3);
+    assert!(rt.find(link).is_none());
+    // A failure is asked again after a while, not at once.
+    rt.update(|state, tx| {
+        commands_loaded(state, &id, None);
+        poll(state, tx);
+    });
+    assert!(command_requests(&received).is_empty());
+    std::thread::sleep(Duration::from_millis(1010));
+    rt.update(|state, tx| {
+        poll(state, tx);
+    });
+    let id = command_requests(&received).remove(0).request_id;
+    // The list that is open waits for the same request, and for the next one if it fails.
+    rt.update(|state, tx| {
+        let rows = |state: &State| crate::completion::popup(state).map(|p| p.rows.len());
+        state.composer.replace_text("/pl");
+        state.composer_changed(tx);
+        commands_loaded(state, &id, None);
+        assert_eq!(rows(state), Some(0));
+        std::thread::sleep(Duration::from_millis(2010));
+        poll(state, tx);
+        // Without the keyboard focus the list closes.
+        state.composer_changed(tx);
+        let id = command_requests(&received).remove(0).request_id;
+        commands_loaded(state, &id, Some(slash_commands(&["plan"])));
+        assert_eq!(rows(state), Some(1));
+    });
 }
 
 #[test]

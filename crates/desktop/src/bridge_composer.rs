@@ -1342,6 +1342,19 @@ pub(super) async fn branch_query(
             };
             let _ = reply.set(result);
         }
+        BranchQuery::RemoteUrl { cwd, reply } => {
+            let message = paseo_client::checkout_status_request(&id, &cwd);
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::CheckoutStatusResponse { payload })
+                    if payload.cwd == cwd =>
+                {
+                    Ok(payload.remote_url.into_option())
+                }
+                Ok(_) => Err(tr(lang.get(), "ホストから予期しない応答がありました").into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
         BranchQuery::ExactRefs { cwd, query, reply } => {
             let message = paseo_client::branch_suggestions_request(
                 &id,

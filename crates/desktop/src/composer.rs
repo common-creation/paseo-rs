@@ -7,6 +7,7 @@
 //! "新しいエージェント" tab, or a workspace without agents) keeps its choices until the first
 //! message creates the agent with them.
 
+pub(crate) mod auto_attach;
 pub(crate) mod plugin;
 mod profiles;
 pub(crate) mod provider_switch;
@@ -134,8 +135,16 @@ pub struct WorktreeChoices {
     pub checkout: bool,
     pub selected_ref: Option<String>,
     pub default_ref: Option<String>,
-    pub pull_request: Option<(u64, Option<String>)>,
+    pub pull_request: Option<StartPullRequest>,
     pub branch_name: String,
+}
+
+/// The change request that a new workspace starts from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StartPullRequest {
+    pub forge: String,
+    pub number: u64,
+    pub project_path: Option<String>,
 }
 
 #[derive(Default)]
@@ -146,12 +155,17 @@ pub(crate) struct BranchInputs {
     pub prs: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
     pr_pending: bool,
     pr_attachment: Option<u64>,
+    /// The prompt named a change request after the start was last chosen: the workspace starts
+    /// from it (upstream `allowAutoPrSelection`).
+    auto_pr: bool,
     pub suggestions: BranchReply<Vec<String>>,
     pub validation: BranchReply<()>,
     default_pending: Option<BranchReply<Option<String>>>,
     suggestions_pending: bool,
     validation_pending: bool,
     pub checkout: bool,
+    /// The user wants a new branch from a change request, not to work on it directly.
+    pub pr_new_branch: bool,
 }
 
 pub(crate) fn default_base_ref(
@@ -211,9 +225,11 @@ impl NewWorkspaceForm {
         if self.has_no_project() {
             return WorkspaceCreateSource::ManagedDirectory {};
         }
-        let ref_name = self
-            .resolved_ref()
-            .and_then(|name| NonEmptyString::new(name).ok());
+        let ref_name = match &self.worktree.pull_request {
+            Some(_) => self.worktree.selected_ref.clone(),
+            None => self.resolved_ref(),
+        }
+        .and_then(|name| NonEmptyString::new(name).ok());
         let ForkProject { id, checkout, .. } = self.project;
         let project_id = (!id.is_empty() && !id.starts_with('/')).then_some(id);
         match self.isolation {
@@ -239,13 +255,18 @@ impl NewWorkspaceForm {
                     ref_name,
                     base_branch: None,
                     branch_name,
-                    github_pr_number: choices.pull_request.as_ref().map(|pr| pr.0),
-                    checkout_source: choices.pull_request.map(|(number, project_path)| {
+                    // Hosts without `checkout_source` know GitHub's only.
+                    github_pr_number: choices
+                        .pull_request
+                        .as_ref()
+                        .filter(|pr| pr.forge == "github")
+                        .map(|pr| pr.number),
+                    checkout_source: choices.pull_request.map(|pr| {
                         paseo_protocol::ChangeRequestCheckoutSource {
                             kind: paseo_protocol::ChangeRequestKindLiteral,
-                            forge: Some("github".into()),
-                            number,
-                            project_path,
+                            forge: Some(pr.forge),
+                            number: pr.number,
+                            project_path: pr.project_path,
                         }
                     }),
                     worktree_slug: None,
@@ -942,11 +963,6 @@ pub(crate) fn choose_workspace_isolation(
         && form.project.is_git
     {
         form.isolation = isolation;
-        if isolation == WorkspaceIsolation::Directory && form.worktree.pull_request.is_some() {
-            form.worktree.selected_ref = None;
-            form.worktree.checkout = false;
-            clear_workspace_pr(state, key);
-        }
         state.compose.branches.entry(key.clone()).or_default();
         request_default_base(state, key);
     }
@@ -1023,10 +1039,15 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     form.worktree = WorktreeChoices::default();
     form.metadata.clear();
     clear_workspace_pr(state, key);
-    state
-        .compose
-        .branches
-        .insert(key.clone(), BranchInputs::default());
+    // Those of the other repository, whoever attached them.
+    if let Some(list) = state.compose.attachments.get_mut(key) {
+        list.retain(|a| !auto_attach::reference(a).is_some_and(|own| own.change_request));
+    }
+    let inputs = state.compose.branches.entry(key.clone()).or_default();
+    *inputs = BranchInputs {
+        pr_new_branch: inputs.pr_new_branch,
+        ..Default::default()
+    };
     request_default_base(state, key);
 }
 
@@ -1048,12 +1069,10 @@ pub(crate) fn clear_workspace_pr(state: &mut State, key: &ComposerDraftKey) {
     if let Some(form) = workspace_form_mut(state, key) {
         form.worktree.pull_request = None;
     }
-    if let Some(id) = state
-        .compose
-        .branches
-        .get_mut(key)
-        .and_then(|inputs| inputs.pr_attachment.take())
-        && let Some(list) = state.compose.attachments.get_mut(key)
+    if let Some(id) = state.compose.branches.get_mut(key).and_then(|inputs| {
+        inputs.auto_pr = false;
+        inputs.pr_attachment.take()
+    }) && let Some(list) = state.compose.attachments.get_mut(key)
     {
         list.retain(|attachment| attachment.id != id);
     }
@@ -1066,12 +1085,10 @@ pub(crate) fn choose_workspace_pr(
     checkout: bool,
 ) {
     clear_workspace_pr(state, key);
-    let Some(form) = workspace_form_mut(state, key) else {
+    start_from_pr(state, key, &item, checkout);
+    if workspace_form_mut(state, key).is_none() || auto_attach::attached(state, key, &item) {
         return;
-    };
-    form.worktree.selected_ref = item.head_ref_name.as_value().cloned();
-    form.worktree.pull_request = Some((item.number, item.project_path.clone()));
-    form.worktree.checkout = checkout;
+    }
     attach_forge(state, key, item);
     state
         .compose
@@ -1079,6 +1096,23 @@ pub(crate) fn choose_workspace_pr(
         .entry(key.clone())
         .or_default()
         .pr_attachment = state.compose.attachments[key].last().map(|a| a.id);
+}
+
+fn start_from_pr(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    item: &paseo_protocol::ForgeSearchItem,
+    checkout: bool,
+) {
+    if let Some(form) = workspace_form_mut(state, key) {
+        form.worktree.selected_ref = item.head_ref_name.as_value().cloned();
+        form.worktree.pull_request = Some(StartPullRequest {
+            forge: item.forge.clone().unwrap_or_else(|| "github".into()),
+            number: item.number,
+            project_path: item.project_path.clone().filter(|path| !path.is_empty()),
+        });
+        form.worktree.checkout = checkout;
+    }
 }
 
 pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate: bool) {
@@ -1588,6 +1622,7 @@ pub struct ComposerStore {
     pub(crate) pane_toolbar_press: Option<u64>,
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
+    pub(crate) auto_attach: auto_attach::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
     /// The choices of new agents, and under an agent's own key those of the provider its next
     /// message moves it to (see [`provider_switch`]).
@@ -1679,6 +1714,7 @@ impl Default for ComposerStore {
             fullscreen: false,
             fullscreen_owners: BTreeSet::new(),
             completion: Default::default(),
+            auto_attach: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
             branches: BTreeMap::new(),
@@ -1798,6 +1834,7 @@ impl ComposerStore {
     pub(crate) fn reset_for_live(&mut self) {
         self.fullscreen_owners.clear();
         self.completion = Default::default();
+        self.auto_attach = Default::default();
         self.attachments.clear();
         self.drafts.clear();
         self.sent_switches.clear();
@@ -1845,6 +1882,7 @@ impl ComposerStore {
         self.drop_attachments(key);
         self.drafts.remove(key);
         self.branches.remove(key);
+        self.auto_attach.forget(key);
         self.creation_ids.remove(key);
         self.resends.remove(key);
         self.restored.remove(key);
@@ -3814,6 +3852,7 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.cancelling.clear();
     state.compose.cancelling_remote.clear();
     state.compose.completion = Default::default();
+    state.compose.auto_attach.disconnected();
     state
         .compose
         .retry_images
@@ -4551,12 +4590,13 @@ pub(crate) fn remove_attachment(state: &mut State, id: u64) {
             continue;
         }
         if let Some(index) = attachments.iter().position(|a| a.id == id) {
-            removed = Some(attachments.remove(index));
+            removed = Some((key.clone(), attachments.remove(index)));
         }
     }
-    let Some(removed) = removed else {
+    let Some((owner, removed)) = removed else {
         return;
     };
+    state.compose.auto_attach.removed(owner, &removed);
     state
         .compose
         .attachments
@@ -4790,6 +4830,7 @@ pub(crate) fn can_send(state: &State) -> bool {
     {
         let inputs = state.compose.branches.get(&key);
         if form.worktree.selected_ref.is_none()
+            && form.worktree.pull_request.is_none()
             && (form.worktree.checkout || inputs.is_some_and(|i| i.default_pending.is_some()))
         {
             return false;
@@ -4800,6 +4841,9 @@ pub(crate) fn can_send(state: &State) -> bool {
         {
             return false;
         }
+    }
+    if auto_attach::is_resolving(state, &key) {
+        return false;
     }
     let attachments = state.compose.attachments.get(&key);
     if attachments.is_some_and(|attachments| {

@@ -316,6 +316,11 @@ pub enum BranchQuery {
         cwd: String,
         reply: BranchReply<Option<String>>,
     },
+    /// The address of the checkout's remote.
+    RemoteUrl {
+        cwd: String,
+        reply: BranchReply<Option<String>>,
+    },
     PullRequests {
         cwd: String,
         query: String,
@@ -344,7 +349,7 @@ impl BranchQuery {
             Self::PullRequests { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
-            Self::DefaultBase { reply, .. } => {
+            Self::DefaultBase { reply, .. } | Self::RemoteUrl { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
             Self::ExactRefs { reply, .. } | Self::Suggestions { reply, .. } => {
@@ -5487,6 +5492,8 @@ enum ComposerLane {
     // Provider discovery may launch a process. File searches should not wait for it.
     DirectorySuggestions,
     AttachmentSearch,
+    /// By its request: an address does not wait for the others of a prompt.
+    LinkedAttachment(String),
     ListCommands,
     Images,
     Uploads,
@@ -5505,6 +5512,9 @@ impl ComposerCommand {
                 draft_id: request.draft_id.clone(),
             },
             Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
+            Self::SearchAttachments(Search::Linked(request)) => {
+                ComposerLane::LinkedAttachment(request.request_id.clone())
+            }
             Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
             Self::ListCommands(_) => ComposerLane::ListCommands,
             Self::FetchMessageImage { .. } | Self::FetchMarkdownImage(..) => ComposerLane::Images,
@@ -13003,6 +13013,11 @@ async fn search_attachments(
             }
             Ok(Items::Forge(response.items))
         }
+        Search::Linked(request) => client
+            .forge_search(request)
+            .await
+            .map(|response| Items::Forge(response.items))
+            .map_err(|error| error.to_string()),
         Search::Plugin {
             plugin_id,
             method,

@@ -987,8 +987,10 @@ fn stream_item(
             entry,
             session.server_id,
             (session.workspace(state), session.cwd),
-            *streaming,
-            *footer_below,
+            (session.focused || session.remote)
+                .then(|| crate::completion::Hints::of(state, session.agent_id))
+                .flatten(),
+            (*streaming, *footer_below),
             t,
         ),
         StreamItem::Summary {
@@ -1583,6 +1585,7 @@ struct Prose<'a> {
     streaming: bool,
     controls: (Option<u64>, Option<usize>),
     references: Option<crate::forge_url::References>,
+    commands: Option<crate::completion::Hints>,
 }
 
 fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
@@ -1598,6 +1601,7 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
         streaming,
         controls,
         references,
+        commands,
     } = prose;
     let lang = state.settings.lang();
     let kit = theme::kit(t.dark);
@@ -1631,6 +1635,12 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
     let (menu_host, menu_cwd) = (link_host.clone(), link_cwd.clone());
     let link_home = home.map(str::to_owned);
     let menu_home = link_home.clone();
+    let (link_commands, menu_commands) = (commands.clone(), commands.clone());
+    let help_commands = commands.clone();
+    let command = |hints: &Option<crate::completion::Hints>, target: &str| {
+        let command = hints.as_ref()?.command(target);
+        command.map(str::to_owned)
+    };
     let markdown = Markdown::new(body.to_string())
         .images(resolve)
         .highlights(highlights::assistant(&body, query, active, t, chips))
@@ -1638,7 +1648,13 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
         .hard_breaks(true)
         .selectable(true)
         .copy_source(true)
-        .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+        .on_link_tx(move |state: &mut State, url: &str, tx: &mut Tx| {
+            if let Some(command) = command(&link_commands, url)
+                && let Some(hints) = &link_commands
+            {
+                hints.insert(state, &command, tx);
+                return;
+            }
             crate::sidebar_actions::enter_link_workspace(state, link_home.as_deref(), url);
             crate::sidebar_actions::open_timeline_link_at(
                 state,
@@ -1648,17 +1664,26 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
             );
         })
         .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
+            if command(&menu_commands, url).is_some() {
+                return;
+            }
             let (host, cwd) = (menu_host.clone(), menu_cwd.clone());
             crate::link_menu::open(state, host, url, cwd, menu_home.clone(), point);
         })
         .link_help(move |target| {
+            if command(&help_commands, target).is_some() {
+                return None;
+            }
             file_links::file_link_help_at(
                 workspace.as_deref(),
                 link_help_cwd.as_deref().and_then(std::path::Path::to_str),
                 target,
             )
         })
-        .code_link(t.accent_bright, file_links::inline_code_target)
+        .code_link(t.accent_bright, move |code| {
+            let command = commands.as_ref().and_then(|hints| hints.code_target(code));
+            command.or_else(|| file_links::inline_code_target(code))
+        })
         .text_links(references.clone(), move |run: &str| {
             file_links::prose_links(run, references.as_ref())
         })
@@ -1703,6 +1728,7 @@ pub(super) fn document(state: &State, key: String, source: &str, directory: &str
                 streaming: false,
                 controls,
                 references,
+                commands: None,
             };
             let mut document = col().w_full().gap(24.0);
             if !entries.is_empty() {
@@ -1749,8 +1775,8 @@ fn assistant_message(
     entry: &TimelineEntry,
     server_id: Option<&str>,
     (workspace, cwd): (Option<&crate::state::Workspace>, &str),
-    streaming: bool,
-    footer_below: bool,
+    commands: Option<crate::completion::Hints>,
+    (streaming, footer_below): (bool, bool),
     t: &Theme,
 ) -> El {
     let references = crate::sidebar_actions::forge_references(workspace);
@@ -1774,6 +1800,7 @@ fn assistant_message(
     let version = (
         (controls, lang == Lang::En),
         (body_digest(query), active, references.clone()),
+        commands.as_ref().map(crate::completion::Hints::digest),
         rune_kit::math::version(&key),
         (server, cwd, images.version(reply_id)),
         (workspace, home),
@@ -1798,6 +1825,7 @@ fn assistant_message(
                 streaming,
                 controls,
                 references,
+                commands,
             };
             col()
                 .role("article")

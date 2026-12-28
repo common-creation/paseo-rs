@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Search {
     Forge(ForgeSearchRequest, Option<String>, Option<String>),
+    /// For an address in a prompt: every one of them is answered.
+    Linked(ForgeSearchRequest),
     Plugin {
         plugin_id: String,
         method: String,
@@ -19,7 +21,7 @@ pub enum Search {
 impl Search {
     pub(crate) fn id(&self) -> &str {
         match self {
-            Self::Forge(r, ..) => &r.request_id,
+            Self::Forge(r, ..) | Self::Linked(r) => &r.request_id,
             Self::Plugin { request_id, .. } => request_id,
         }
     }

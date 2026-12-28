@@ -1,11 +1,13 @@
 //! Web addresses of a workspace's branch or file on its git host (upstream `git/forge-url.ts`
 //! and `forge-manifest.ts`). A self-hosted instance keeps the host, port and scheme of its
 //! remote; an unknown forge has no address. Also the issues and change requests that prose names
-//! like `#12` (upstream `git/forge-shorthand`).
+//! like `#12` (upstream `git/forge-shorthand`), and those whose address a prompt has (upstream
+//! `git/forge-refs`).
 
 use std::ops::Range;
 
-use paseo_core::git_remote::parse_git_remote_location;
+use paseo_core::git_remote::{normalize_host, parse_git_remote_location};
+use paseo_protocol::ForgeSearchItemKind;
 use rune_kit::TextLink;
 
 struct Forge {
@@ -19,6 +21,8 @@ struct Forge {
     line_end: &'static str,
     /// The marks of a number in prose, each with the path of what it names.
     references: &'static [(char, &'static str)],
+    /// The path of a change request.
+    change_requests: &'static str,
 }
 
 const fn gitea(id: &'static str, label: &'static str, hosts: &'static [&'static str]) -> Forge {
@@ -30,6 +34,7 @@ const fn gitea(id: &'static str, label: &'static str, hosts: &'static [&'static 
         blob: "/src/branch/",
         line_end: "-L",
         references: &[('!', "/pulls/"), ('#', "/issues/")],
+        change_requests: "/pulls/",
     }
 }
 
@@ -43,6 +48,7 @@ const FORGES: &[Forge] = &[
         line_end: "-L",
         // GitHub sends the number of a pull request on to it.
         references: &[('#', "/issues/")],
+        change_requests: "/pull/",
     },
     Forge {
         id: "gitlab",
@@ -52,6 +58,7 @@ const FORGES: &[Forge] = &[
         blob: "/-/blob/",
         line_end: "-",
         references: &[('!', "/-/merge_requests/"), ('#', "/-/issues/")],
+        change_requests: "/-/merge_requests/",
     },
     gitea("gitea", "Gitea", &["gitea.com"]),
     gitea("forgejo", "Forgejo", &[]),
@@ -214,6 +221,123 @@ impl References {
     }
 }
 
+/// An issue or a change request of the repository at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ForgeRef {
+    pub change_request: bool,
+    pub number: u64,
+}
+
+impl ForgeRef {
+    pub(crate) fn new(kind: ForgeSearchItemKind, number: u64) -> Self {
+        Self {
+            change_request: kind == ForgeSearchItemKind::ChangeRequest,
+            number,
+        }
+    }
+}
+
+/// The web addresses in `text`, without the punctuation of the sentence around them.
+fn web_urls(text: &str) -> impl Iterator<Item = &str> {
+    let mut from = 0;
+    text.match_indices("://").filter_map(move |(at, mark)| {
+        let before = &text.as_bytes()[from.min(at)..at];
+        let ends = |scheme: &str| {
+            let start = before.len().checked_sub(scheme.len());
+            start.is_some_and(|start| before[start..].eq_ignore_ascii_case(scheme.as_bytes()))
+        };
+        let scheme = ["https", "http"].into_iter().find(|scheme| ends(scheme))?;
+        let rest = &text[at + mark.len()..];
+        let stops = |c: char| c.is_whitespace() || "<>\"'`)]".contains(c);
+        let length = rest.find(stops).unwrap_or(rest.len());
+        from = at + mark.len() + length;
+        let url = &text[at - scheme.len()..from];
+        (length > 0).then(|| url.trim_end_matches(['.', ',', ';', ':', '!']))
+    })
+}
+
+/// Whether `text` has an address that looks like the one of an issue or a change request, of any
+/// repository.
+pub(crate) fn may_link(text: &str) -> bool {
+    let kinds = || {
+        let issues = FORGES.iter().flat_map(|forge| forge.references);
+        let issues = issues.map(|(_, infix)| *infix);
+        issues.chain(FORGES.iter().map(|forge| forge.change_requests))
+    };
+    web_urls(text).any(|url| {
+        kinds().any(|infix| {
+            url.split_once(infix)
+                .is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    })
+}
+
+/// The issues and change requests of the repository at `remote_url` whose address is in `text`,
+/// in its order.
+pub(crate) fn linked(text: &str, remote_url: &str) -> Vec<ForgeRef> {
+    let mut found = Vec::new();
+    let Some(remote) = parse_git_remote_location(remote_url) else {
+        return found;
+    };
+    let own = |forge: &&Forge| forge.cloud_hosts.contains(&remote.host.as_str());
+    // Any forge may be at a host that none of them is known by.
+    let known = FORGES.iter().any(|forge| own(&forge));
+    let forges: Vec<_> = FORGES.iter().filter(|f| !known || own(f)).collect();
+    let is_host = |host: &str| {
+        let host = normalize_host(host);
+        host == remote.host
+            || (known
+                && forges
+                    .iter()
+                    .any(|f| f.cloud_hosts.contains(&host.as_str())))
+    };
+    for url in web_urls(text) {
+        let Ok(url) = url::Url::parse(url) else {
+            continue;
+        };
+        if !url.host_str().is_some_and(is_host) {
+            continue;
+        }
+        let Some(path) = crate::file_links::percent_decoded(url.path()) else {
+            continue;
+        };
+        let reference = forges.iter().find_map(|forge| {
+            let issues = forge.references.iter().find(|(mark, _)| *mark == '#');
+            let infixes = [
+                (true, Some(forge.change_requests)),
+                (false, issues.map(|i| i.1)),
+            ];
+            infixes.into_iter().find_map(|(change_request, infix)| {
+                let number = path_number(&path, &format!("/{}{}", remote.path, infix?))?;
+                Some(ForgeRef {
+                    change_request,
+                    number,
+                })
+            })
+        });
+        if let Some(reference) = reference
+            && !found.contains(&reference)
+        {
+            found.push(reference);
+        }
+    }
+    found
+}
+
+/// The number that follows `prefix` in `path`, as a part of its own.
+fn path_number(path: &str, prefix: &str) -> Option<u64> {
+    let start = path.get(..prefix.len())?;
+    if start.to_lowercase() != prefix.to_lowercase() {
+        return None;
+    }
+    let number = path[prefix.len()..].split('/').next()?;
+    if !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // JavaScript's largest safe integer.
+    number.parse().ok().filter(|n| (1..1 << 53).contains(n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +404,67 @@ mod tests {
             ]
         );
         assert!(find(None, "git@git.corp:a/b.git", None, "#1").is_empty());
+    }
+
+    #[test]
+    fn addresses_in_a_prompt_name_the_repositorys_issues_and_change_requests() {
+        let refs = |text: &str, remote: &str| {
+            let found = linked(text, remote).into_iter();
+            found
+                .map(|own| (own.change_request, own.number))
+                .collect::<Vec<_>>()
+        };
+        for (remote, text, expected) in [
+            (
+                "git@github.com:getpaseo/paseo.git",
+                "https://github.com/getpaseo/paseo/pull/994/files?diff=split#discussion_r123",
+                (true, 994),
+            ),
+            (
+                "ssh://git@ssh.github.com/getpaseo/paseo.git",
+                "HTTPS://GitHub.com/GetPaseo/paseo/issues/456",
+                (false, 456),
+            ),
+            (
+                "git@gitlab.com:group/subgroup/project.git",
+                "https://gitlab.com/group/subgroup/project/-/merge_requests/73/diffs",
+                (true, 73),
+            ),
+            (
+                "ssh://git@git.example.com/acme/project.git",
+                "https://git.example.com/acme/project/pulls/31/files",
+                (true, 31),
+            ),
+            (
+                "git@codeberg.org:acme/project.git",
+                "https://codeberg.org/acme/project/issues/8",
+                (false, 8),
+            ),
+        ] {
+            assert_eq!(refs(text, remote), [expected], "{text}");
+        }
+        let gitlab = "git@gitlab.com:group/project.git";
+        for text in [
+            "https://other.example/group/project/-/merge_requests/1",
+            "https://gitlab.com/group/other/-/merge_requests/1",
+            "https://gitlab.com/group/project/-/merge_requests/1oops",
+            "https://gitlab.com/group/project/-/merge_requests/0",
+            // The path of another forge.
+            "https://gitlab.com/group/project/pull/31",
+            "ftp://gitlab.com/group/project/-/issues/1",
+        ] {
+            assert!(refs(text, gitlab).is_empty(), "{text}");
+        }
+        let text = "[MR](https://gitlab.com/group/project/-/merge_requests/12/diffs).\n\
+                    https://gitlab.com/group/project/-/issues/34#note_1,\n\
+                    https://gitlab.com/group/project/-/merge_requests/12。\n\
+                    前https://gitlab.com/group/project/-/issues/99!";
+        assert_eq!(refs(text, gitlab), [(true, 12), (false, 34), (false, 99)]);
+        assert!(refs(text, "").is_empty());
+        assert!(may_link(text) && may_link("see https://github.com/o/r/pull/7"));
+        assert!(!may_link(
+            "https://example.com/docs https://github.com/o/r/pulls"
+        ));
     }
 
     #[test]

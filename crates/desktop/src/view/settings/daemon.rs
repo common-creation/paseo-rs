@@ -646,6 +646,7 @@ mod tests {
                         | BridgeCommand::Terminal(_)
                         | BridgeCommand::WatchMcpServers(_)
                         | BridgeCommand::RunHostPlugins(_)
+                        | BridgeCommand::ListCommands(_)
                 )
             })
         };

@@ -1410,7 +1410,7 @@ fn ref_picker(
     let resolved = form.resolved_ref();
     let current = resolved.as_deref().unwrap_or(tr(lang, "デフォルト"));
     let draft = key.clone();
-    let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.0);
+    let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.number);
     // Branch suggestions can represent a different remote with the same short name.
     let missing_base = resolved.as_ref().filter(|base| {
         !checkout
@@ -1437,7 +1437,7 @@ fn ref_picker(
     let trigger = picker_trigger(
         "new-workspace-ref",
         match &form.worktree.pull_request {
-            Some((number, _)) => format!("{label}  #{number}  {current}"),
+            Some(pr) => format!("{label}  #{}  {current}", pr.number),
             None => format!("{label}  {current_label}"),
         },
         icon(
@@ -1514,7 +1514,7 @@ fn ref_picker(
                         inputs.checkout = if pr == selected_pr.is_some() {
                             checkout
                         } else {
-                            pr
+                            pr && !inputs.pr_new_branch
                         };
                         composer::query_branches(s, &draft, false);
                     }
@@ -1556,11 +1556,11 @@ fn ref_picker(
                         .color(t.foreground),
                 )
                 .on_press(move |s: &mut State| {
-                    s.compose
-                        .branches
-                        .entry(draft.clone())
-                        .or_default()
-                        .checkout = mode;
+                    let inputs = s.compose.branches.entry(draft.clone()).or_default();
+                    inputs.checkout = mode;
+                    if inputs.pr_tab {
+                        inputs.pr_new_branch = !mode;
+                    }
                     if selected_pr.is_some()
                         && s.compose.branches[&draft].pr_tab
                         && let Some(form) = composer::workspace_form_mut(s, &draft)

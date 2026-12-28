@@ -334,7 +334,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::AttachmentResults(id, results) => {
-                composer::search::finish(state, id, results)
+                if !composer::auto_attach::finish(state, &id, &results) {
+                    composer::search::finish(state, id, results)
+                }
             }
             BridgeEvent::QueueSupported(supported) => {
                 state.queue_supported = supported;
@@ -1783,6 +1785,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= state.sync_chats();
     state.sync_host_plugins();
     changed |= crate::completion::poll(state, tx);
+    changed |= composer::auto_attach::poll(state, tx);
     changed |= poll_editors(state, tx);
     // Apply queued directory updates before expiring pending history opens.
     changed |= sidebar_actions::poll_history(state, tx);

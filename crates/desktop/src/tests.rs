@@ -225,9 +225,12 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
     );
     check_buttons(&mut rt, true);
     let next_non_terminal = || {
-        received
-            .try_iter()
-            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
+        received.try_iter().find(|cmd| {
+            !matches!(
+                cmd,
+                BridgeCommand::Terminal(_) | BridgeCommand::ListCommands(_)
+            )
+        })
     };
     assert!(matches!(
         next_non_terminal(),
@@ -1011,8 +1014,12 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
     });
     assert!(rt.find("agent-initial-fill").is_none());
     let next_non_terminal = || {
-        sent.try_iter()
-            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
+        sent.try_iter().find(|cmd| {
+            !matches!(
+                cmd,
+                BridgeCommand::Terminal(_) | BridgeCommand::ListCommands(_)
+            )
+        })
     };
     assert!(matches!(
         next_non_terminal(),
@@ -6602,7 +6609,9 @@ fn local_plugin_updates_render_and_apply_through_the_bridge() {
         received.try_iter().find(|command| {
             !matches!(
                 command,
-                BridgeCommand::Heartbeat(_) | BridgeCommand::Terminal(_)
+                BridgeCommand::Heartbeat(_)
+                    | BridgeCommand::Terminal(_)
+                    | BridgeCommand::ListCommands(_)
             )
         })
     };
@@ -7244,8 +7253,12 @@ mod permission_cards {
         });
         rt.frame(0.);
         assert!(matches!(
-            rx.try_iter()
-                .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_))),
+            rx.try_iter().find(|cmd| {
+                !matches!(
+                    cmd,
+                    BridgeCommand::Terminal(_) | BridgeCommand::ListCommands(_)
+                )
+            }),
             Some(BridgeCommand::Heartbeat(_))
         ));
         assert!(rt.find("permission-error-12:agent-claude-a").is_some());

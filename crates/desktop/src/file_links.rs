@@ -314,8 +314,13 @@ pub(crate) fn is_web_link(target: &str) -> bool {
 /// Upstream `safeDecodeURIComponent`: `%XX` escapes decoded as UTF-8, or `value` unchanged
 /// when an escape is malformed or the bytes are not UTF-8.
 fn percent_decode(value: &str) -> String {
+    percent_decoded(value).unwrap_or_else(|| value.to_owned())
+}
+
+/// `decodeURIComponent`: `None` where that throws.
+pub(crate) fn percent_decoded(value: &str) -> Option<String> {
     if !value.contains('%') {
-        return value.to_owned();
+        return Some(value.to_owned());
     }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -331,13 +336,10 @@ fn percent_decode(value: &str) -> String {
             .and_then(|hex| std::str::from_utf8(hex).ok())
             .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        let Some(byte) = byte else {
-            return value.to_owned();
-        };
-        decoded.push(byte);
+        decoded.push(byte?);
         index += 3;
     }
-    String::from_utf8(decoded).unwrap_or_else(|_| value.to_owned())
+    String::from_utf8(decoded).ok()
 }
 
 /// The local path a file link names, with `file:` prefixes, `#L12` anchors and `:12` line
