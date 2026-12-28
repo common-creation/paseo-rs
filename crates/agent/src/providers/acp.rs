@@ -13,7 +13,7 @@ use paseo_protocol::{
     SlashCommandKind, ToolCallStatus,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::control::ClaudeInterruptReceipt;
 use crate::error::ClaudeError;
@@ -36,6 +36,7 @@ use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{assistant_chunk, merge_update};
 use super::{antigravity, vibe};
 
+mod elicitation;
 pub(super) mod import;
 mod probe;
 mod thinking;
@@ -65,10 +66,35 @@ pub enum AcpFlavor {
     MistralVibe,
 }
 
-#[derive(Clone, Debug)]
 struct PendingAcpPermission {
     rpc_id: Value,
-    options: Vec<Value>,
+    asked: Asked,
+    /// The turn it was asked in.
+    turn_id: Option<String>,
+}
+
+struct AcpTurn {
+    id: String,
+    /// Whether it is being interrupted, so that nothing more is asked.
+    cancelling: bool,
+    /// Told when everything that came before the end of the turn was handled.
+    handled: Option<oneshot::Sender<()>>,
+}
+
+enum Asked {
+    /// Which of these options to take.
+    Tool(Vec<Value>),
+    Form(elicitation::Form),
+}
+
+impl Asked {
+    /// What the agent is told when the user does not answer any more.
+    fn withdrawn(&self) -> Value {
+        match self {
+            Self::Tool(_) => json!({ "outcome": { "outcome": "cancelled" } }),
+            Self::Form(_) => json!({ "action": "cancel" }),
+        }
+    }
 }
 
 struct AcpSharedState {
@@ -78,6 +104,7 @@ struct AcpSharedState {
     /// `None` until the agent names them.
     commands: Option<Vec<AgentSlashCommand>>,
     pending_permissions: HashMap<String, PendingAcpPermission>,
+    turn: Option<AcpTurn>,
     config_options: Vec<Value>,
     thinking: Option<String>,
     /// Whether a replay may still go on, so that the conversation is not news before a prompt.
@@ -118,7 +145,7 @@ impl AcpAgentSession {
         let rpc = Arc::new(rpc);
 
         let init_result = rpc
-            .request("initialize", initialize_params(), INIT_TIMEOUT)
+            .request("initialize", initialize_params(&rpc), INIT_TIMEOUT)
             .await
             .map_err(|e| {
                 let stderr = rpc.stderr_tail();
@@ -250,6 +277,7 @@ impl AcpAgentSession {
             current_mode_id: initial_mode.clone(),
             commands: None,
             pending_permissions: HashMap::new(),
+            turn: None,
             thinking: thinking::current(&config_options),
             config_options,
             replaying: spec.resume_session_id.is_some() && replays_late(flavor, &init_result),
@@ -279,6 +307,7 @@ impl AcpAgentSession {
             };
             queued.extend(replay.into_iter().filter(|message| !is_history(message)));
         }
+        rpc.refuse(None);
         let bg_task = tokio::spawn(async move {
             loop {
                 let msg = match queued.pop_front() {
@@ -312,13 +341,31 @@ impl AcpAgentSession {
                                 &events_tx_bg,
                             )
                             .await;
+                        } else if method == elicitation::METHOD {
+                            let refusal = ask_form(
+                                &provider_bg,
+                                flavor,
+                                &id,
+                                &params,
+                                &shared_bg,
+                                &events_tx_bg,
+                            );
+                            if let Some(refusal) = refusal {
+                                let _ = rpc_bg.respond(id, refusal).await;
+                            }
                         } else {
                             let _ = rpc_bg
                                 .respond_error(id, -32601, "Unsupported client request")
                                 .await;
                         }
                     }
-                    JsonRpcIncoming::Answered => {}
+                    JsonRpcIncoming::Answered => {
+                        let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let handled = st.turn.as_mut().and_then(|turn| turn.handled.take());
+                        if let Some(handled) = handled {
+                            let _ = handled.send(());
+                        }
+                    }
                     JsonRpcIncoming::Exited { exit_code, stderr } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if !matches!(st.process_state, ClaudeProcessState::Closing) {
@@ -481,6 +528,7 @@ impl AcpAgentSession {
                 "data": data,
             }));
         }
+        let (handled_tx, handled_rx) = oneshot::channel();
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.process_state = ClaudeProcessState::InTurn {
@@ -489,6 +537,11 @@ impl AcpAgentSession {
             st.assistant_text.clear();
             st.message_id = None;
             st.replaying = false;
+            st.turn = Some(AcpTurn {
+                id: turn_id.clone(),
+                cancelling: false,
+                handled: Some(handled_tx),
+            });
         }
         let _ = self
             .events_tx
@@ -502,7 +555,7 @@ impl AcpAgentSession {
         let turn_id_bg = turn_id.clone();
         self.turn_task = Some(tokio::spawn(async move {
             let result = rpc
-                .request_unbounded(
+                .request_unbounded_in_order(
                     "session/prompt",
                     json!({
                         "sessionId": session_id,
@@ -510,6 +563,10 @@ impl AcpAgentSession {
                     }),
                 )
                 .await;
+            // Without a code the connection failed, and nothing marks the end.
+            if !matches!(&result, Err(error) if error.code.is_none()) {
+                let _ = handled_rx.await;
+            }
 
             let (last_assistant, sid) = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,9 +577,11 @@ impl AcpAgentSession {
                         session_id: sid.clone(),
                     };
                 }
+                st.turn.take_if(|turn| turn.id == turn_id_bg);
                 (last, sid)
             };
             let _ = sid;
+            withdraw_permissions(&provider, &rpc, &shared, &tx, Some(&turn_id_bg)).await;
 
             match result {
                 Ok(res) => {
@@ -561,11 +620,26 @@ impl AcpAgentSession {
         let Some(session_id) = self.session_id() else {
             return Ok(ClaudeInterruptReceipt::default());
         };
+        let turn_id = {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.turn.as_mut().map(|turn| {
+                turn.cancelling = true;
+                turn.id.clone()
+            })
+        };
         let _ = self
             .rpc
             .notify("session/cancel", json!({ "sessionId": session_id }))
             .await;
+        if let Some(turn_id) = &turn_id {
+            self.withdraw_permissions(Some(turn_id)).await;
+        }
         Ok(ClaudeInterruptReceipt::default())
+    }
+
+    async fn withdraw_permissions(&self, turn_id: Option<&str>) {
+        let tx = &self.events_tx;
+        withdraw_permissions(&self.provider_id, &self.rpc, &self.shared, tx, turn_id).await;
     }
 
     pub async fn respond_permission(
@@ -582,13 +656,17 @@ impl AcpAgentSession {
             .ok_or_else(|| ClaudeError::UnknownPermission {
                 id: request_id.to_owned(),
             })?;
-        let allow = permission_is_allow(&response);
-        let outcome = match select_permission_option(&pending.options, allow) {
-            Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
-            None => json!({ "outcome": "cancelled" }),
+        let answer = match &pending.asked {
+            Asked::Form(form) => form.answer(&response),
+            Asked::Tool(options) => {
+                match select_permission_option(options, permission_is_allow(&response)) {
+                    Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+                    None => pending.asked.withdrawn(),
+                }
+            }
         };
         self.rpc
-            .respond(pending.rpc_id, json!({ "outcome": outcome }))
+            .respond(pending.rpc_id, answer)
             .await
             .map_err(|e| ClaudeError::Unsupported {
                 feature: "respond_permission",
@@ -830,6 +908,7 @@ impl AcpAgentSession {
         if let Some(task) = self.turn_task.take() {
             task.abort();
         }
+        self.withdraw_permissions(None).await;
         self.rpc.close().await;
         if let Some(task) = self.bg_task.take() {
             task.abort();
@@ -866,7 +945,7 @@ pub async fn discover_acp_catalog(
     let drain = tokio::spawn(async move { while incoming_rx.recv().await.is_some() {} });
 
     let result = async {
-        rpc.request("initialize", initialize_params(), CATALOG_TIMEOUT)
+        rpc.request("initialize", initialize_params(&rpc), CATALOG_TIMEOUT)
             .await
             .map_err(|e| error_text(flavor, e))?;
 
@@ -1253,10 +1332,14 @@ fn build_acp_mcp_servers(spec: &ProviderLaunchSpec) -> Vec<Value> {
         .collect()
 }
 
-fn initialize_params() -> Value {
+/// Nobody can answer a form before a turn, so that the agent is refused until
+/// [`JsonRpcProcess::refuse`] ends it.
+fn initialize_params(rpc: &JsonRpcProcess) -> Value {
+    rpc.refuse(Some((elicitation::METHOD, json!({ "action": "decline" }))));
     json!({
         "protocolVersion": 1,
         "clientCapabilities": {
+            "elicitation": { "form": {} },
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
         },
@@ -1629,6 +1712,92 @@ fn handle_session_update(
     }
 }
 
+/// Shows a form to the user, or returns the answer to one that is not asked.
+fn ask_form(
+    provider: &str,
+    flavor: AcpFlavor,
+    rpc_id: &Value,
+    params: &Value,
+    shared: &Mutex<AcpSharedState>,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+) -> Option<Value> {
+    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if is_cancelling(&st) {
+        return Some(json!({ "action": "cancel" }));
+    }
+    let own = params["sessionId"].as_str();
+    let turn_id = st.turn.as_ref().map(|turn| turn.id.clone());
+    let answerable = turn_id.is_some() && own.is_some() && own == st.session_id.as_deref();
+    let Some((asked, form)) = answerable.then(|| elicitation::read(params)).flatten() else {
+        return Some(json!({ "action": "decline" }));
+    };
+    let call = params["toolCallId"].as_str();
+    let name = call.and_then(|id| {
+        let mcp = st.mcp_calls.get(id).cloned();
+        match tool_item(flavor, st.tool_calls.get(id)?, mcp)? {
+            AgentTimelineItem::ToolCall { name, .. } => Some(name),
+            _ => None,
+        }
+    });
+    let request_id = new_id();
+    let mut event = permission_event(
+        provider,
+        request_id.clone(),
+        name.unwrap_or_else(|| "Question".to_owned()),
+        PermissionRequestKind::Question,
+        asked.description,
+        json!({ "questions": asked.questions }),
+    );
+    if let AgentStreamEvent::PermissionRequested { request, .. } = &mut event {
+        request.title = Some(asked.title);
+    }
+    let pending = PendingAcpPermission {
+        rpc_id: rpc_id.clone(),
+        asked: Asked::Form(form),
+        turn_id,
+    };
+    st.pending_permissions.insert(request_id, pending);
+    let _ = tx.send(event);
+    None
+}
+
+fn is_cancelling(state: &AcpSharedState) -> bool {
+    matches!(state.process_state, ClaudeProcessState::Closing)
+        || state.turn.as_ref().is_some_and(|turn| turn.cancelling)
+}
+
+/// Ends what the user was asked in a turn that is over or being interrupted, or everything
+/// without one.
+async fn withdraw_permissions(
+    provider: &str,
+    rpc: &JsonRpcProcess,
+    shared: &Mutex<AcpSharedState>,
+    tx: &mpsc::UnboundedSender<AgentStreamEvent>,
+    turn_id: Option<&str>,
+) {
+    let pending: Vec<_> = {
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let ends =
+            |own: &PendingAcpPermission| turn_id.is_none() || own.turn_id.as_deref() == turn_id;
+        st.pending_permissions
+            .extract_if(|_, own| ends(own))
+            .collect()
+    };
+    for (request_id, permission) in pending {
+        let answer = permission.asked.withdrawn();
+        let _ = rpc.respond(permission.rpc_id, answer).await;
+        let _ = tx.send(AgentStreamEvent::PermissionResolved {
+            provider: provider.to_owned(),
+            request_id,
+            resolution: AgentPermissionResponse::Deny {
+                selected_action_id: None,
+                message: None,
+                interrupt: Some(true),
+            },
+        });
+    }
+}
+
 async fn handle_permission_request(
     provider: &str,
     flavor: AcpFlavor,
@@ -1644,6 +1813,11 @@ async fn handle_permission_request(
         .cloned()
         .unwrap_or_default();
 
+    let cancelling = is_cancelling(&shared.lock().unwrap_or_else(|e| e.into_inner()));
+    if cancelling {
+        let _ = rpc.respond(rpc_id, Asked::Tool(options).withdrawn()).await;
+        return;
+    }
     let accept = {
         let state = shared.lock().unwrap_or_else(|e| e.into_inner());
         let full = flavor == AcpFlavor::Antigravity
@@ -1675,8 +1849,15 @@ async fn handle_permission_request(
 
     let mcp = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending_permissions
-            .insert(request_id.clone(), PendingAcpPermission { rpc_id, options });
+        let turn_id = st.turn.as_ref().map(|turn| turn.id.clone());
+        st.pending_permissions.insert(
+            request_id.clone(),
+            PendingAcpPermission {
+                rpc_id,
+                asked: Asked::Tool(options),
+                turn_id,
+            },
+        );
         let known = tool_call["toolCallId"].as_str();
         let known = known.and_then(|id| st.mcp_calls.get(id).cloned());
         known.or_else(|| mcp_tool(flavor, &tool_call, &tool_call, &st.mcp_servers))

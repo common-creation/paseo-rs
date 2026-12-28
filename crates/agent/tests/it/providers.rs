@@ -17,6 +17,7 @@ use paseo_agent::{
 };
 use paseo_protocol::{
     AgentPermissionResponse, AgentRewindMode, AgentStreamEvent, AgentTimelineItem,
+    PermissionRequestKind,
 };
 use serde_json::{Value, json};
 
@@ -588,6 +589,127 @@ for line in sys.stdin:
     let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
     asked.expect("the user chooses");
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_agents_ask_forms_during_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "asking-acp",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+    sys.stdout.flush()
+
+def log(name, value):
+    with open("log.jsonl", "a") as out:
+        out.write(json.dumps([name, value]) + "\n")
+
+def ask(session="s"):
+    send({"id": 900, "method": "elicitation/create", "params": {
+        "sessionId": session, "mode": "form", "message": "Pick one", "toolCallId": "c",
+        "requestedSchema": {"type": "object", "properties": {
+            "q": {"type": "string", "title": "Which?", "oneOf": [
+                {"const": "1", "title": "alpha"}, {"const": "2", "title": "beta"}]}}}}})
+
+def answer():
+    while True:
+        msg = json.loads(sys.stdin.readline())
+        if msg.get("id") == 900:
+            return msg["result"]
+        log("told", msg["method"])
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    result = {}
+    if method == "initialize":
+        log("offered", msg["params"]["clientCapabilities"]["elicitation"])
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        ask()
+        log("opening", answer())
+        result = {"sessionId": "s"}
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        ask("other" if text == "stranger" else "s")
+        if text != "leave":
+            log(text, answer())
+        result = {"stopReason": "cancelled" if text == "stop" else "end_turn"}
+    send({"id": msg["id"], "result": result})
+    if method == "session/prompt" and text == "leave":
+        log(text, answer())
+"#,
+    );
+    let s = spec("acp", ProviderKind::GenericAcp, script, &[], dir.path());
+    let mut session = AcpAgentSession::start(s, AcpFlavor::Generic).await.unwrap();
+    session.apply_options(&BTreeMap::from([("auto_accept".to_owned(), json!(true))]));
+    for text in ["stranger", "answer", "stop", "leave"] {
+        let prompt = ClaudePromptInput::Text(text.into());
+        session.send_prompt(prompt).await.unwrap();
+        let mut asked = None;
+        let mut resolved = false;
+        let turn = async {
+            loop {
+                match session.next_event().await.unwrap() {
+                    AgentStreamEvent::PermissionRequested { request, .. } => {
+                        assert_eq!(request.kind, PermissionRequestKind::Question);
+                        assert_eq!(request.title.as_deref(), Some("Which?"));
+                        let questions = &request.input.as_ref().unwrap()["questions"];
+                        assert_eq!(questions[0]["options"][1]["label"], "beta");
+                        if text == "answer" {
+                            let answers = json!({"Question": "beta"});
+                            let response = AgentPermissionResponse::Allow {
+                                selected_action_id: None,
+                                updated_input: Some([("answers".to_owned(), answers)].into()),
+                                updated_permissions: None,
+                            };
+                            session
+                                .respond_permission(&request.id, response)
+                                .await
+                                .unwrap();
+                        } else if text == "stop" {
+                            session.interrupt().await.unwrap();
+                        }
+                        asked = Some(request.id);
+                    }
+                    AgentStreamEvent::PermissionResolved { request_id, .. } => {
+                        assert_eq!(asked.as_ref(), Some(&request_id));
+                        resolved = true;
+                    }
+                    AgentStreamEvent::TurnCompleted { .. }
+                    | AgentStreamEvent::TurnCanceled { .. } => return,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .unwrap_or_else(|_| panic!("the turn {text} ends"));
+        assert_eq!(asked.is_some(), text != "stranger", "{text}");
+        assert_eq!(resolved, matches!(text, "stop" | "leave"), "{text}");
+    }
+    session.close().await.unwrap();
+    let log = fs::read_to_string(dir.path().join("log.jsonl")).unwrap();
+    let log: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        log,
+        [
+            json!(["offered", {"form": {}}]),
+            json!(["opening", {"action": "decline"}]),
+            json!(["stranger", {"action": "decline"}]),
+            json!(["answer", {"action": "accept", "content": {"q": "2"}}]),
+            json!(["told", "session/cancel"]),
+            json!(["stop", {"action": "cancel"}]),
+            json!(["leave", {"action": "cancel"}]),
+        ]
+    );
 }
 
 #[tokio::test]

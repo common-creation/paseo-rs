@@ -54,7 +54,7 @@ async fn open_session(
     rows: &mut Vec<Row>,
 ) -> Option<Value> {
     let started = Instant::now();
-    let answer = rpc.request("initialize", initialize_params(), PHASE_TIMEOUT);
+    let answer = rpc.request("initialize", initialize_params(rpc), PHASE_TIMEOUT);
     let initialized = match answer.await {
         Ok(answer) => answer,
         Err(error) => {

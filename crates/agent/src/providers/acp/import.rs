@@ -54,7 +54,7 @@ impl Probe {
             &provider.env,
         )?;
         let mut response = match rpc
-            .request("initialize", initialize_params(), INIT_TIMEOUT)
+            .request("initialize", initialize_params(&rpc), INIT_TIMEOUT)
             .await
         {
             Ok(response) => response,
