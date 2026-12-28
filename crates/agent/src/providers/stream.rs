@@ -77,6 +77,16 @@ pub(crate) fn content_text(content: &Value, separator: &str) -> String {
     }
 }
 
+/// Adds the purpose that OMP reports beside the arguments of a call (upstream `withOmpToolIntent`).
+/// An argument named `i` belongs to the tool.
+pub(crate) fn with_intent(mut item: AgentTimelineItem, intent: Option<&str>) -> AgentTimelineItem {
+    if let (AgentTimelineItem::ToolCall { metadata, .. }, Some(intent)) = (&mut item, intent) {
+        let metadata = metadata.get_or_insert_default();
+        metadata.insert("intent".to_owned(), json!(intent));
+    }
+    item
+}
+
 /// The row of a message that Pi, OMP or one of their extensions added.
 pub(crate) fn custom_message(message: &Value, text: String, call_id: String) -> AgentTimelineItem {
     let name = message["customType"].as_str().map(str::trim);
@@ -108,6 +118,8 @@ pub(crate) struct ReplyStream {
     completed: HashSet<u64>,
     /// Only the start of a call carries its arguments.
     calls: HashMap<String, Value>,
+    /// The purposes that OMP gives beside the arguments.
+    intents: HashMap<String, String>,
     /// The MCP tools behind the names of tools that Paseo runs for the session.
     bridged: HashMap<String, McpToolIdentity>,
     /// OMP's own tools have rows of their own.
@@ -258,6 +270,19 @@ impl ReplyStream {
     }
 
     fn tool_call(&mut self, event: &Value) -> AgentTimelineItem {
+        let id = event["toolCallId"].as_str().unwrap_or("tool");
+        if let Some(intent) = event["intent"].as_str().filter(|_| self.omp) {
+            self.intents.insert(id.to_owned(), intent.to_owned());
+        }
+        let intent = if event["type"] == "tool_execution_end" {
+            self.intents.remove(id)
+        } else {
+            self.intents.get(id).cloned()
+        };
+        with_intent(self.tool_row(event), intent.as_deref())
+    }
+
+    fn tool_row(&mut self, event: &Value) -> AgentTimelineItem {
         let call_id = event["toolCallId"].as_str().unwrap_or("tool").to_owned();
         let name = event["toolName"].as_str().unwrap_or("tool").to_owned();
         if let Some(args) = event.get("args").filter(|args| !args.is_null()) {
@@ -362,6 +387,26 @@ mod tests {
                 assistant_chunk("lo".into(), Some("r1".into())),
             ]
         );
+    }
+
+    #[test]
+    fn omp_calls_keep_the_purpose_reported_beside_their_arguments() {
+        let start = json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "bash",
+            "args": {"command": "ls", "i": "own"}, "intent": "List files"});
+        let update = json!({"type": "tool_execution_update", "toolCallId": "c", "toolName": "bash",
+            "partialResult": "a"});
+        let end = json!({"type": "tool_execution_end", "toolCallId": "c", "toolName": "bash",
+            "result": "a"});
+        let mut plain = start.clone();
+        plain.as_object_mut().unwrap().remove("intent");
+        let mut replies = ReplyStream::omp(HashMap::new());
+        let mut metadata = |event: &Value| json!(replies.items(event)[0])["metadata"].take();
+        for event in [&start, &update, &end] {
+            assert_eq!(metadata(event), json!({"intent": "List files"}));
+        }
+        assert_eq!(metadata(&plain), Value::Null);
+        let pi = ReplyStream::default().items(&start);
+        assert_eq!(json!(pi[0])["metadata"], Value::Null);
     }
 
     #[test]

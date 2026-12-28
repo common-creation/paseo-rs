@@ -26,6 +26,12 @@ for line in sys.stdin:
     if kind == "abort" and os.path.exists("deaf"):
         send({"id": msg["id"], "type": "response", "success": False, "error": "no"})
         continue
+    if kind == "set_event_filter":
+        with open("filter.json", "w") as asked:
+            json.dump({"events": msg["events"], "messageUpdates": msg["messageUpdates"]}, asked)
+        if os.path.exists("old"):
+            send({"id": msg["id"], "type": "response", "success": False, "error": "Unknown command"})
+            continue
     if kind == "extension_ui_response":
         with open("log.jsonl", "a") as log:
             print(json.dumps(msg), file=log)
@@ -315,6 +321,31 @@ async fn a_command_that_runs_no_agent_shows_its_output_and_ends_the_turn() {
         ]
     );
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn omp_is_asked_for_deltas_and_an_old_one_still_works() {
+    for old in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if old {
+            fs::write(dir.path().join("old"), "").unwrap();
+        }
+        let mut session = start(dir.path(), None, SLOW).await;
+        prompt(&mut session, "work").await;
+        while !matches!(
+            next(&mut session).await,
+            AgentStreamEvent::TurnCompleted { .. }
+        ) {}
+        let asked: Value = loop {
+            let asked = fs::read(dir.path().join("filter.json")).unwrap_or_default();
+            match serde_json::from_slice(&asked) {
+                Ok(asked) => break asked,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        assert_eq!(asked, json!({"events": null, "messageUpdates": "delta"}));
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

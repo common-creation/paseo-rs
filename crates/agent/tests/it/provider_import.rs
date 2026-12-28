@@ -735,6 +735,61 @@ async fn omp_files_can_start_with_a_title_and_are_found_by_profile() {
 }
 
 #[tokio::test]
+async fn omp_files_keep_the_purpose_of_a_call() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().canonicalize().unwrap();
+    let call = |id: &str, more: Value| {
+        let mut call = json!({"type":"toolCall","id":id,"name":"bash","arguments":{"i":"own"}});
+        call.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        call
+    };
+    let calls = [
+        call("c1", json!({"intent":"List files"})),
+        call("c2", json!({"intent":"Clean up"})),
+        call("c3", json!({})),
+    ];
+    write_session(
+        &home.path().join(".omp/agent/sessions/p/abc.jsonl"),
+        &[
+            json!({"type":"session","id":"abc","cwd":cwd}),
+            message("u", "", 1, json!({"role":"user","content":"Fix it"})),
+            message("a", "u", 2, json!({"role":"assistant","content":calls})),
+            message(
+                "r",
+                "a",
+                3,
+                json!({"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[]}),
+            ),
+        ],
+        200,
+    );
+    let provider = provider("omp", None, &[("HOME", home.path())]);
+    let read = read_importable_session(&provider, "abc", &cwd, None)
+        .await
+        .unwrap();
+    let calls: Vec<_> = read.history[1..]
+        .iter()
+        .map(|entry| {
+            let item = json!(entry.item);
+            (item["status"].clone(), item["metadata"]["intent"].clone())
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (json!("running"), json!("List files")),
+            (json!("running"), json!("Clean up")),
+            (json!("running"), Value::Null),
+            (json!("completed"), json!("List files")),
+            (json!("failed"), json!("Clean up")),
+            (json!("failed"), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn omp_replays_its_todos_images_and_turn_metrics() {
     let home = tempfile::tempdir().unwrap();
     let cwd = home.path().canonicalize().unwrap();

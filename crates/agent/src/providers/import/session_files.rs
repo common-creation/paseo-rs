@@ -19,7 +19,7 @@ use super::super::common::{
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
 use super::super::omp::{custom, subagents};
-use super::super::stream::{content_text, custom_message, tool_result_text};
+use super::super::stream::{content_text, custom_message, tool_result_text, with_intent};
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
 use crate::provider_image::{Image, MAX_BYTES};
@@ -756,6 +756,7 @@ struct OpenCall {
     id: String,
     name: String,
     args: Value,
+    intent: Option<String>,
 }
 
 /// Where the images of tool results go, and where OMP keeps the ones it took out of the file.
@@ -860,9 +861,9 @@ impl Replay {
             .iter()
             .position(|call| call.id == id)
             .map(|index| self.open.remove(index));
-        let (name, args) = call.map_or_else(
-            || (name.to_owned(), json!({})),
-            |call| (call.name, call.args),
+        let (name, args, intent) = call.map_or_else(
+            || (name.to_owned(), json!({}), None),
+            |call| (call.name, call.args, call.intent),
         );
         let status = if failed {
             ToolCallStatus::Failed
@@ -872,17 +873,24 @@ impl Replay {
         let shown = (!output.is_empty()).then_some(output.as_str());
         let detail = self.detail(&name, &args, shown, details);
         let error = (failed && !output.is_empty()).then_some(output);
-        self.push(tool_call_item(id.to_owned(), name, status, detail, error));
+        let item = tool_call_item(id.to_owned(), name, status, detail, error);
+        self.push(with_intent(item, intent.as_deref()));
     }
 
     /// Calls whose result never came can no longer be running.
     fn settle_calls(&mut self) {
         for call in std::mem::take(&mut self.open) {
-            let OpenCall { id, name, args } = call;
+            let OpenCall {
+                id,
+                name,
+                args,
+                intent,
+            } = call;
             let error = "Interrupted".to_owned();
             let detail = self.detail(&name, &args, Some(&error), &Value::Null);
             let status = ToolCallStatus::Failed;
-            self.push(tool_call_item(id, name, status, detail, Some(error)));
+            let item = tool_call_item(id, name, status, detail, Some(error));
+            self.push(with_intent(item, intent.as_deref()));
         }
     }
 
@@ -912,12 +920,16 @@ impl Replay {
                         Some("toolCall") => field("id").zip(field("name")).map(|(id, name)| {
                             let args = part["arguments"].clone();
                             let detail = self.detail(&name, &args, None, &Value::Null);
+                            let intent = part["intent"].as_str().filter(|_| self.omp);
                             self.open.push(OpenCall {
                                 id: id.clone(),
                                 name: name.clone(),
                                 args,
+                                intent: intent.map(str::to_owned),
                             });
-                            tool_call_item(id, name, ToolCallStatus::Running, detail, None)
+                            let status = ToolCallStatus::Running;
+                            let item = tool_call_item(id, name, status, detail, None);
+                            with_intent(item, intent)
                         }),
                         _ => None,
                     }
