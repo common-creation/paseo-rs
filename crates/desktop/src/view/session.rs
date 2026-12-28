@@ -1958,7 +1958,7 @@ fn tool_icon(entry: &TimelineEntry) -> &'static Icon {
         ToolKind::SubAgent => &icons::BOT,
         ToolKind::Plan => &icons::BRAIN,
         _ if name == "thinking" => &icons::BRAIN,
-        _ if name == "speak" => &icons::MIC_VOCAL,
+        _ if paseo_core::tool_display::is_speak_tool(&name) => &icons::MIC_VOCAL,
         _ => &icons::WRENCH,
     }
 }

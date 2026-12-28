@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use paseo_core::Utf16Text;
+use paseo_core::tool_display::{
+    is_speak_tool, normalize, paseo_tool, paseo_tool_display, sentence, whitespace,
+};
 use paseo_protocol::{
     AgentMessageEvent, AgentTimelineItem as Item, CompactionStatus, McpToolIdentity,
     ToolCallDetail, ToolCallStatus,
@@ -112,17 +115,6 @@ pub(super) fn project(items: Vec<Item>) -> Vec<Item> {
     rows.into_iter().map(|(_, item)| item).collect()
 }
 
-fn whitespace(c: char) -> bool {
-    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
-}
-
-fn normalize(text: &str) -> String {
-    text.split(whitespace)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn truncate(text: &str, limit: usize, keep: usize) -> Utf16Text {
     let units: Vec<_> = text.encode_utf16().take(limit + 1).collect();
     if units.len() > limit {
@@ -145,7 +137,7 @@ fn humanize(name: &str) -> String {
         .and_then(|s| s.split_once("__"))
         && !server.is_empty()
         && !tool.is_empty()
-        && !speak(&tool.to_lowercase())
+        && !is_speak_tool(&tool.to_lowercase())
     {
         return format!("{server}.{tool}");
     }
@@ -161,196 +153,22 @@ fn humanize(name: &str) -> String {
     )
 }
 
-fn sentence(name: String) -> String {
-    let lower = name.to_lowercase();
-    let mut chars = lower.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().chain(chars).collect(),
-        None => lower,
-    }
-}
-
-fn speak(name: &str) -> bool {
-    name.rsplit(|c: char| !c.is_ascii_alphanumeric())
-        .find(|s| !s.is_empty())
-        == Some("speak")
-}
-
 fn external(name: &str) -> bool {
     let mut parts = name.split("__").filter(|s| !s.is_empty());
-    speak(name)
+    is_speak_tool(name)
         || name.contains(['.', ':', '/'])
         || parts
             .nth(1)
             .is_some_and(|s| s.contains('_') || parts.next().is_some())
 }
 
-fn paseo_leaf(name: &str, mcp: Option<&McpToolIdentity>) -> Option<String> {
-    let server = |s: &str| s == "paseo" || s.starts_with("paseo_");
-    if let Some(mcp) = mcp {
-        let tool = mcp.tool.trim().to_lowercase();
-        if speak(&tool) {
-            return None;
-        }
-        return server(mcp.server.trim().to_lowercase().as_str()).then_some(tool);
-    }
-    if !speak(name) {
-        if name.contains("__") {
-            let parts: Vec<_> = name.split("__").filter(|s| !s.is_empty()).collect();
-            if parts.len() >= 3 && parts[0] == "mcp" && server(parts[1]) {
-                return Some(parts[2..].join("__"));
-            }
-        } else if let Some((prefix, leaf)) = name.split_once('.')
-            && server(prefix)
-        {
-            return Some(leaf.into());
-        }
-    }
-    name.strip_prefix("paseo_")
-        .filter(|s| !s.starts_with('_'))
-        .map(str::to_owned)
-}
-
 fn tool_name(name: &str, mcp: Option<&McpToolIdentity>) -> String {
     if let Some(mcp) = mcp
-        && !speak(&mcp.tool.to_lowercase())
+        && !is_speak_tool(&mcp.tool.to_lowercase())
     {
         return format!("{}.{}", mcp.server, mcp.tool);
     }
     humanize(name)
-}
-
-// v0.20.3 paseo-tool-presentation/catalog.ts, in context field priority order.
-fn catalog(leaf: &str, input: &Value) -> (String, String) {
-    let (label, fields): (&str, &[&str]) = match leaf {
-        "create_agent" => ("Create agent", &["title", "initialPrompt"]),
-        "send_agent_prompt" => ("Send message", &["prompt"]),
-        "subscribe_agent" => ("Subscribe to agent", &["agentId"]),
-        "unsubscribe_agent" => ("Unsubscribe from agent", &["agentId"]),
-        "list_agent_subscriptions" => ("List agent subscriptions", &[]),
-        "get_agent_status" => ("Check agent", &["agentId"]),
-        "get_agent_activity" => ("Read agent activity", &["agentId"]),
-        "list_agents" => ("List agents", &["query", "workspaceId", "cwd"]),
-        "update_agent" => ("Update agent", &["name", "agentId"]),
-        "set_agent_mode" => ("Set agent mode", &["modeId"]),
-        "cancel_agent" => ("Cancel agent", &["agentId"]),
-        "archive_agent" => ("Archive agent", &["agentId"]),
-        "kill_agent" => ("Kill agent", &["agentId"]),
-        "list_pending_permissions" => ("List permissions", &[]),
-        "respond_to_permission" => ("Respond to permission", &["agentId"]),
-        "create_workspace" => ("Create workspace", &["title", "branchName", "branch"]),
-        "list_hosts" => ("List hosts", &[]),
-        "list_workspaces" => ("List workspaces", &["query", "projectId", "cwd"]),
-        "inspect_workspace" => ("Inspect workspace", &["workspaceId"]),
-        "rename_workspace" => ("Rename workspace", &["title"]),
-        "update_workspace" => ("Update workspace", &["title", "workspaceId"]),
-        "archive_workspace" => ("Archive workspace", &["workspaceId"]),
-        "list_workspace_scripts" => ("List scripts", &[]),
-        "start_workspace_script" => ("Start script", &["scriptName"]),
-        "stop_workspace_script" => ("Stop script", &["scriptName"]),
-        "create_terminal" => ("Create terminal", &["name", "command"]),
-        "list_terminals" => ("List terminals", &[]),
-        "capture_terminal" => ("Read terminal", &["terminalId"]),
-        "send_terminal_keys" => ("Send keys", &["keys"]),
-        "kill_terminal" => ("Kill terminal", &["terminalId"]),
-        "subscribe_change_request" => ("Watch change request", &["url"]),
-        "unsubscribe_change_request" => ("Stop watching change request", &["url"]),
-        "change_request_update" => ("Change request update", &[]),
-        "create_schedule" => ("Create schedule", &["name", "cron"]),
-        "create_heartbeat" => ("Create heartbeat", &["name", "cron"]),
-        "update_schedule" => ("Update schedule", &["name", "id"]),
-        "list_schedules" => ("List schedules", &[]),
-        "inspect_schedule" => ("Inspect schedule", &["id"]),
-        "schedule_logs" => ("Read schedule logs", &["id"]),
-        "run_schedule_once" => ("Run schedule", &["id"]),
-        "pause_schedule" => ("Pause schedule", &["id"]),
-        "resume_schedule" => ("Resume schedule", &["id"]),
-        "delete_schedule" => ("Delete schedule", &["id"]),
-        "delete_heartbeat" => ("Delete heartbeat", &["id"]),
-        "list_providers" => ("List providers", &[]),
-        "list_models" => ("List models", &["provider"]),
-        "list_profiles" => ("List profiles", &[]),
-        "inspect_provider" => ("Inspect provider", &["provider"]),
-        "browser_list_hosts" => ("List browser hosts", &[]),
-        "browser_list_tabs" => ("List browser tabs", &[]),
-        "browser_new_tab" => ("Open browser tab", &["url"]),
-        "browser_close_tab" => ("Close browser tab", &["browserId"]),
-        "browser_navigate" => ("Navigate", &["url"]),
-        "browser_back" => ("Go back", &[]),
-        "browser_forward" => ("Go forward", &[]),
-        "browser_reload" => ("Reload page", &[]),
-        "browser_snapshot" => ("Snapshot page", &[]),
-        "browser_screenshot" => ("Take screenshot", &[]),
-        "browser_click" => ("Click element", &["ref"]),
-        "browser_hover" => ("Hover element", &["ref"]),
-        "browser_drag" => ("Drag element", &["sourceRef"]),
-        "browser_fill" => ("Fill field", &["ref"]),
-        "browser_select" => ("Select option", &["value", "ref"]),
-        "browser_type" => ("Type text", &["text"]),
-        "browser_keypress" => ("Press key", &["key"]),
-        "browser_upload" => ("Upload files", &["filePaths"]),
-        "browser_wait" => ("Wait for page", &["text", "url"]),
-        "browser_scroll" => ("Scroll page", &[]),
-        "browser_resize" => ("Resize browser", &[]),
-        "browser_logs" => ("Read browser logs", &[]),
-        "browser_evaluate" => ("Run JavaScript", &["function"]),
-        _ => {
-            let words = leaf
-                .split(['.', '_', '-'])
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            return (sentence(words), String::new());
-        }
-    };
-    let mut context = String::new();
-    for &key in fields {
-        let value = &input[key];
-        if key == "agentId" && !value.is_string() {
-            continue;
-        }
-        match value {
-            Value::String(s) if !s.trim_matches(whitespace).is_empty() => {
-                context = short_context(s)
-            }
-            Value::Number(n) => context = n.to_string(),
-            Value::Array(a) if !a.is_empty() => {
-                context = short_context(a[0].as_str().unwrap_or_default());
-                if !context.is_empty() && a.len() > 1 {
-                    context.push_str(&format!(" +{}", a.len() - 1));
-                }
-            }
-            _ => continue,
-        }
-        break;
-    }
-    if leaf == "create_workspace"
-        && context.is_empty()
-        && let Some(path) = input["path"].as_str()
-        && let Some(base) = path.rsplit(['/', '\\']).find(|s| !s.is_empty())
-    {
-        context = short_context(base);
-    }
-    if leaf == "browser_resize" && input["width"].is_number() && input["height"].is_number() {
-        context = format!("{}×{}", input["width"], input["height"]);
-    }
-    (label.into(), context)
-}
-
-fn short_context(value: &str) -> String {
-    let window: Vec<_> = value.encode_utf16().take(481).collect();
-    let text = normalize(&String::from_utf16_lossy(&window[..window.len().min(480)]));
-    if text.is_empty() || (window.len() <= 480 && text.encode_utf16().count() <= 120) {
-        return text;
-    }
-    let mut kept: Vec<_> = text.encode_utf16().take(119).collect();
-    if matches!(kept.last(), Some(0xd800..=0xdbff)) {
-        kept.pop();
-    }
-    format!(
-        "{}…",
-        String::from_utf16_lossy(&kept).trim_end_matches(whitespace)
-    )
 }
 
 fn bracket_line(display: &str, body: &Utf16Text) -> Utf16Text {
@@ -414,8 +232,13 @@ fn render_tool(
             )
         }
         Unknown { input, .. } => {
-            let (display, summary) = match paseo_leaf(&lower, mcp).filter(|s| !s.is_empty()) {
-                Some(leaf) => catalog(&leaf, input),
+            let (display, summary) = match paseo_tool(
+                name,
+                mcp.map(|mcp| (mcp.server.as_str(), mcp.tool.as_str())),
+            )
+            .filter(|s| !s.is_empty())
+            {
+                Some(leaf) => paseo_tool_display(&leaf, input),
                 None if lower == "task" => (
                     "Task".into(),
                     metadata

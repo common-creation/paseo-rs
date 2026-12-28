@@ -251,11 +251,13 @@ impl Card<'_> {
                     );
                 }
             } else {
-                card.push_child(
-                    text(r.tool_name.clone())
-                        .font(type_scale::CODE)
-                        .color(t.status_warning),
-                );
+                if r.tool_name != r.summary {
+                    card.push_child(
+                        text(r.tool_name.clone())
+                            .font(type_scale::CODE)
+                            .color(t.status_warning),
+                    );
+                }
                 card.push_child(
                     text(r.summary.clone())
                         .font(type_scale::BASE_MEDIUM)
@@ -263,6 +265,17 @@ impl Card<'_> {
                         .w_full()
                         .wrap(),
                 );
+                if let Some(description) = &r.description {
+                    card.push_child(
+                        text(description.clone())
+                            .key(self.id("description"))
+                            .font(type_scale::BASE)
+                            .color(t.foreground_muted)
+                            .w_full()
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
                 let mono = |body: String, color| {
                     text(body)
                         .font(type_scale::CODE)

@@ -41,6 +41,7 @@ pub mod since;
 pub mod storage_json;
 pub mod timeline;
 pub mod tls;
+pub mod tool_display;
 pub mod workspace_provisioning;
 
 mod serde_helpers;

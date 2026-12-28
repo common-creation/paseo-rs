@@ -706,6 +706,15 @@ pub(crate) fn bounded_detail(text: &str) -> Option<String> {
 
 /// Upstream `humanizeToolName`: `web_fetch` reads `Web fetch`; names with `:`, `.`, `/` or `__`
 /// stay as they are.
+/// Upstream `buildToolName`: how a call that nothing else names is shown. An MCP tool names its
+/// server.
+pub(crate) fn tool_name_label(name: &str, mcp: Option<&paseo_protocol::McpToolIdentity>) -> String {
+    match mcp.filter(|mcp| !paseo_core::tool_display::is_speak_tool(&mcp.tool)) {
+        Some(mcp) => format!("{}.{}", mcp.server, mcp.tool),
+        None => humanize_tool_name(name),
+    }
+}
+
 pub(crate) fn humanize_tool_name(name: &str) -> String {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.contains([':', '.', '/']) || trimmed.contains("__") {
@@ -2077,7 +2086,7 @@ fn is_work(row: &TimelineEntry, auto_expand_reasoning: bool) -> bool {
     match row.kind {
         TimelineKind::Reasoning => !auto_expand_reasoning,
         TimelineKind::Tool => row.tool.as_ref().is_none_or(|tool| {
-            tool.kind != ToolKind::Plan && !tool.name.trim().eq_ignore_ascii_case("speak")
+            tool.kind != ToolKind::Plan && !paseo_core::tool_display::is_speak_tool(&tool.name)
         }),
         _ => false,
     }

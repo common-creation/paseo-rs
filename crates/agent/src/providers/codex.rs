@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, OptionalNullable,
+    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, McpToolIdentity, OptionalNullable,
     PermissionRequestKind, SearchToolCallDetail, SearchToolName, SearchWebResult, ToolCallDetail,
     ToolCallStatus,
 };
@@ -25,7 +25,7 @@ use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, compaction_item, default_provider_capabilities,
     drain_into_buffer, mode_changed, new_id, permission_event, permission_is_allow,
     permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
-    turn_canceled, turn_completed, turn_failed, turn_started,
+    turn_canceled, turn_completed, turn_failed, turn_started, with_mcp,
 };
 use super::manifest::{CODEX_MODES, ResolvedProviderConfig};
 use super::session::{
@@ -35,6 +35,7 @@ use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
 
 mod commands;
+mod elicitation;
 pub(super) mod import;
 mod instructions;
 mod output_schema;
@@ -51,6 +52,8 @@ const MAX_SQLITE_RETRIES: usize = 3;
 struct PendingCodexRequest {
     rpc_id: Value,
     method: String,
+    /// How long an allowed MCP request may stay allowed.
+    persist: Vec<elicitation::Persist>,
 }
 
 struct CodexSharedState {
@@ -357,6 +360,15 @@ impl CodexAgentSession {
                             let _ = usage_tx.send(usage);
                         }
                     }
+                    JsonRpcIncoming::Notification { method, params }
+                        if method == "serverRequest/resolved" =>
+                    {
+                        let answer =
+                            elicitation::settled(&provider_bg, &params, &shared_bg, &tx_bg);
+                        if let (Some(answer), Some(rpc)) = (answer, weak_rpc.upgrade()) {
+                            let _ = rpc.respond(params["requestId"].clone(), answer).await;
+                        }
+                    }
                     JsonRpcIncoming::Notification { method, params } => {
                         handle_codex_notification(
                             &provider_bg,
@@ -365,6 +377,15 @@ impl CodexAgentSession {
                             &shared_bg,
                             &tx_bg,
                         );
+                    }
+                    JsonRpcIncoming::ServerRequest { id, method, params }
+                        if method == elicitation::METHOD =>
+                    {
+                        let asked =
+                            elicitation::ask(&provider_bg, id.clone(), params, &shared_bg, &tx_bg);
+                        if let (Err(refusal), Some(rpc)) = (asked, weak_rpc.upgrade()) {
+                            let _ = rpc.respond(id, refusal).await;
+                        }
                     }
                     JsonRpcIncoming::ServerRequest { id, method, params } => {
                         handle_codex_request(&provider_bg, id, method, params, &shared_bg, &tx_bg);
@@ -739,6 +760,8 @@ impl CodexAgentSession {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             json!({ "answers": answers })
+        } else if pending.method == elicitation::METHOD {
+            elicitation::reply(&response, &pending.persist)
         } else {
             let decision = if permission_is_allow(&response) {
                 "accept"
@@ -1037,6 +1060,7 @@ async fn spawn_and_initialize(
                     },
                     "capabilities": {
                         "experimentalApi": true,
+                        "mcpServerOpenaiFormElicitation": true,
                     },
                 }),
                 INIT_TIMEOUT,
@@ -1553,26 +1577,27 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
             ))
         }
         "mcpToolCall" => {
-            let name = item
-                .get("tool")
-                .and_then(Value::as_str)
-                .unwrap_or("mcp")
-                .to_owned();
+            let field = |key: &str| item[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let tool = field("tool").unwrap_or("mcp");
+            let mcp = field("server").map(|server| McpToolIdentity {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            });
+            let name = mcp.as_ref().map_or_else(
+                || tool.to_owned(),
+                |mcp| format!("{}.{}", mcp.server, mcp.tool),
+            );
             let call_id = id.unwrap_or_else(new_id);
             let error = item
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            Some(tool_call_item(
-                call_id,
-                name,
-                status,
-                ToolCallDetail::Unknown {
-                    input: item.get("arguments").cloned().unwrap_or(Value::Null),
-                    output: item.get("result").cloned().unwrap_or(Value::Null),
-                },
-                error,
-            ))
+            let detail = ToolCallDetail::Unknown {
+                input: item.get("arguments").cloned().unwrap_or(Value::Null),
+                output: item.get("result").cloned().unwrap_or(Value::Null),
+            };
+            let call = tool_call_item(call_id, name, status, detail, error);
+            Some(with_mcp(call, mcp))
         }
         "webSearch" => {
             let query = item
@@ -1717,7 +1742,14 @@ fn handle_codex_request(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pending_permissions
-        .insert(request_id.clone(), PendingCodexRequest { rpc_id, method });
+        .insert(
+            request_id.clone(),
+            PendingCodexRequest {
+                rpc_id,
+                method,
+                persist: Vec::new(),
+            },
+        );
 
     let _ = tx.send(permission_event(
         provider,

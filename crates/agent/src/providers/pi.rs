@@ -36,6 +36,7 @@ use super::turn_metrics::TurnMeter;
 use paseo_tools::PaseoTools;
 
 mod mcp;
+pub(super) mod mcp_tools;
 mod paseo_tools;
 mod rewind;
 
@@ -345,6 +346,7 @@ impl PiAgentSession {
                     .as_ref()
                     .map(PaseoTools::identities)
                     .unwrap_or_default(),
+                spec.mcp_servers.keys().cloned().collect(),
             ),
             meter: TurnMeter::new(false),
             ended: Value::Null,

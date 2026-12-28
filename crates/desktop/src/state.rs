@@ -1116,6 +1116,7 @@ impl From<PermissionRequest> for PendingPermission {
             agent_id: r.agent_id,
             tool_name: r.tool_name,
             summary: r.summary,
+            description: None,
             detail: r.detail,
             kind: PermissionRequestKind::Tool,
             actions: vec![],
@@ -1172,6 +1173,8 @@ pub struct PendingPermission {
     pub agent_id: String,
     pub tool_name: String,
     pub summary: String,
+    /// What the provider says about the request, when neither the summary nor the detail does.
+    pub description: Option<String>,
     pub detail: String,
 }
 
@@ -9422,6 +9425,7 @@ pub(crate) fn sample_permission(state: &State) -> PendingPermission {
         agent_id: state.selected_agent.clone(),
         tool_name: "Bash".to_owned(),
         summary: "Run cargo test -p paseo-desktop".to_owned(),
+        description: None,
         detail: "The mock agent requests permission to run the desktop crate's test suite. Approving or denying only records UI intent.".to_owned(),
     }
 }

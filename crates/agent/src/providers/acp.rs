@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem,
+    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, McpToolIdentity,
     PermissionRequestKind, SlashCommandKind, ToolCallStatus,
 };
 use serde_json::{Value, json};
@@ -22,9 +22,9 @@ use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     assistant_message, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    map_tool_detail, mode_changed, new_id, permission_event, permission_is_allow, reasoning_item,
-    timeline_event, todo_item, tool_call_item, turn_canceled, turn_completed, turn_failed,
-    turn_started,
+    map_tool_detail, mode_changed, new_id, parse_mcp_tool_name, permission_event,
+    permission_is_allow, reasoning_item, timeline_event, todo_item, tool_call_item, turn_canceled,
+    turn_completed, turn_failed, turn_started, with_mcp,
 };
 use super::manifest::{
     ANTIGRAVITY_MODES, AUTO_ACCEPT, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID,
@@ -71,6 +71,9 @@ struct AcpSharedState {
     /// Names the current message of an agent that does not.
     message_id: Option<String>,
     tool_calls: HashMap<String, Value>,
+    /// The MCP tools behind those calls. Later updates often leave out the name that told.
+    mcp_calls: HashMap<String, McpToolIdentity>,
+    mcp_servers: Vec<String>,
     auto_accept: bool,
 }
 
@@ -228,6 +231,8 @@ impl AcpAgentSession {
             assistant_text: String::new(),
             message_id: None,
             tool_calls: HashMap::new(),
+            mcp_calls: HashMap::new(),
+            mcp_servers: spec.mcp_servers.keys().cloned().collect(),
             auto_accept: auto_accept(&spec.provider_options),
         }));
 
@@ -1108,6 +1113,37 @@ fn tool_item(flavor: AcpFlavor, update: &Value) -> Option<AgentTimelineItem> {
     ))
 }
 
+/// The MCP tool behind a call, from the name the agent gives in `update` or, for Copilot, from
+/// the title of `call`.
+fn mcp_tool(
+    flavor: AcpFlavor,
+    update: &Value,
+    call: &Value,
+    servers: &[String],
+) -> Option<McpToolIdentity> {
+    let name = [&update["name"], &update["_meta"]["tool_name"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|name| !name.is_empty());
+    if let Some(found) = name.and_then(|name| parse_mcp_tool_name(name, servers)) {
+        return Some(found);
+    }
+    // Upstream `transformCopilotToolSnapshot`: `<server>-<tool>`.
+    if flavor != AcpFlavor::Copilot || call["kind"] != "other" {
+        return None;
+    }
+    let title = call["title"].as_str()?;
+    let mut matches = servers.iter().filter_map(|server| {
+        let tool = title.strip_prefix(server.as_str())?.strip_prefix('-')?;
+        (!tool.is_empty()).then(|| McpToolIdentity {
+            server: server.clone(),
+            tool: tool.to_owned(),
+        })
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
 fn plan_item(update: &Value) -> AgentTimelineItem {
     let items = update["entries"]
         .as_array()
@@ -1193,20 +1229,25 @@ fn handle_session_update(
         "tool_call" | "tool_call_update" => {
             let id = update["toolCallId"].as_str().unwrap_or("tool");
             // Updates carry only the fields that changed.
-            let call = {
+            let (call, mcp) = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let st = &mut *st;
                 let call = st
                     .tool_calls
                     .entry(id.to_owned())
                     .or_insert_with(|| json!({}));
                 if kind == "tool_call" {
                     *call = json!({});
+                    st.mcp_calls.remove(id);
                 }
                 merge_update(call, update);
-                call.clone()
+                if let Some(mcp) = mcp_tool(flavor, update, call, &st.mcp_servers) {
+                    st.mcp_calls.insert(id.to_owned(), mcp);
+                }
+                (call.clone(), st.mcp_calls.get(id).cloned())
             };
             if let Some(item) = tool_item(flavor, &call) {
-                let _ = tx.send(timeline_event(provider, item));
+                let _ = tx.send(timeline_event(provider, with_mcp(item, mcp)));
             }
         }
         "plan" => {
@@ -1312,20 +1353,26 @@ async fn handle_permission_request(
         .map(str::to_owned);
     let input = tool_call.get("rawInput").cloned().unwrap_or(Value::Null);
 
-    shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_permissions
-        .insert(request_id.clone(), PendingAcpPermission { rpc_id, options });
-
-    let _ = tx.send(permission_event(
+    let mcp = {
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_permissions
+            .insert(request_id.clone(), PendingAcpPermission { rpc_id, options });
+        let known = tool_call["toolCallId"].as_str();
+        let known = known.and_then(|id| st.mcp_calls.get(id).cloned());
+        known.or_else(|| mcp_tool(flavor, &tool_call, &tool_call, &st.mcp_servers))
+    };
+    let mut event = permission_event(
         provider,
         request_id,
         name,
         PermissionRequestKind::Tool,
         description,
         input,
-    ));
+    );
+    if let AgentStreamEvent::PermissionRequested { request, .. } = &mut event {
+        request.mcp = mcp;
+    }
+    let _ = tx.send(event);
 }
 
 /// Whether the user picks one of several things to allow, which nothing can do for them.

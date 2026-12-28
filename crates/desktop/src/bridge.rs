@@ -15682,9 +15682,8 @@ fn localized_permission(
     workspace_id: &str,
     request: &paseo_protocol::AgentPermissionRequest,
 ) -> PendingPermission {
-    let summary = request
-        .title
-        .clone()
+    let summary = mcp_permission_title(request)
+        .or_else(|| request.title.clone())
         .or_else(|| request.description.clone())
         .unwrap_or_else(|| trf(lang, "{0} を許可しますか？", &[&request.name]));
     let detail = permission_action_detail(request)
@@ -15721,9 +15720,43 @@ fn localized_permission(
         plan,
         preview: permission_preview(lang, request),
         input,
+        description: request
+            .description
+            .as_deref()
+            .map(bounded_permission_detail)
+            .filter(|text| {
+                let shown = [&summary, &detail, &request.name];
+                !text.is_empty() && !shown.contains(&text)
+            }),
         summary,
         detail,
     }
+}
+
+/// Upstream `permissionRequestTitle`: a request for an MCP tool reads like its timeline row, so
+/// that the user sees which server asks.
+fn mcp_permission_title(request: &paseo_protocol::AgentPermissionRequest) -> Option<String> {
+    let mcp = request.mcp.clone()?;
+    let detail = request.detail.clone().unwrap_or(ToolCallDetail::Unknown {
+        input: serde_json::json!(request.input),
+        output: Value::Null,
+    });
+    let source = timeline::ToolSource {
+        detail,
+        json_previews: [None, None],
+        cwd: None,
+        metadata: Default::default(),
+        mcp: Some(mcp),
+        error: None,
+    };
+    let view = tool_display(
+        &request.id,
+        &request.name,
+        &source,
+        ToolStatus::Running,
+        None,
+    );
+    Some(view.display_name)
 }
 
 const MAX_PERMISSION_PREVIEW_BYTES: usize = 256 * 1024;
@@ -16974,7 +17007,7 @@ fn tool_display_with_body(
             label, text: body, ..
         } => (
             ToolKind::PlainText,
-            timeline::humanize_tool_name(name),
+            timeline::tool_name_label(name, source.mcp.as_ref()),
             optional(label),
             bounded(body),
             None,
@@ -16986,11 +17019,24 @@ fn tool_display_with_body(
             timeline::bounded_detail(plan),
             None,
         ),
+        ToolCallDetail::Unknown { input, .. }
+            if let Some(tool) = paseo_core::tool_display::paseo_tool(
+                name,
+                source
+                    .mcp
+                    .as_ref()
+                    .map(|mcp| (mcp.server.as_str(), mcp.tool.as_str())),
+            )
+            .filter(|tool| !tool.is_empty()) =>
+        {
+            let (label, about) = paseo_core::tool_display::paseo_tool_display(&tool, input);
+            (ToolKind::Unknown, label, text(&about), None, None)
+        }
         ToolCallDetail::Unknown { .. } => {
             let display_name = if name.trim().eq_ignore_ascii_case("thinking") {
                 "Thinking".to_owned()
             } else {
-                timeline::humanize_tool_name(name)
+                timeline::tool_name_label(name, source.mcp.as_ref())
             };
             (ToolKind::Unknown, display_name, None, None, None)
         }
@@ -17067,6 +17113,36 @@ mod permission_projection_tests {
     fn project(value: Value) -> PendingPermission {
         let request = serde_json::from_value(value).expect("permission request");
         permission_request_parts("agent", "workspace", &request)
+    }
+
+    #[test]
+    fn permission_for_an_mcp_tool_names_the_server_and_keeps_the_message() {
+        let request = |mcp: Value| {
+            let mut request = json!({
+                "id": "p", "provider": "codex", "name": "CodexMcpElicitation", "kind": "tool",
+                "title": "MCP approval: computer", "description": "Allow access to Finder?",
+                "input": {"mode": "form"},
+            });
+            if !mcp.is_null() {
+                request["mcp"] = mcp;
+            }
+            let shown = project(request);
+            (shown.summary, shown.description)
+        };
+        let message = Some("Allow access to Finder?".to_owned());
+        assert_eq!(
+            request(json!({"server": "computer", "tool": "open_app"})),
+            ("computer.open_app".to_owned(), message.clone())
+        );
+        assert_eq!(
+            request(Value::Null),
+            ("MCP approval: computer".to_owned(), message)
+        );
+        // What the card already says is not repeated.
+        let plain = project(json!({
+            "id": "p", "provider": "x", "name": "Edit", "kind": "tool", "description": "Edit",
+        }));
+        assert_eq!((plain.summary.as_str(), plain.description), ("Edit", None));
     }
 
     #[test]
@@ -17232,6 +17308,33 @@ mod tool_display_tests {
             &Value::Null,
         )
         .0
+    }
+
+    #[test]
+    fn mcp_rows_name_their_server_except_for_speech() {
+        let detail = ToolCallDetail::Unknown {
+            input: Value::Null,
+            output: Value::Null,
+        };
+        let label = |name: &str, server: &str, tool: &str| {
+            let mcp = paseo_protocol::McpToolIdentity {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            };
+            let input = ToolCallInput {
+                call_id: "c",
+                name,
+                detail: &detail,
+                metadata: None,
+                mcp: Some(&mcp),
+                cwd: None,
+            };
+            let (view, _) = tool_call_view(input, ToolCallStatus::Running, &Value::Null);
+            view.display_name
+        };
+        assert_eq!(label("mcp__docs__find", "docs", "find"), "docs.find");
+        assert_eq!(label("speak", "paseo", "speak"), "Speak");
+        assert_eq!(label("list_agents", "paseo", "list_agents"), "List agents");
     }
 
     #[test]

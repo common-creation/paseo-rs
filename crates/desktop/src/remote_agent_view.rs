@@ -955,6 +955,7 @@ mod tests {
                 agent_id: "agent-review".into(),
                 tool_name: "Bash".into(),
                 summary: "Run a command".into(),
+                description: None,
                 detail: "ls".into(),
             });
         let mut rt = runtime(state);
@@ -1071,6 +1072,7 @@ mod tests {
             agent_id: "agent-review".into(),
             tool_name: "Bash".into(),
             summary: "Run a command".into(),
+            description: None,
             detail: "ls".into(),
         };
         let (mut state, _received, _events) = remote_state(false);
@@ -1165,6 +1167,7 @@ mod tests {
             agent_id: "agent-review".into(),
             tool_name: "Bash".into(),
             summary: "Run a command".into(),
+            description: None,
             detail: "ls".into(),
         };
         state.apply_remote_agent_live(

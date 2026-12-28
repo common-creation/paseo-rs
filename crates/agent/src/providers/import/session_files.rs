@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 
 use super::super::common::{
     assistant_message, base64_encode, compaction_item, map_tool_detail, reasoning_item, todo_item,
-    tool_call_item,
+    tool_call_item, with_mcp,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
 use super::super::omp::{custom, subagents};
+use super::super::pi::mcp_tools;
 use super::super::stream::{content_text, custom_message, tool_result_text, with_intent};
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
@@ -844,6 +845,28 @@ impl Replay {
         }
     }
 
+    /// The row of a call. The MCP servers of a stored Pi session are not known, but its results
+    /// name them.
+    fn call(
+        &self,
+        id: String,
+        name: String,
+        args: &Value,
+        status: ToolCallStatus,
+        output: Option<&str>,
+        details: &Value,
+    ) -> AgentTimelineItem {
+        let error = output.filter(|_| status == ToolCallStatus::Failed);
+        let error = error.map(str::to_owned);
+        let detail = self.detail(&name, args, output, details);
+        let (name, mcp) = if self.omp {
+            (name, None)
+        } else {
+            mcp_tools::identify(name, args, details, &[])
+        };
+        with_mcp(tool_call_item(id, name, status, detail, error), mcp)
+    }
+
     fn push(&mut self, item: AgentTimelineItem) {
         self.rows
             .push(SessionHistoryEntry::new(self.time.clone(), item));
@@ -871,9 +894,7 @@ impl Replay {
             ToolCallStatus::Completed
         };
         let shown = (!output.is_empty()).then_some(output.as_str());
-        let detail = self.detail(&name, &args, shown, details);
-        let error = (failed && !output.is_empty()).then_some(output);
-        let item = tool_call_item(id.to_owned(), name, status, detail, error);
+        let item = self.call(id.to_owned(), name, &args, status, shown, details);
         self.push(with_intent(item, intent.as_deref()));
     }
 
@@ -886,10 +907,8 @@ impl Replay {
                 args,
                 intent,
             } = call;
-            let error = "Interrupted".to_owned();
-            let detail = self.detail(&name, &args, Some(&error), &Value::Null);
-            let status = ToolCallStatus::Failed;
-            let item = tool_call_item(id, name, status, detail, Some(error));
+            let (status, error) = (ToolCallStatus::Failed, Some("Interrupted"));
+            let item = self.call(id, name, &args, status, error, &Value::Null);
             self.push(with_intent(item, intent.as_deref()));
         }
     }
@@ -919,16 +938,15 @@ impl Replay {
                         Some("thinking") => field("thinking").map(reasoning_item),
                         Some("toolCall") => field("id").zip(field("name")).map(|(id, name)| {
                             let args = part["arguments"].clone();
-                            let detail = self.detail(&name, &args, None, &Value::Null);
                             let intent = part["intent"].as_str().filter(|_| self.omp);
                             self.open.push(OpenCall {
                                 id: id.clone(),
                                 name: name.clone(),
-                                args,
+                                args: args.clone(),
                                 intent: intent.map(str::to_owned),
                             });
                             let status = ToolCallStatus::Running;
-                            let item = tool_call_item(id, name, status, detail, None);
+                            let item = self.call(id, name, &args, status, None, &Value::Null);
                             with_intent(item, intent)
                         }),
                         _ => None,
