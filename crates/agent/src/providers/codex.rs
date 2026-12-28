@@ -1,6 +1,6 @@
 //! Codex app-server JSON-RPC 2.0 backend.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -8,7 +8,8 @@ use std::time::Duration;
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
     AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, OptionalNullable,
-    PermissionRequestKind, SearchToolCallDetail, ToolCallDetail, ToolCallStatus,
+    PermissionRequestKind, SearchToolCallDetail, SearchToolName, SearchWebResult, ToolCallDetail,
+    ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -1586,10 +1587,10 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
                 status,
                 ToolCallDetail::Search(Box::new(SearchToolCallDetail {
                     query,
-                    tool_name: None,
+                    tool_name: Some(SearchToolName::WebSearch),
                     content: None,
                     file_paths: None,
-                    web_results: None,
+                    web_results: web_search_results(&item["results"]),
                     annotations: None,
                     num_files: None,
                     num_matches: None,
@@ -1601,8 +1602,77 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
                 None,
             ))
         }
+        "sleep" => sleep_item(item, !completed),
         "contextCompaction" => Some(compaction_item(!completed, None)),
         _ => None,
+    }
+}
+
+/// The hits of a web search that link to a web page, each page once (upstream
+/// `toCodexWebSearchDetail`). Codex passes them through without a fixed shape.
+fn web_search_results(results: &Value) -> Option<Vec<SearchWebResult>> {
+    let mut seen = HashSet::new();
+    let hits: Vec<_> = results
+        .as_array()?
+        .iter()
+        .filter_map(|hit| {
+            let url = hit["url"].as_str()?;
+            let scheme = url.split_once("://")?.0.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https") || !seen.insert(url) {
+                return None;
+            }
+            let title = hit["title"].as_str().map(str::trim);
+            Some(SearchWebResult {
+                title: title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(url)
+                    .into(),
+                url: url.into(),
+            })
+        })
+        .collect();
+    (!hits.is_empty()).then_some(hits)
+}
+
+/// Codex's `clock.sleep` call, which reports no status of its own (upstream `mapCodexSleepItem`).
+fn sleep_item(item: &Value, in_flight: bool) -> Option<AgentTimelineItem> {
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let duration = item["durationMs"]
+        .as_f64()
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| sleep_duration((ms / 1000.0) as u64));
+    let (verb, status) = if in_flight {
+        ("Sleeping", ToolCallStatus::Running)
+    } else {
+        ("Slept", ToolCallStatus::Completed)
+    };
+    let text = match &duration {
+        Some(duration) => format!("{verb} for {duration}"),
+        None => verb.to_owned(),
+    };
+    let detail = ToolCallDetail::PlainText {
+        label: duration,
+        icon: None,
+        text: Some(text),
+    };
+    Some(tool_call_item(
+        id.to_owned(),
+        "sleep".to_owned(),
+        status,
+        detail,
+        None,
+    ))
+}
+
+fn sleep_duration(seconds: u64) -> String {
+    let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (hours, minutes, rest) {
+        (0, 0, 0) => "<1s".to_owned(),
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h {m}m"),
     }
 }
 
@@ -1657,4 +1727,67 @@ fn handle_codex_request(
         description,
         params,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_searches_list_each_page_they_found_once() {
+        let item = json!({
+            "type": "webSearch", "id": "s", "query": "onLayout",
+            "results": [
+                {"title": " View ", "url": "https://reactnative.dev/docs/view"},
+                {"title": "View (again)", "url": "https://reactnative.dev/docs/view"},
+                {"title": null, "url": "https://github.com/facebook/react-native"},
+                {"title": "Local", "url": "file:///etc/hosts"},
+                "summary",
+            ],
+        });
+        let detail = |item: &Value| json!(map_codex_item(item, true).unwrap())["detail"].take();
+        assert_eq!(
+            detail(&item),
+            json!({
+                "type": "search", "query": "onLayout", "toolName": "web_search",
+                "webResults": [
+                    {"title": "View", "url": "https://reactnative.dev/docs/view"},
+                    {
+                        "title": "https://github.com/facebook/react-native",
+                        "url": "https://github.com/facebook/react-native",
+                    },
+                ],
+            })
+        );
+        let empty = json!({"type": "webSearch", "id": "s", "query": "x", "results": []});
+        assert_eq!(
+            detail(&empty),
+            json!({"type": "search", "query": "x", "toolName": "web_search"})
+        );
+    }
+
+    #[test]
+    fn a_sleep_names_its_duration_and_whether_it_is_over() {
+        let sleep = |ms: Value, completed| {
+            let item = json!({"type": "sleep", "id": "z", "durationMs": ms});
+            json!(map_codex_item(&item, completed).unwrap())
+        };
+        let running = sleep(json!(90_000), false);
+        assert_eq!(running["name"], "sleep");
+        assert_eq!(running["status"], "running");
+        assert_eq!(
+            running["detail"],
+            json!({"type": "plain_text", "label": "1m 30s", "text": "Sleeping for 1m 30s"})
+        );
+        let done = sleep(json!(7_200_000), true);
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["detail"]["text"], "Slept for 2h");
+        assert_eq!(
+            sleep(Value::Null, true)["detail"],
+            json!({"type": "plain_text", "text": "Slept"})
+        );
+        for (seconds, text) in [(0, "<1s"), (59, "59s"), (60, "1m"), (3_720, "1h 2m")] {
+            assert_eq!(sleep_duration(seconds), text);
+        }
+    }
 }

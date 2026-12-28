@@ -3588,6 +3588,32 @@ mod tests {
     }
 
     #[test]
+    fn a_search_lists_the_pages_it_found() {
+        let detail = serde_json::json!({
+            "type":"search","query":"onLayout","content":"Two pages",
+            "webResults":[
+                {"title":"View","url":"https://reactnative.dev/docs/view"},
+                {"title":"GitHub","url":"https://github.com/facebook/react-native"},
+            ],
+        });
+        let row = tool_row(
+            1,
+            "id",
+            ToolStatus::Completed,
+            serde_json::from_value(detail).expect("search"),
+        );
+        let view = row.tool.expect("search row");
+        assert_eq!(view.summary.as_deref(), Some("onLayout"));
+        assert_eq!(
+            view.detail.as_deref(),
+            Some(concat!(
+                "Two pages\n\nView\nhttps://reactnative.dev/docs/view\n\n",
+                "GitHub\nhttps://github.com/facebook/react-native"
+            ))
+        );
+    }
+
+    #[test]
     fn tool_task_uses_protocol_variant_even_when_both_kinds_are_sub_agent() {
         use serde_json::json;
         let row = |detail| {

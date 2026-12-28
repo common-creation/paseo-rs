@@ -183,6 +183,60 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn codex_history_tells_a_finished_sleep_from_one_still_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let command = script(
+        &cwd,
+        "codex",
+        &format!(
+            r#"{RPC}
+items = [{{"type": "sleep", "id": id, "durationMs": 5000}} for id in ("a", "b")]
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get("method"), message.get("params", {{}})
+    if method == "initialize":
+        answer(message, {{}})
+    elif method == "thread/read":
+        mode = "paginated" if params["threadId"] == "paged" else "legacy"
+        result = {{"id": params["threadId"], "cwd": "/", "historyMode": mode}}
+        if params["includeTurns"]:
+            result["turns"] = [{{"id": "t", "startedAt": 1735689600, "completedAt": None, "items": items}}]
+        answer(message, {{"thread": result}})
+    elif method == "thread/resume":
+        answer(message, {{"thread": {{"id": params["threadId"]}}}})
+    elif method == "thread/items/list":
+        times = [1735689605000, None]
+        page = [{{"turnId": "t", "item": item, "completedAtMs": time}} for item, time in zip(items, times)]
+        answer(message, {{"data": page, "nextCursor": None}})
+"#
+        ),
+    );
+    let provider = provider("codex", Some(command), &[]);
+    for handle in ["legacy", "paged"] {
+        let read = read_importable_session(&provider, handle, &cwd, None)
+            .await
+            .unwrap();
+        let calls: Vec<_> = read
+            .history
+            .iter()
+            .map(|entry| {
+                let item = json!(entry.item);
+                (item["status"].clone(), item["detail"]["text"].clone())
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (json!("completed"), json!("Slept for 5s")),
+                (json!("running"), json!("Sleeping for 5s")),
+            ],
+            "{handle}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn acp_sessions_come_from_session_list_and_the_replayed_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();

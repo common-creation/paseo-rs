@@ -16844,6 +16844,29 @@ pub(crate) fn tool_display(
     )
 }
 
+/// What a search found, one section after another (upstream `buildSearchSections`).
+fn search_sections(
+    search: &paseo_protocol::SearchToolCallDetail,
+    content: Option<String>,
+) -> Option<String> {
+    let files = search.file_paths.as_ref().map(|paths| paths.join("\n"));
+    let pages = search.web_results.as_ref().map(|results| {
+        let pages = results.iter().map(|r| format!("{}\n{}", r.title, r.url));
+        pages.collect::<Vec<_>>().join("\n\n")
+    });
+    let notes = search.annotations.as_ref().map(|notes| notes.join("\n\n"));
+    let sections: Vec<_> = content
+        .into_iter()
+        .chain(
+            [files, pages, notes]
+                .into_iter()
+                .flatten()
+                .filter_map(|section| timeline::bounded_detail(&section)),
+        )
+        .collect();
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 fn tool_display_with_body(
     call_id: &str,
     name: &str,
@@ -16907,12 +16930,7 @@ fn tool_display_with_body(
             ToolKind::Search,
             "Search".to_owned(),
             text(&search.query),
-            bounded(&search.content).or_else(|| {
-                search
-                    .file_paths
-                    .as_ref()
-                    .and_then(|paths| timeline::bounded_detail(&paths.join("\n")))
-            }),
+            search_sections(search, bounded(&search.content)),
             None,
         ),
         ToolCallDetail::Fetch(fetch) => (

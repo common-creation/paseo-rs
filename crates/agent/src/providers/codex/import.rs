@@ -133,6 +133,8 @@ pub(super) struct ThreadItem {
     times: Option<Value>,
     /// The turn of the item, without its items.
     pub(super) turn: Value,
+    /// Codex has not finished the item.
+    in_flight: bool,
 }
 
 /// How the last turn of a thread ended (upstream `readLatestTurnStatus`).
@@ -163,10 +165,14 @@ pub(super) async fn read_items(
             let Value::Array(own) = turn["items"].take() else {
                 continue;
             };
-            items.extend(own.into_iter().map(|item| ThreadItem {
+            // The turn has no times for its items: only its last one can still be running.
+            let open = turn["completedAt"].is_null();
+            let last = own.len().saturating_sub(1);
+            items.extend(own.into_iter().enumerate().map(|(i, item)| ThreadItem {
                 item,
                 times: None,
                 turn: turn.clone(),
+                in_flight: open && i == last,
             }));
         }
         return Ok(items);
@@ -188,6 +194,7 @@ pub(super) async fn read_items(
             items.push(ThreadItem {
                 item: entry["item"].take(),
                 turn: json!({ "id": entry["turnId"] }),
+                in_flight: entry["completedAtMs"].is_null(),
                 times: Some(entry.take()),
             });
         }
@@ -336,7 +343,12 @@ pub(super) fn rows(
     images: Option<&ProviderImageStore>,
 ) -> Vec<SessionHistoryEntry> {
     let time = row_time(row);
-    timeline_items(&row.item, images)
+    let items = if row.item["type"] == "sleep" {
+        sleep_item(&row.item, row.in_flight).into_iter().collect()
+    } else {
+        timeline_items(&row.item, images)
+    };
+    items
         .into_iter()
         .map(|item| SessionHistoryEntry::new(time.clone(), item))
         .collect()
