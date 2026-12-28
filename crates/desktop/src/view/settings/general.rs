@@ -87,7 +87,7 @@ pub(super) fn general_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                         true,
                         t.surface2,
                         t.foreground,
-                        |state, _| state.onboarding = crate::state::Onboarding::Appearance,
+                        |state, _| state.open_onboarding(),
                     )),
                     t,
                 )],

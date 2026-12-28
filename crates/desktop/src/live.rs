@@ -972,7 +972,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     if state.page == crate::state::Page::Schedules {
                         state.schedules_refresh();
                     }
-                    state.onboarding = state.onboarding_decision();
+                    state.decide_onboarding();
                     composer::retry_message_images(state);
                     state.reconnect_explorer();
                     composer::retry_uploads(state);
@@ -1075,7 +1075,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.projects = projects;
                 // The bridge emits Projects only after the initial workspace listing.
                 state.projects_loaded = true;
-                state.onboarding = state.onboarding_decision();
+                state.decide_onboarding();
             }
             BridgeEvent::WorkspacePinFinished {
                 workspace_id,

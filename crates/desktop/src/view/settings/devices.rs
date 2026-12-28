@@ -64,6 +64,31 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
         )))
 }
 
+/// The ways to connect a phone to this host, for the last step of setup.
+pub(in crate::view) fn connect_phone(state: &State, shows_pairing: bool, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let pair = if shows_pairing {
+        pairing(state, t)
+    } else {
+        let label = tr(lang, "QRコードを表示");
+        let show = action_button(
+            "onboarding-pair",
+            label,
+            label,
+            true,
+            t.surface3,
+            t.foreground,
+            |state: &mut State, _| state.onboarding_setup.shows_pairing = true,
+        );
+        setting_row(label, None, Some(show), t)
+    };
+    let pair = card("devices-pair-card", vec![pair], t);
+    col()
+        .w_full()
+        .child(section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)))
+        .child(section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(pair))
+}
+
 pub(super) fn local_credential(state: &State) -> bool {
     state
         .remote_settings
@@ -606,7 +631,13 @@ pub(super) fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t
     setting_row(name, Some(details), badge, t).key(format!("devices-client-{}", session.session_id))
 }
 
-fn confirm_dialog(state: &State, enabled: bool, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+pub(in crate::view) fn confirm_dialog(
+    state: &State,
+    enabled: bool,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) {
     let lang = state.settings.lang();
     let title = tr(lang, "Tailscale をオフにしますか？");
     let cancel = tr(lang, "キャンセル");

@@ -507,6 +507,7 @@ pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
     }
     state.poll_setup()
         | crate::view::add_project::poll(state, tx)
+        | state.poll_onboarding(tx)
         | poll_recovery(state)
         | poll_history_requests(state, tx)
 }

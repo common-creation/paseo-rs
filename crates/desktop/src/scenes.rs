@@ -528,6 +528,50 @@ fn settings_agent_profiles_scene(state: &mut State) {
     }));
 }
 
+fn onboarding_scene(state: &mut State, step: crate::state::Onboarding) {
+    use crate::state::onboarding::Suggestion;
+    use serde_json::json;
+    settings_devices_scene(state);
+    let remote_settings = std::mem::take(&mut state.remote_settings);
+    default_scene(state);
+    state.remote_settings = remote_settings;
+    state.projects.clear();
+    let features = &mut state.server_info.get_or_insert_default().features;
+    for feature in ["projectAdd", "projectSuggestions", "stableProjectIdentity", "skillManagement"] {
+        features.insert(feature.into());
+    }
+    let suggest = |name: &str, last_activity: &str, preselected| Suggestion {
+        name: name.into(),
+        root: format!("/Users/me/dev/{name}"),
+        last_activity: last_activity.into(),
+        preselected,
+    };
+    state.onboarding_setup.preview(
+        vec![
+            suggest("studio", "2026-12-15T09:00:00Z", true),
+            suggest("website", "2026-12-12T12:00:00Z", true),
+            suggest("notes", "2026-10-01T12:00:00Z", false),
+        ],
+        json!({
+            "requestId":"scene", "state":"not-installed", "ops":[], "installed":[],
+            "available":["paseo"], "selection":{"mode":"all"}
+        }),
+    );
+    state.onboarding = step;
+}
+
+fn onboarding_projects_scene(state: &mut State) {
+    onboarding_scene(state, crate::state::Onboarding::Projects);
+}
+
+fn onboarding_orchestration_scene(state: &mut State) {
+    onboarding_scene(state, crate::state::Onboarding::Orchestration);
+}
+
+fn onboarding_phone_scene(state: &mut State) {
+    onboarding_scene(state, crate::state::Onboarding::Phone);
+}
+
 fn settings_devices_scene(state: &mut State) {
     use serde_json::json;
     remote_settings_scene(state, SettingsSection::Devices);
@@ -2568,6 +2612,9 @@ pub(crate) static SCENES: SceneTable = &[
         state.projects.clear();
         state.onboarding = crate::state::Onboarding::Appearance;
     }),
+    ("onboarding-projects", onboarding_projects_scene),
+    ("onboarding-orchestration", onboarding_orchestration_scene),
+    ("onboarding-phone", onboarding_phone_scene),
     ("settings", settings_scene),
     ("settings-plugin-theme", plugin_theme_scene),
     ("settings-host-picker", host_picker_scene),

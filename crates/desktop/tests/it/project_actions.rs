@@ -105,7 +105,7 @@ async fn add_project_suggests_and_registers_empty_projects() {
             .unwrap();
         result.recv_timeout(TIMEOUT).unwrap()
     };
-    let AddProjectResult::Recent(recent) = request(AddProjectAction::Recent).unwrap() else {
+    let AddProjectResult::Recent(recent) = request(AddProjectAction::Recent(None)).unwrap() else {
         panic!("expected recent projects")
     };
     assert_eq!(recent.len(), 1);

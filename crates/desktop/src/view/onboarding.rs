@@ -1,32 +1,14 @@
+use super::settings::{card, confirm_tailscale, connect_phone, message_row, setting_row, switch};
 use super::{ScrollBarExt, action_button, icon_button};
-use crate::i18n::tr;
-use crate::preferences::ONBOARDING_KEY;
-use crate::state::{Onboarding, State, request_host_providers};
+use crate::i18n::{tr, trf};
+use crate::schedules::relative_time;
+use crate::state::{Onboarding, State};
 use crate::theme::{Theme, type_scale};
-use rune::{Color, El, ScrollSpec, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Dialog, Kit};
 
-fn complete(state: &mut State) {
-    state.prefs.set(
-        ONBOARDING_KEY,
-        serde_json::json!({"completedAt": crate::locale_time::iso8601_now()}),
-    );
-    state.onboarding = Onboarding::Hidden;
-}
-
-fn advance(state: &mut State) {
-    match state.onboarding {
-        Onboarding::Appearance => providers(state),
-        Onboarding::Providers => state.onboarding = Onboarding::Projects,
-        Onboarding::Projects => complete(state),
-        _ => {}
-    }
-}
-
-fn providers(state: &mut State) {
-    state.onboarding = Onboarding::Providers;
-    request_host_providers(state);
-}
+const APP_STORE_URL: &str = "https://apps.apple.com/app/paseo-pocket-engineer/id6758887924";
+const PLAY_STORE_URL: &str = "https://play.google.com/store/apps/details?id=sh.paseo";
 
 pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     use Onboarding::*;
@@ -52,23 +34,42 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
             tr(lang, "エージェントにどこで作業させますか"),
             project_list(state, t),
         ),
+        Orchestration => (
+            tr(lang, "エージェントに Paseo を使わせる"),
+            tr(
+                lang,
+                "エージェントがワークスペースを作成し、ほかのエージェントとやり取りできるようにします",
+            ),
+            orchestration(state, t),
+        ),
+        Phone => (
+            tr(lang, "エージェントを持ち歩く"),
+            tr(
+                lang,
+                "フル機能のネイティブモバイルアプリで、スマートフォンからどの Paseo コンピューターでも操作できます",
+            ),
+            phone(state, t),
+        ),
     };
-    let rail = col()
-        .w(178.0)
-        .h_full()
-        .padding(16.0)
-        .gap(8.0)
-        .fill(t.surface_sidebar)
-        .child(text("Paseo").font(type_scale::xl()).color(t.foreground))
-        .children(
-            [
-                (Appearance, tr(lang, "外観")),
-                (Providers, tr(lang, "プロバイダー")),
-                (Projects, tr(lang, "プロジェクト")),
-            ]
-            .into_iter()
-            .map(|(item, label)| {
-                let active = item == step;
+    let short = state.onboarding_setup.is_short(compact);
+    let rail = || {
+        col()
+            .w(200.0)
+            .h_full()
+            .padding(16.0)
+            .gap(8.0)
+            .fill(t.surface_sidebar)
+            .child(text("Paseo").font(type_scale::xl()).color(t.foreground))
+            .children(Onboarding::steps(short).iter().map(|item| {
+                let active = *item == step;
+                let label = match item {
+                    Appearance => "外観",
+                    Providers => "プロバイダー",
+                    Projects => "プロジェクト",
+                    Orchestration => "オーケストレーション",
+                    _ => "モバイル",
+                };
+                let label = tr(lang, label);
                 el().w_full()
                     .padding(10.0)
                     .radius(8.0)
@@ -86,8 +87,8 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
                                 t.foreground_muted
                             }),
                     )
-            }),
-        );
+            }))
+    };
     let body = col()
         .grow(1.0)
         .min_w(0.0)
@@ -112,7 +113,7 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
                         t.foreground_muted,
                         t,
                     )
-                    .on_press(complete),
+                    .on_press(State::complete_onboarding),
                 ),
         )
         .child(
@@ -132,11 +133,7 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
                 .child(content)
                 .with_scroll_bar(t),
         );
-    let next = if step == Projects {
-        tr(lang, "完了")
-    } else {
-        tr(lang, "続ける")
-    };
+    let (next, ready, advance) = primary(state, short);
     let footer = row()
         .w_full()
         .gap(8.0)
@@ -148,7 +145,7 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
             true,
             Color::TRANSPARENT,
             t.foreground_muted,
-            |state, _| complete(state),
+            |state, _| state.complete_onboarding(),
         ))
         .child(el().grow(1.0))
         .children((step != Appearance).then(|| {
@@ -159,33 +156,220 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
                 true,
                 t.surface2,
                 t.foreground,
-                |state, _| {
-                    if state.onboarding == Onboarding::Projects {
-                        providers(state)
-                    } else {
-                        state.onboarding = Onboarding::Appearance
-                    }
-                },
+                |state, _| state.onboarding_back(),
             )
         }))
         .child(action_button(
             "onboarding-next",
+            next.clone(),
             next,
-            next,
-            true,
+            ready,
             t.accent,
             t.accent_foreground,
-            |state, _| advance(state),
+            advance,
         ));
     Dialog::new("onboarding", "Paseo")
         .open(true)
-        .width(720.0)
+        .width(880.0)
         .fit()
         .header(false)
-        .child(row().w_full().h(330.0).child(rail).child(body))
+        .child(
+            row()
+                .w_full()
+                .h(480.0)
+                .children((!compact).then(rail))
+                .child(body),
+        )
         .footer(footer)
-        .on_close(complete)
+        .on_close(State::complete_onboarding)
         .build(kit, layer);
+    if state.onboarding_setup.confirm_uninstall {
+        confirm_uninstall(state, short, t, kit, layer);
+    }
+    if let Some(enabled) = state
+        .remote_settings
+        .devices
+        .confirm
+        .filter(|_| step == Phone)
+    {
+        confirm_tailscale(state, enabled, t, kit, layer);
+    }
+}
+
+type Press = Box<dyn Fn(&mut State, &mut Tx)>;
+
+/// The footer's main button. A step's own work runs before it moves on, and from the last step,
+/// moving on finishes setup.
+fn primary(state: &State, compact: bool) -> (String, bool, Press) {
+    let lang = state.settings.lang();
+    let setup = &state.onboarding_setup;
+    let step = state.onboarding;
+    let checked = state.checked_suggestion_count();
+    if step == Onboarding::Projects && (setup.is_adding() || checked > 0) {
+        let label = if setup.is_adding() {
+            tr(lang, "追加しています…").to_owned()
+        } else if checked == 1 {
+            tr(lang, "1 件のプロジェクトを追加").to_owned()
+        } else {
+            trf(lang, "{0} 件のプロジェクトを追加", &[&checked.to_string()])
+        };
+        let add = move |state: &mut State, _: &mut Tx| state.add_checked_suggestions(compact);
+        return (label, !setup.is_adding(), Box::new(add));
+    }
+    let label = tr(
+        lang,
+        if step.is_last(compact) {
+            "完了"
+        } else {
+            "続ける"
+        },
+    );
+    if step == Onboarding::Orchestration {
+        let apply = move |state: &mut State, _: &mut Tx| state.apply_orchestration(compact, false);
+        return (label.into(), !setup.is_applying(), Box::new(apply));
+    }
+    let advance = move |state: &mut State, _: &mut Tx| state.leave_onboarding_step(compact);
+    (label.into(), true, Box::new(advance))
+}
+
+/// Uninstalling deletes whole skill folders, including anything the user added inside them.
+fn confirm_uninstall(state: &State, compact: bool, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let title = tr(lang, "Paseoスキルをアンインストールしますか？");
+    let cancel = tr(lang, "キャンセル");
+    let confirm = tr(lang, "アンインストール");
+    let dismiss = |state: &mut State| state.onboarding_setup.confirm_uninstall = false;
+    let actions = row()
+        .gap(8.0)
+        .child(action_button(
+            "onboarding-skills-keep",
+            cancel,
+            cancel,
+            true,
+            t.surface3,
+            t.foreground,
+            move |state, _| dismiss(state),
+        ))
+        .child(action_button(
+            "onboarding-skills-uninstall",
+            confirm,
+            confirm,
+            true,
+            t.destructive,
+            Color::WHITE,
+            move |state, _| state.apply_orchestration(compact, true),
+        ));
+    let line = |line: &str| text(line.to_owned()).w_full().wrap();
+    Dialog::new("onboarding-skills-dialog", title)
+        .open(true)
+        .width(460.0)
+        .fit()
+        .header(false)
+        .child(
+            col()
+                .w_full()
+                .padding(20.0)
+                .gap(12.0)
+                .child(line(title).font(type_scale::xl()).color(t.foreground))
+                .child(
+                    line(tr(
+                        lang,
+                        "~/.agents、~/.claude、~/.codex、~/.gemini/configからすべてのPaseoオーケストレーションスキルを削除します。",
+                    ))
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+                ),
+        )
+        .footer(actions)
+        .on_close(dismiss)
+        .build(kit, layer);
+}
+
+fn orchestration(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let setup = &state.onboarding_setup;
+    let busy = setup.is_applying();
+    let label = tr(lang, "ツールを有効にする");
+    let tools = setup.tools;
+    let hint = tr(
+        lang,
+        "Paseo とプラグインからエージェントへツールを提供します。",
+    );
+    let mut rows = vec![setting_row(
+        label,
+        Some(hint.into()),
+        Some(switch(
+            "onboarding-tools",
+            label,
+            tools,
+            busy,
+            t,
+            move |state| state.onboarding_setup.tools = !tools,
+        )),
+        t,
+    )];
+    if state.offers_skills() {
+        let label = tr(lang, "オーケストレーションスキル");
+        let hint = tr(lang, "エージェントに Paseo ツールの使い方を教えます");
+        let on = setup.installs_skills();
+        let disabled = busy || !setup.knows_skills() || !setup.has_selected_skills();
+        rows.push(setting_row(
+            label,
+            Some(hint.into()),
+            Some(switch(
+                "onboarding-skills",
+                label,
+                on,
+                disabled,
+                t,
+                move |state| state.onboarding_setup.choose_skills(!on),
+            )),
+            t,
+        ));
+    }
+    for (index, error) in setup.errors.iter().enumerate() {
+        rows.push(message_row(
+            format!("onboarding-orchestration-error-{index}"),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    }
+    card("onboarding-orchestration", rows, t)
+}
+
+/// Get the app, then connect it the same ways the host's Devices settings offer.
+fn phone(state: &State, t: &Theme) -> El {
+    let store = |key: &'static str, label: &'static str, url: &'static str| {
+        action_button(
+            key,
+            label,
+            label,
+            true,
+            t.surface2,
+            t.foreground,
+            move |state, _| crate::external_links::launch(state, url),
+        )
+    };
+    col()
+        .key("onboarding-phone")
+        .w_full()
+        .gap(24.0)
+        .child(
+            row()
+                .gap(8.0)
+                .child(store("onboarding-app-store", "App Store", APP_STORE_URL))
+                .child(store(
+                    "onboarding-play-store",
+                    "Google Play",
+                    PLAY_STORE_URL,
+                )),
+        )
+        .child(connect_phone(
+            state,
+            state.onboarding_setup.shows_pairing,
+            t,
+        ))
 }
 
 fn entry(label: &str, detail: &str, t: &Theme) -> El {
@@ -256,13 +440,74 @@ fn project_list(state: &State, t: &Theme) -> El {
                 .iter()
                 .map(|p| entry(&p.name, tr(lang, "追加済み"), t)),
         )
+        .children(suggestions(state, t))
 }
+
+/// Folders agents already worked in, ready to add as projects. The footer adds the checked ones.
+fn suggestions(state: &State, t: &Theme) -> Option<El> {
+    if !state.offers_suggestions() {
+        return None;
+    }
+    let lang = state.settings.lang();
+    let setup = &state.onboarding_setup;
+    let note = |note: &str| {
+        text(note.to_owned())
+            .w_full()
+            .wrap()
+            .py(8.0)
+            .font(type_scale::sm())
+            .color(t.foreground_muted)
+    };
+    let mut rows = Vec::new();
+    for offered in state.project_suggestions() {
+        let checked = setup.is_checked(offered);
+        let used = relative_time(lang, &offered.last_activity, state.access_now_ms());
+        let used = trf(lang, "最終使用 {0}", &[&used]);
+        let root = offered.root.clone();
+        let control = switch(
+            format!("onboarding-suggestion-{root}"),
+            offered.name.clone(),
+            checked,
+            setup.is_adding(),
+            t,
+            move |state| state.onboarding_setup.choose(root.clone(), !checked),
+        );
+        let hint = format!("{}\n{used}", offered.root);
+        let mut line = setting_row(&offered.name, Some(hint), Some(control), t);
+        if let Some(error) = setup.failures.get(&offered.root) {
+            let error = match error.as_str() {
+                "" => tr(lang, "このフォルダーを追加できませんでした"),
+                error => error,
+            };
+            let key = format!("onboarding-suggestion-error-{}", offered.root);
+            let error = message_row(key, error.to_owned(), t.status_danger, true);
+            line = col().w_full().child(line).child(error);
+        }
+        rows.push(line);
+    }
+    let reading = setup.is_reading().then(|| {
+        note(tr(lang, "作業したフォルダーを探しています")).key("onboarding-suggestions-loading")
+    });
+    if rows.is_empty() {
+        let none = tr(lang, "最近のプロジェクトは見つかりませんでした");
+        return reading.or_else(|| Some(note(none).key("onboarding-suggestions-empty")));
+    }
+    let rows = card("onboarding-suggestions", rows, t);
+    Some(col().w_full().child(rows).children(reading))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::ConnectionStatus;
+    use crate::bridge::{AddProjectAction, AddProjectResult, BridgeCommand, ProjectReply};
+    use crate::preferences::ONBOARDING_KEY;
+    use crate::state::{ConnectionStatus, DevicePart, HostProviderView, SkillsAction};
     use Onboarding::*;
     use rune::{Env, Runtime};
+    use serde_json::json;
+    use std::sync::mpsc::{Receiver, channel};
+
+    type ProjectAnswer = ProjectReply<Result<AddProjectResult, String>>;
 
     #[test]
     fn onboarding_decision_waits_for_live_connected_snapshot_and_decides_once() {
@@ -298,7 +543,7 @@ mod tests {
         state.projects.clear();
         state.projects_loaded = true;
         assert_eq!(state.onboarding_decision(), Appearance);
-        complete(&mut state);
+        state.complete_onboarding();
         assert_eq!(state.onboarding, Hidden);
         let record = state.prefs.get(ONBOARDING_KEY).unwrap();
         let date = record["completedAt"].as_str().unwrap();
@@ -346,9 +591,284 @@ mod tests {
         assert_eq!(rt.state.onboarding, Providers);
         rt.click("onboarding-next");
         rt.click("onboarding-next");
+        assert_eq!(rt.state.onboarding, Orchestration);
+        assert!(rt.find("onboarding-tools").is_some());
+        rt.update(|state, _| state.enter_onboarding_step(Phone));
+        rt.frame(0.0);
+        assert!(rt.find("onboarding-app-store").is_some());
+        assert!(rt.find("devices-relay").is_some());
+        // The pairing link works like a password: it waits to be asked for.
+        rt.click("onboarding-pair");
+        assert!(rt.state.onboarding_setup.shows_pairing);
+        rt.frame(0.1);
+        assert!(rt.find("onboarding-pair").is_none());
+        rt.click("onboarding-next");
         assert_eq!(rt.state.onboarding, Hidden);
         rt.click("settings-setup-show");
         rt.click("onboarding-close");
         assert_eq!(rt.state.onboarding, Hidden);
+    }
+
+    /// A connected host with `features`, whose commands `received` collects.
+    fn live(features: &[&str]) -> (State, Receiver<BridgeCommand>) {
+        let (sender, received) = channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_commands = Some(sender);
+        state.connection = ConnectionStatus::Connected {
+            endpoint: String::new(),
+        };
+        state.projects.clear();
+        let info = crate::state::ServerInfoView {
+            server_id: "home".into(),
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+            ..Default::default()
+        };
+        state.server_info = Some(info.clone());
+        state.manager_server_info = Some(info);
+        state.projects_loaded = true;
+        (state, received)
+    }
+
+    fn asked(received: &Receiver<BridgeCommand>) -> (AddProjectAction, ProjectAnswer) {
+        received
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::AddProject { action, reply } => Some((action, reply)),
+                _ => None,
+            })
+            .expect("a project request")
+    }
+
+    fn suggestion(name: &str, sessions: u64, at: &str) -> paseo_protocol::ProjectSuggestion {
+        paseo_protocol::ProjectSuggestion {
+            root_path: format!("/dev/{name}"),
+            display_name: name.into(),
+            session_count: sessions,
+            provider_ids: vec!["claude".into()],
+            last_activity_at: at.into(),
+        }
+    }
+
+    #[test]
+    fn checked_suggestions_are_added_in_turn_before_setup_moves_on() {
+        let (mut state, received) =
+            live(&["projectAdd", "projectSuggestions", "stableProjectIdentity"]);
+        state.decide_onboarding();
+        assert_eq!(state.onboarding, Appearance);
+        // Only the enabled providers are asked about, so they have to be known first.
+        assert!(
+            !received
+                .try_iter()
+                .any(|c| matches!(c, BridgeCommand::AddProject { .. }))
+        );
+        state.host_providers = Some(Ok([("claude", true), ("codex", true), ("pi", false)]
+            .map(|(id, enabled)| HostProviderView {
+                id: id.into(),
+                enabled: Some(enabled),
+                ..Default::default()
+            })
+            .into()));
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.update(|state, tx| assert!(state.poll_onboarding(tx)));
+        let recent = |provider: &str| AddProjectAction::Recent(Some(provider.into()));
+        let (action, reply) = asked(&received);
+        assert_eq!(action, recent("claude"));
+        let (action, codex) = asked(&received);
+        assert_eq!(action, recent("codex"));
+        assert!(received.try_recv().is_err());
+        // The real clock decides what is recent.
+        reply.send(Ok(AddProjectResult::Recent(vec![
+            suggestion("old", 9, "2026-01-01T00:00:00Z"),
+            suggestion("site", 3, "2126-12-10T00:00:00Z"),
+            suggestion("app", 2, "2126-12-11T00:00:00Z"),
+            suggestion("once", 1, "2126-12-14T12:00:00Z"),
+        ])));
+        rt.update(|state, tx| assert!(state.poll_onboarding(tx)));
+        // The rows so far show while Codex still reads, whose answer adds to the same folder.
+        assert_eq!(rt.state.checked_suggestion_count(), 1);
+        assert!(rt.state.onboarding_setup.is_reading());
+        let more = suggestion("app", 1, "2126-12-14T00:00:00Z");
+        codex.send(Ok(AddProjectResult::Recent(vec![more])));
+        rt.update(|state, tx| assert!(state.poll_onboarding(tx)));
+        assert!(!rt.state.onboarding_setup.is_reading());
+        rt.update(|state, tx| {
+            state.enter_onboarding_step(Projects);
+            state.poll_onboarding(tx);
+        });
+        // The step reads them again, and a failure keeps what it had.
+        for provider in ["claude", "codex"] {
+            let (action, reply) = asked(&received);
+            assert_eq!(action, recent(provider));
+            reply.send(Err("timed out".into()));
+        }
+        rt.update(|state, tx| assert!(state.poll_onboarding(tx)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.checked_suggestion_count(), 2);
+        rt.click("onboarding-suggestion-/dev/once");
+        rt.click("onboarding-next");
+        assert!(rt.state.onboarding_setup.is_adding());
+        let mut added = Vec::new();
+        for ok in [true, false, true] {
+            rt.update(|state, tx| _ = state.poll_onboarding(tx));
+            let (AddProjectAction::Add(root), reply) = asked(&received) else {
+                panic!("expected a folder to add");
+            };
+            reply.send(if ok {
+                Ok(AddProjectResult::Directories(Vec::new()))
+            } else {
+                Err("no access".into())
+            });
+            added.push(root);
+        }
+        assert_eq!(added, ["/dev/once", "/dev/app", "/dev/site"]);
+        rt.update(|state, tx| _ = state.poll_onboarding(tx));
+        rt.frame(0.1);
+        // The one that failed stays, with its reason, and setup waits.
+        assert_eq!(rt.state.onboarding, Projects);
+        assert!(rt.find("onboarding-suggestion-error-/dev/app").is_some());
+        assert!(rt.find("onboarding-suggestion-/dev/site").is_none());
+        rt.click("onboarding-suggestion-/dev/app");
+        rt.click("onboarding-next");
+        assert_eq!(rt.state.onboarding, Orchestration);
+    }
+
+    #[test]
+    fn orchestration_applies_what_differs_and_asks_before_uninstalling() {
+        let skills = |state: &str| {
+            serde_json::from_value::<paseo_protocol::AgentSkillsStatusPayload>(json!({
+                "requestId":"r", "state":state, "ops":[], "installed":[],
+                "available":["paseo"], "selection":{"mode":"all"}
+            }))
+            .unwrap()
+        };
+        let sent = |received: &Receiver<BridgeCommand>| -> Vec<_> {
+            let commands = received.try_iter().filter_map(|command| match command {
+                BridgeCommand::HostSkills { action, .. } => Some(format!("{action:?}")),
+                BridgeCommand::SetHostDaemonConfig { patch, .. } => Some(patch.to_string()),
+                _ => None,
+            });
+            commands.collect()
+        };
+        let part = |state: &mut State, action, status: &str| {
+            let part = DevicePart::Skills(action, Ok(skills(status)));
+            state.apply_device_part("home".into(), part);
+        };
+        let (mut state, received) = live(&["skillManagement", "daemonToolsConfig"]);
+        state.enter_onboarding_step(Orchestration);
+        assert_eq!(sent(&received), ["Status"]);
+        state.remote_settings.busy = false;
+        state
+            .remote_settings
+            .apply_config(json!({"tools":{"enabled":true}}));
+        part(&mut state, SkillsAction::Status, "not-installed");
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("onboarding-tools");
+        rt.click("onboarding-next");
+        rt.update(|state, tx| _ = state.poll_onboarding(tx));
+        assert_eq!(
+            sent(&received),
+            [r#"{"tools":{"enabled":false}}"#, "Reconcile"]
+        );
+        rt.update(|state, tx| {
+            part(state, SkillsAction::Reconcile, "up-to-date");
+            state.remote_settings.daemon_config_saving = false;
+            state.remote_settings.daemon_config_error = Some("refused".into());
+            state.poll_onboarding(tx);
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.onboarding, Orchestration);
+        assert!(rt.find("onboarding-orchestration-error-0").is_some());
+
+        // Tools now match again, and the installed skills are to go.
+        rt.click("onboarding-tools");
+        rt.click("onboarding-skills");
+        rt.click("onboarding-next");
+        assert!(rt.find("onboarding-skills-keep").is_some());
+        rt.click("onboarding-skills-keep");
+        assert!(!rt.state.onboarding_setup.is_applying());
+        rt.click("onboarding-next");
+        rt.click("onboarding-skills-uninstall");
+        rt.update(|state, tx| _ = state.poll_onboarding(tx));
+        assert_eq!(sent(&received), ["Uninstall"]);
+        rt.update(|state, tx| {
+            part(state, SkillsAction::Uninstall, "not-installed");
+            state.poll_onboarding(tx);
+        });
+        assert_eq!(rt.state.onboarding, Phone);
+    }
+
+    #[test]
+    fn a_small_window_ends_setup_without_a_phone() {
+        assert!(Orchestration.is_last(true));
+        assert!(!Orchestration.is_last(false));
+        assert!(!Onboarding::steps(true).contains(&Phone));
+        let mut rt = Runtime::new(
+            State::default(),
+            crate::view,
+            (420.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|state, _| state.enter_onboarding_step(Orchestration));
+        rt.frame(0.0);
+        let width = rt.presented("onboarding-content").unwrap().0[2];
+        assert!(width > 280.0, "{width}");
+        // The steps stay those of the window that setup started in.
+        rt.update(|state, _| {
+            state.enter_onboarding_step(Appearance);
+            state.leave_onboarding_step(false);
+            state.enter_onboarding_step(Orchestration);
+            state.leave_onboarding_step(true);
+        });
+        assert_eq!(rt.state.onboarding, Phone);
+    }
+
+    #[test]
+    fn waiting_changes_never_reach_another_host() {
+        let (mut state, received) = live(&["skillManagement"]);
+        state.enter_onboarding_step(Orchestration);
+        state.apply_orchestration(false, false);
+        state.complete_onboarding();
+        state.select_settings_host(Some("studio".into()));
+        state.remote_settings.busy = false;
+        state.onboarding_setup.tools = false;
+        state
+            .remote_settings
+            .apply_config(json!({"tools":{"enabled":true}}));
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.update(|state, tx| _ = state.poll_onboarding(tx));
+        assert!(!rt.state.onboarding_setup.is_applying());
+        assert!(!received.try_iter().any(|command| matches!(
+            command,
+            BridgeCommand::SetHostDaemonConfig { .. }
+                | BridgeCommand::HostSkills {
+                    action: SkillsAction::Reconcile,
+                    ..
+                }
+        )));
+    }
+
+    #[test]
+    fn setup_shows_this_computer_and_waits_for_unsaved_changes() {
+        let (mut state, _received) = live(&[]);
+        state.active_host = Some("studio".into());
+        state.open_onboarding();
+        assert_eq!((state.active_host, state.onboarding), (None, Appearance));
+    }
+
+    #[test]
+    fn turning_off_tailscale_asks_above_setup() {
+        let (mut state, _received) = live(&["tailscale"]);
+        state.enter_onboarding_step(Phone);
+        state.remote_settings.devices.confirm = Some(false);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // The pairing link comes from the watch that the step keeps open.
+        rt.update(|state, tx| _ = state.tick_access(tx));
+        assert!(rt.state.remote_settings.devices.watching);
+        rt.click("devices-cancel");
+        assert_eq!(rt.state.remote_settings.devices.confirm, None);
+        assert_eq!(rt.state.onboarding, Phone);
     }
 }

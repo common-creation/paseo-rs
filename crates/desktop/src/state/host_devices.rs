@@ -50,6 +50,10 @@ pub enum DevicePart {
     Clients(Result<Vec<DaemonSessionSummary>, String>),
     Pairing(Result<Option<DaemonGetPairingOfferResponsePayload>, String>),
     Changed(bool, Result<DaemonTailscaleSetResponsePayload, String>),
+    Skills(
+        super::onboarding::SkillsAction,
+        Result<paseo_protocol::AgentSkillsStatusPayload, String>,
+    ),
     /// The host no longer reports changes.
     Unwatched,
 }
@@ -122,6 +126,7 @@ impl State {
             DevicePart::AccessChanged(result) => self.apply_access_change(result),
             DevicePart::Profile(saved) => self.apply_profile(saved),
             DevicePart::Unwatched => devices.watching = false,
+            DevicePart::Skills(action, result) => self.apply_skills(action, result),
             DevicePart::Invited { request_id, result } => {
                 self.apply_invitation(&request_id, result.map(|created| *created));
             }

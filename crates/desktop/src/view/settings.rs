@@ -13,6 +13,7 @@ mod chat;
 mod connected_hosts;
 mod daemon;
 mod devices;
+pub(super) use devices::{confirm_dialog as confirm_tailscale, connect_phone};
 mod gallery;
 mod general;
 pub(super) mod host;
@@ -481,7 +482,7 @@ pub(crate) fn section(key: impl Into<String>, title: impl Into<String>, t: &Them
 }
 
 /// Upstream `SettingsCard`: rows on `surface1` with a 1 pt border and rules between rows.
-fn card(key: impl Into<String>, rows: Vec<El>, t: &Theme) -> El {
+pub(super) fn card(key: impl Into<String>, rows: Vec<El>, t: &Theme) -> El {
     col()
         .key(key)
         .w_full()
@@ -4281,7 +4282,7 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
 }
 
 /// A full-width message row; `alert` marks errors for assistive technology.
-fn message_row(key: String, message: String, color: Color, alert: bool) -> El {
+pub(super) fn message_row(key: String, message: String, color: Color, alert: bool) -> El {
     let line = text(message.clone())
         .key(key)
         .font(type_scale::sm())

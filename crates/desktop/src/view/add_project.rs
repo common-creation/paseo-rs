@@ -47,7 +47,7 @@ pub(crate) struct Form {
 pub(crate) fn open(state: &mut State) {
     state.add_project_dialog = Some(Form::default());
     if state.host_supports("projectSuggestions") {
-        request(state, Action::Recent);
+        request(state, Action::Recent(None));
     }
 }
 
@@ -94,7 +94,7 @@ fn request(state: &mut State, action: Action) {
     }
     form.error = None;
     match action {
-        Action::Recent => form.recent_reply = Some(rx),
+        Action::Recent(_) => form.recent_reply = Some(rx),
         Action::Directories(_) => form.directory_reply = Some(rx),
         Action::Search(_) => form.search_reply = Some(rx),
         _ => form.submission = Some(rx),

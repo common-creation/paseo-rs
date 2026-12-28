@@ -67,6 +67,10 @@ pub(crate) use mcp_server::{McpMenu, McpServers, McpSheet};
 #[doc(hidden)]
 pub use mcp_server::{McpServerAnswer, McpServerAsk, McpServerPart};
 mod navigation;
+pub(crate) mod onboarding;
+pub(crate) use onboarding::Onboarding;
+#[doc(hidden)]
+pub use onboarding::SkillsAction;
 mod panes;
 pub use panes::*;
 mod remote_chats;
@@ -805,7 +809,7 @@ pub enum ServerInfoRole {
     Routed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostProviderView {
     pub id: String,
     pub label: String,
@@ -2614,6 +2618,7 @@ pub struct State {
     pub(crate) badge_hold: crate::shortcuts::BadgeHold,
     pub(crate) sidebar_numbers: bool,
     pub(crate) onboarding: Onboarding,
+    pub(crate) onboarding_setup: onboarding::Setup,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
     pub(crate) bridge_lang: crate::i18n::LangHandle,
@@ -2838,33 +2843,6 @@ pub struct State {
     pub compose: ComposerStore,
     pub(crate) dialogs: crate::file_dialog::Dialogs,
     next_timeline_seq: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Onboarding {
-    Pending,
-    Hidden,
-    Appearance,
-    Providers,
-    Projects,
-}
-
-impl State {
-    pub(crate) fn onboarding_decision(&self) -> Onboarding {
-        if self.onboarding != Onboarding::Pending
-            || !self.live_mode
-            || !self.is_connected()
-            || !self.projects_loaded
-        {
-            return self.onboarding;
-        }
-        if self.projects.is_empty() && self.prefs.get(crate::preferences::ONBOARDING_KEY).is_none()
-        {
-            Onboarding::Appearance
-        } else {
-            Onboarding::Hidden
-        }
-    }
 }
 
 impl Default for State {
@@ -3167,6 +3145,7 @@ impl Default for State {
             badge_hold: Default::default(),
             sidebar_numbers: false,
             onboarding: Onboarding::Pending,
+            onboarding_setup: onboarding::Setup::default(),
             projects_loaded: false,
             settings: AppSettings::default(),
             bridge_lang: Default::default(),

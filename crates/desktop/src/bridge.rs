@@ -990,6 +990,11 @@ pub enum BridgeCommand {
         account_id: String,
         revision: String,
     },
+    /// Reads or changes Paseo's skills on a host.
+    HostSkills {
+        server_id: String,
+        action: crate::state::SkillsAction,
+    },
     SetHostTailscale {
         server_id: String,
         enabled: bool,
@@ -1696,6 +1701,9 @@ impl std::fmt::Debug for BridgeCommand {
             Self::SaveHostProfile { .. } => formatter.write_str("SaveHostProfile"),
             Self::FetchAccountAvatar { .. } => formatter.write_str("FetchAccountAvatar"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
+            Self::HostSkills { action, .. } => {
+                formatter.debug_tuple("HostSkills").field(action).finish()
+            }
             Self::HostProjectRename { .. } => formatter.write_str("HostProjectRename"),
             Self::HostProjectInspect { .. } => formatter.write_str("HostProjectInspect"),
             Self::HostProjectRemove { .. } => formatter.write_str("HostProjectRemove"),
@@ -6870,6 +6878,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchHostDevices { .. }
                 | BridgeCommand::SaveHostProfile { .. }
                 | BridgeCommand::SetHostTailscale { .. }
+                | BridgeCommand::HostSkills { .. }
                 | BridgeCommand::McpServer { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
@@ -6927,6 +6936,10 @@ fn drain_disconnected_commands(
                             result: Err(message),
                         }
                     }
+                    BridgeCommand::HostSkills { server_id, action } => BridgeEvent::HostDevices {
+                        server_id,
+                        part: crate::state::DevicePart::Skills(action, Err(message)),
+                    },
                     BridgeCommand::SetHostTailscale {
                         server_id, enabled, ..
                     } => BridgeEvent::HostDevices {
@@ -7586,6 +7599,9 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             request_id,
             ask,
         } => mcp_server::ask(connector, server_id, request_id, ask).await,
+        BridgeCommand::HostSkills { server_id, action } => {
+            host_devices::skills(connector, server_id, action).await
+        }
         BridgeCommand::SetHostTailscale {
             server_id,
             enabled,
@@ -9675,7 +9691,7 @@ async fn run_connected(
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::ArchiveHostAgents { .. } | BridgeCommand::DetachHostAgent { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. } | BridgeCommand::McpServer { .. }
+                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. } | BridgeCommand::HostSkills { .. } | BridgeCommand::McpServer { .. }
                                     | BridgeCommand::FetchHostProviders { .. }
                                     | BridgeCommand::FetchHostProviderControls { .. }
                                     | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
