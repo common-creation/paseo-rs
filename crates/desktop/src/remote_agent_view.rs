@@ -191,7 +191,7 @@ pub(crate) fn conversation(
                 );
             }
             if let Some(cards) =
-                session::remote_permission_cards(state, &view.server_id, &view.agent_id, t)
+                session::remote_permission_cards(state, &view.server_id, &view.session, t)
             {
                 content.push_child(cards);
             }

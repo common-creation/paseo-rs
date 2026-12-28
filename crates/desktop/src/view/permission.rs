@@ -2,10 +2,11 @@ use paseo_protocol::{
     AgentPermissionResponse as Response, PermissionActionBehavior as Behavior,
     PermissionActionVariant as Variant, PermissionRequestKind as Kind,
 };
-use rune::{Color, El, ScrollSpec, col, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Markdown, TextArea};
 use serde::Deserialize;
 use serde_json::json;
+use std::path::PathBuf;
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{
@@ -14,28 +15,54 @@ use crate::state::{
 use crate::theme::{self, Theme, type_scale};
 use crate::view::{ScrollBarExt, action_button};
 
-pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
-    let mut requests = state.selected_permissions().peekable();
-    let first = requests.peek()?;
-    let mut list = crate::view::content_width(col().key(format!("permissions-{}", first.agent_id)))
-        .max_h(420.)
+/// How tall the cards get, so that some of the conversation stays in view.
+const MAX_HEIGHT: f32 = 420.;
+
+/// The cards of `requests`, which links in them open from `cwd`. A question on its own scrolls
+/// between its fixed header and buttons; otherwise the cards scroll together.
+fn list<'a>(
+    key: String,
+    requests: &[&'a PendingPermission],
+    t: &Theme,
+    card: impl Fn(&'a PendingPermission) -> Card<'a>,
+) -> El {
+    let list = crate::view::content_width(col().key(key))
+        .max_h(MAX_HEIGHT)
         .shrink()
-        .scroll(ScrollSpec::default())
         .gap(8.);
-    for request in requests {
+    if let [request] = requests
+        && request.questions().is_some()
+    {
+        return list
+            .min_h(0.)
+            .child(card(request).render().shrink().min_h(0.));
+    }
+    list.scroll(ScrollSpec::default())
+        .children(requests.iter().map(|request| card(request).render()))
+        .with_scroll_bar(t)
+}
+
+fn directory(cwd: &str) -> Option<PathBuf> {
+    (!cwd.trim().is_empty()).then(|| cwd.into())
+}
+
+pub(super) fn cards(state: &State, cwd: &str, t: &Theme) -> Option<El> {
+    let requests: Vec<_> = state.selected_permissions().collect();
+    let first = requests.first()?;
+    let key = format!("permissions-{}", first.agent_id);
+    let empty = PermissionDraft::default();
+    Some(list(key, &requests, t, |request| {
         let target = PermissionTarget::Local((request.agent_id.clone(), request.id.clone()));
-        let empty = PermissionDraft::default();
-        let card = Card {
+        Card {
+            cwd: directory(cwd),
             lang: state.settings.lang(),
             draft: state.permission_draft(&target).unwrap_or(&empty),
             busy: state.permission_busy(&target),
             target,
             request,
             t,
-        };
-        list.push_child(card.render());
-    }
-    Some(list.with_scroll_bar(t))
+        }
+    }))
 }
 
 /// Permission cards for a displayed remote agent, kept apart from local cards' state and
@@ -44,41 +71,33 @@ pub(super) fn remote_cards(
     state: &State,
     server_id: &str,
     agent_id: &str,
+    cwd: &str,
     t: &Theme,
 ) -> Option<El> {
     let view = state.remote_view(server_id, agent_id)?;
-    let mut requests = view.pending_permissions.iter().peekable();
-    requests.peek()?;
-    let mut list = crate::view::content_width(
-        col()
-            .key(format!(
-                "remote-permissions-{}:{}-{agent_id}",
-                server_id.len(),
-                server_id
-            ))
-            .max_h(420.)
-            .shrink()
-            .scroll(ScrollSpec::default())
-            .gap(8.),
+    let requests: Vec<_> = view.pending_permissions.iter().collect();
+    requests.first()?;
+    let key = format!(
+        "remote-permissions-{}:{server_id}-{agent_id}",
+        server_id.len()
     );
-    for request in requests {
+    let empty = PermissionDraft::default();
+    Some(list(key, &requests, t, |request| {
         let target = PermissionTarget::Remote {
             server_id: server_id.to_owned(),
             agent_id: agent_id.to_owned(),
             permission_id: request.id.clone(),
         };
-        let empty = PermissionDraft::default();
-        let card = Card {
+        Card {
+            cwd: directory(cwd),
             lang: state.settings.lang(),
             draft: state.permission_draft(&target).unwrap_or(&empty),
             busy: state.permission_busy(&target),
             target,
             request,
             t,
-        };
-        list.push_child(card.render());
-    }
-    Some(list.with_scroll_bar(t))
+        }
+    }))
 }
 
 struct Card<'a> {
@@ -86,6 +105,8 @@ struct Card<'a> {
     request: &'a PendingPermission,
     draft: &'a PermissionDraft,
     target: PermissionTarget,
+    /// Where the agent works.
+    cwd: Option<PathBuf>,
     busy: bool,
     t: &'a Theme,
 }
@@ -98,14 +119,66 @@ fn deny(selected_action_id: Option<String>, message: &str) -> Response {
     }
 }
 
-fn markdown(body: &str, t: &Theme) -> El {
-    Markdown::new(body.to_owned())
-        .hard_breaks(true)
-        .selectable(true)
-        .render(&theme::markdown_style(t, &theme::kit(t.dark)))
+impl PendingPermission {
+    fn questions(&self) -> Option<Vec<Question>> {
+        if self.kind != Kind::Question && self.tool_name != "AskUserQuestion" {
+            return None;
+        }
+        let questions = Vec::<Question>::deserialize(self.input.get("questions")?).ok()?;
+        (!questions.is_empty()).then_some(questions)
+    }
 }
 
 impl Card<'_> {
+    /// Text people can select, whose links open as those of a reply do.
+    fn markdown(&self, body: &str, link: Color) -> Markdown {
+        // A plugin's chat may show an agent of another workspace.
+        let (host, home) = match &self.target {
+            PermissionTarget::Local(_) => (None, Some(self.request.workspace_id.clone())),
+            PermissionTarget::Remote { server_id, .. } => (Some(server_id.clone()), None),
+        };
+        let (menu_host, menu_home, menu_cwd) = (host.clone(), home.clone(), self.cwd.clone());
+        let cwd = self.cwd.clone();
+        Markdown::new(body.to_owned())
+            .hard_breaks(true)
+            .selectable(true)
+            .code_link(link, crate::file_links::inline_code_target)
+            .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+                crate::sidebar_actions::enter_link_workspace(state, home.as_deref(), url);
+                crate::sidebar_actions::open_timeline_link_at(
+                    state,
+                    host.as_deref(),
+                    url,
+                    cwd.as_deref(),
+                );
+            })
+            .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
+                let (host, cwd) = (menu_host.clone(), menu_cwd.clone());
+                crate::link_menu::open(state, host, url, cwd, menu_home.clone(), point);
+            })
+    }
+
+    fn body(&self, body: &str) -> El {
+        self.markdown(body, self.t.accent_bright)
+            .render(&theme::markdown_style(self.t, &theme::kit(self.t.dark)))
+    }
+
+    /// An option's description, readable on the option's fill.
+    fn description(&self, body: &str, selected: bool) -> El {
+        let mut t = *self.t;
+        if selected {
+            t.foreground = t.accent_foreground;
+            t.accent_bright = t.accent_foreground;
+        }
+        let mut style = theme::markdown_style(&t, &theme::kit(t.dark)).body_font(type_scale::BASE);
+        if selected {
+            style = style
+                .link_underline(t.accent_foreground)
+                .inline_code_bg(Color::TRANSPARENT);
+        }
+        self.markdown(body, t.accent_bright).render(&style)
+    }
+
     fn id(&self, part: &str) -> String {
         match &self.target {
             PermissionTarget::Local((agent_id, permission_id)) => format!(
@@ -148,15 +221,11 @@ impl Card<'_> {
             .radius(12.)
             .fill(t.status_warning_tint)
             .border(1., t.status_warning);
-        let questions = r
-            .input
-            .get("questions")
-            .and_then(|value| Vec::<Question>::deserialize(value).ok())
-            .filter(|qs| !qs.is_empty());
-        if (r.kind == Kind::Question || r.tool_name == "AskUserQuestion")
-            && let Some(qs) = questions
-        {
-            card.push_child(self.questions(&qs));
+        let mut buttons = None;
+        if let Some(qs) = r.questions() {
+            let (body, nav) = self.questions(&qs);
+            card = card.max_h(MAX_HEIGHT).child(body);
+            buttons = Some(nav);
         } else {
             if r.kind == Kind::Plan {
                 let target = self.target.clone();
@@ -177,7 +246,7 @@ impl Card<'_> {
                 if !self.draft.collapsed {
                     card.push_child(
                         self.scroll("plan")
-                            .child(markdown(r.plan.as_deref().unwrap_or(&r.detail), t))
+                            .child(self.body(r.plan.as_deref().unwrap_or(&r.detail)))
                             .with_scroll_bar(t),
                     );
                 }
@@ -299,6 +368,9 @@ impl Card<'_> {
                     .wrap(),
             );
         }
+        if let Some(buttons) = buttons {
+            card.push_child(buttons);
+        }
         card
     }
 
@@ -331,21 +403,26 @@ impl Card<'_> {
         )
     }
 
-    fn questions(&self, qs: &[Question]) -> El {
+    /// The question being answered, and the buttons that stay below it.
+    fn questions(&self, qs: &[Question]) -> (El, El) {
         let t = self.t;
         let page = self.draft.page.min(qs.len() - 1);
         let q = &qs[page];
         let empty = QuestionAnswer::default();
         let answer = self.draft.answers.get(&page).unwrap_or(&empty);
         let mut form = col()
+            .key(self.id(&format!("question-{page}")))
             .w_full()
+            .shrink()
+            .min_h(0.)
+            .scroll(ScrollSpec::default())
             .gap(8.)
             .child(
                 text(format!("{}  {}/{}", q.header, page + 1, qs.len()))
                     .font(type_scale::BASE_MEDIUM)
                     .color(t.foreground),
             )
-            .child(markdown(&q.question, t));
+            .child(self.body(&q.question));
         for (i, option) in q.options.iter().enumerate() {
             let selected = answer.selected.contains(&i);
             let mut item = col()
@@ -378,11 +455,8 @@ impl Card<'_> {
             );
             if let Some(description) = &option.description {
                 item.push_child(
-                    text(description.clone())
-                        .font(type_scale::BASE)
-                        .color(ink)
-                        .w_full()
-                        .wrap(),
+                    self.description(description, selected)
+                        .key(self.id(&format!("option-description-{page}-{i}"))),
                 );
             }
             if let Some(preview) = option.preview.as_ref().filter(|s| !s.is_empty()) {
@@ -473,7 +547,7 @@ impl Card<'_> {
             let response = self.submit(qs);
             nav.push_child(self.button("submit", "Submit", Variant::Primary, response));
         }
-        form.child(nav)
+        (form.with_scroll_bar(t), nav)
     }
 
     fn navigate(&self, label: &str, page: usize, enabled: bool) -> El {

@@ -7298,6 +7298,78 @@ mod permission_cards {
     }
 
     #[test]
+    fn descriptions_select_and_open_links_without_answering() {
+        let input = json!({"questions":[{"header":"H","question":"Which?","options":[
+            {"label":"Call","description":"[Call the desk](tel:5550100)"},
+            {"label":"Write","description":"Write to the desk"}
+        ]}]});
+        let (mut rt, _rx) = setup(vec![json!({"id":"q","input":input})]);
+        let start = |rt: &Runtime<State>, option: usize| {
+            let key = format!("permission-option-description-0-{option}-12:agent-claude-q");
+            let [x, y, _, h] = rt.presented(&key).expect("a description").0;
+            (x + 6., y + h / 2.)
+        };
+        let selected = |rt: &Runtime<State>| {
+            let target = crate::state::PermissionTarget::Local(("agent-claude".into(), "q".into()));
+            rt.state
+                .permission_draft(&target)
+                .and_then(|draft| draft.answers.get(&0))
+                .map_or(Vec::new(), |answer| answer.selected.clone())
+        };
+
+        let (x, y) = start(&rt, 0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state.external_link.take().is_some());
+        assert!(selected(&rt).is_empty());
+        rt.update(|_, _| {});
+        rt.frame(0.);
+
+        let (x, y) = start(&rt, 1);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 60., y);
+        rt.pointer_up(x + 60., y);
+        rt.frame(0.);
+        assert!(selected(&rt).is_empty(), "a drag selects the text");
+        rt.update(|_, tx| assert!(tx.text_selection().is_some()));
+
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert_eq!(selected(&rt), [1], "a click answers");
+    }
+
+    #[test]
+    fn a_long_question_keeps_its_buttons_in_view() {
+        let options: Vec<_> = (0..40)
+            .map(|i| json!({"label": format!("Option {i}"), "description": "Why"}))
+            .collect();
+        let input = json!({"questions":[{"header":"H","question":"Which?","options":options}]});
+        let request = |id: &str| json!({"id":id,"input":input});
+        for size in [(1280., 800.), (1280., 420.)] {
+            let (rt, _rx) = setup(vec![request("q")]);
+            let mut rt = rune::Runtime::new(rt.state, crate::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            for button in ["dismiss", "submit"] {
+                let key = format!("permission-{button}-12:agent-claude-q");
+                let shown = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(&*key));
+                let shown = shown.expect("a button");
+                assert_eq!(shown.visible[3], 32., "{button} at {size:?}");
+            }
+        }
+        // Several cards scroll together, each with its own body.
+        let (rt, _rx) = setup(vec![request("q"), request("r")]);
+        let card = rt.presented("permission-card-12:agent-claude-r").unwrap().0;
+        assert!(card[3] <= 420.);
+    }
+
+    #[test]
     fn untouched_optional_questions_allow_next_and_submit() {
         let mut input = json!({"questions":[
             {"header":"Choice","question":"Which?","options":[{"label":"Yes"}]},

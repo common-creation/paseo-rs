@@ -348,7 +348,8 @@ pub(crate) fn session_content(
     if !interactive {
         let pane = pane.child(viewport);
         if let Some(server_id) = server_id
-            && let Some(cards) = permission::remote_cards(state, server_id, &agent.id, t)
+            && let Some(cards) =
+                permission::remote_cards(state, server_id, &agent.id, session.cwd, t)
         {
             return pane.child(cards);
         }
@@ -375,13 +376,15 @@ pub(crate) fn session_content(
     }
     pane.push_child(viewport);
     let cards = if focused {
-        permission::cards(state, t)
+        permission::cards(state, session.cwd, t)
     } else {
         let workspace = match access {
             SessionAccess::Chat { owner, .. } => &owner.workspace_id,
             _ => &state.selected_workspace,
         };
-        state.with_permission_target(workspace, &agent.id, || permission::cards(state, t))
+        state.with_permission_target(workspace, &agent.id, || {
+            permission::cards(state, session.cwd, t)
+        })
     };
     if let Some(cards) = cards {
         pane.push_child(cards);
@@ -432,10 +435,10 @@ pub(crate) fn remote_chat_footers(
 pub(crate) fn remote_permission_cards(
     state: &State,
     server_id: &str,
-    agent_id: &str,
+    agent: &AgentSession,
     t: &Theme,
 ) -> Option<El> {
-    permission::remote_cards(state, server_id, agent_id, t)
+    permission::remote_cards(state, server_id, &agent.id, &agent.config.cwd, t)
 }
 
 /// Upstream `PaneSubtitle`.
