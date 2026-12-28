@@ -3,6 +3,7 @@ use crate::{
     client::{ClientError, DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id},
     commands::{
         agent_activity::{format_activity, project},
+        agent_support::parse_safe_integer,
         stop,
     },
     home::GlobalOptions,
@@ -65,13 +66,8 @@ pub(super) fn attach_command() -> Command {
 }
 
 fn parse_tail(raw: &str) -> Result<usize, CliError> {
-    let s = raw.trim_start();
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
-    digits[..n]
-        .parse()
-        .ok()
-        .filter(|v| !s.starts_with('-') || *v == 0)
+    parse_safe_integer(raw)
+        .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| {
             CliError::new("INVALID_TAIL", format!("Invalid --tail value: {raw}"))
                 .with_details("Usage: --tail <n> (where n is >= 0)")
@@ -168,10 +164,10 @@ async fn execute(name: &str, args: &ArgMatches, global: &GlobalOptions) -> Resul
         })?;
     let mut opts = Options {
         attach,
+        json: global.output.format == OutputFormat::Json,
         ..Default::default()
     };
     if !attach {
-        opts.json = global.output.format == OutputFormat::Json;
         opts.filter = args.get_one::<String>("filter").map(|s| s.to_lowercase());
         if let Some(raw) = args.get_one::<String>("since") {
             opts.since = Some(timestamp(raw).ok_or_else(|| {
@@ -444,11 +440,12 @@ struct Viewer<'a> {
 }
 
 impl Viewer<'_> {
+    /// Keeps stdout to timeline items in JSON mode.
     fn notice(&mut self, text: &str) -> io::Result<()> {
         if self.opts.json {
-            eprintln!("\n{text}");
+            eprintln!("{text}");
         } else {
-            writeln!(self.out, "\n{text}")?;
+            writeln!(self.out, "{text}")?;
         }
         Ok(())
     }
@@ -462,20 +459,24 @@ impl Viewer<'_> {
                 if matches(&payload.agent_id, &payload.subscription_id) =>
             {
                 self.transcript.end(&mut self.out)?;
-                self.notice("[Timeline replaced; earlier output is no longer current]")?;
+                self.notice("\n[Timeline replaced; earlier output is no longer current]")?;
             }
             Message::AgentTimelineRewind { payload }
                 if matches(&payload.agent_id, &payload.subscription_id) =>
             {
                 self.transcript.end(&mut self.out)?;
                 self.notice(
-                    "[Conversation rewound; output since the rewound message is no longer current]",
+                    "\n[Conversation rewound; output since the rewound message is no longer current]",
                 )?;
             }
             Message::AgentStream { payload }
                 if matches(&payload.agent_id, &payload.subscription_id) =>
             {
-                if self.opts.attach {
+                if self.opts.attach && self.opts.json {
+                    if let Event::Timeline { item, .. } = &payload.event {
+                        writeln!(self.out, "{}", json!(item))?;
+                    }
+                } else if self.opts.attach {
                     attach_event(&mut self.out, &payload.event)?;
                 } else {
                     match &payload.event {
@@ -550,10 +551,9 @@ impl Viewer<'_> {
     async fn watch(&mut self, client: &mut DaemonClient) -> Result<(), CliError> {
         let short: String = self.id.chars().take(7).collect();
         if self.opts.attach {
-            writeln!(
-                self.out,
+            self.notice(&format!(
                 "Fetching history for agent {short}...\n(Press Ctrl+C to detach)\n"
-            )
+            ))
             .map_err(output_error)?;
         }
         match projected_page(client, self.id, None, 0, Duration::from_secs(2)).await {
@@ -569,10 +569,10 @@ impl Viewer<'_> {
                     self.opts,
                     if self.opts.attach { usize::MAX } else { 10 },
                 ) {
-                    if self.opts.attach {
-                        attach_item(&mut self.out, &item)
-                    } else if self.opts.json {
+                    if self.opts.json {
                         writeln!(self.out, "{}", json!(item))
+                    } else if self.opts.attach {
+                        attach_item(&mut self.out, &item)
                     } else {
                         self.transcript.row(&mut self.out, &item)
                     }
@@ -589,7 +589,8 @@ impl Viewer<'_> {
             .map_err(|_| CliError::unknown("Timeline subscription timed out."))??;
         self.ready = true;
         if self.opts.attach {
-            writeln!(self.out, "Attached to agent {short}.").map_err(output_error)?;
+            self.notice(&format!("Attached to agent {short}."))
+                .map_err(output_error)?;
         } else {
             let label = match self.opts.tail.unwrap_or(10) {
                 0 => "no history".into(),
@@ -597,7 +598,7 @@ impl Viewer<'_> {
                 n => format!("last {n} entries"),
             };
             self.notice(&format!(
-                "--- Following logs ({label}; Ctrl+C to stop) ---\n"
+                "\n--- Following logs ({label}; Ctrl+C to stop) ---\n"
             ))
             .map_err(output_error)?;
         }
@@ -635,7 +636,7 @@ async fn live(client: &mut DaemonClient, id: &str, opts: &Options) -> Result<(),
     };
     let _ = viewer.transcript.end(&mut viewer.out);
     if opts.attach && viewer.ready && result.is_ok() {
-        let _ = writeln!(viewer.out, "\n\nDetaching from agent...");
+        let _ = viewer.notice("\n\nDetaching from agent...");
     }
     if viewer.ready && client.takes_timeline_subscriptions() {
         let request = new_request_id();
@@ -748,6 +749,9 @@ mod tests {
             format_activity(&select(items.to_vec(), &opts, 10)).as_deref(),
             Some("Hello")
         );
-        assert_eq!(parse_tail("2rows").unwrap(), 2);
+        assert_eq!(parse_tail("2").unwrap(), 2);
+        for bad in ["", "2.5", "2rows", " 2", "+2", "-1", "9007199254740992"] {
+            assert_eq!(parse_tail(bad).unwrap_err().code, "INVALID_TAIL", "{bad}");
+        }
     }
 }

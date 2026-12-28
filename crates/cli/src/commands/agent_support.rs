@@ -44,6 +44,14 @@ pub(super) fn duration_ms_allow_zero(input: &str) -> Result<u64, String> {
     Ok(total)
 }
 
+/// Upstream `parseSafeInteger`: only digits, up to JavaScript's largest safe integer.
+pub(super) fn parse_safe_integer(value: &str) -> Option<u64> {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().filter(|n| *n < 1 << 53)
+}
+
 pub fn parse_timeout_option(
     input: Option<&str>,
     message: &str,

@@ -945,7 +945,10 @@ fn print_agent_table(items: &[AgentListItem], inclusive: bool) {
                 item.created.clone(),
             ];
             if inclusive {
-                row.push(if item.background { "yes" } else { "-" }.to_owned());
+                let archived = item.archived_at.as_value().is_some();
+                for flag in [item.background, archived] {
+                    row.push(if flag { "yes" } else { "-" }.to_owned());
+                }
             }
             row
         })
@@ -960,7 +963,7 @@ fn print_agent_table(items: &[AgentListItem], inclusive: bool) {
         ("CREATED", 15),
     ];
     if inclusive {
-        columns.push(("BACKGROUND", 10));
+        columns.extend([("BACKGROUND", 10), ("ARCHIVED", 8)]);
     }
     print_styled_table(&columns, &rows, TableStyle::AgentList);
 }

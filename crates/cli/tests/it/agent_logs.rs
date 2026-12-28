@@ -252,6 +252,44 @@ mod streaming {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_writes_json_lines() {
+        let (home, daemon, id) = setup("stream").await;
+        let h = home.path();
+        let mut child = command(h, &["attach", &id, "--json"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut notices = String::new();
+        timeout(TIMEOUT, async {
+            while !notices.contains("Attached to agent") {
+                assert_ne!(
+                    stderr.read_line(&mut notices).await.unwrap(),
+                    0,
+                    "{notices}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert!(notices.contains("Fetching history"), "{notices}");
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut reader = Reader { child, stdout };
+        cli(h, &["send", &id, "second prompt"], 0).await;
+        let output = reader.until("second prompt").await;
+        let items: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{line}")))
+            .collect();
+        assert_eq!(items[0]["type"], "user_message");
+        assert_eq!(items[0]["text"], "first prompt");
+        assert!(items.iter().any(|item| item["type"] == "assistant_message"));
+        assert_eq!(items.last().unwrap()["text"], "second prompt");
+        reader.stop("-INT", false).await;
+        timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn follow_ndjson_and_terminate() {
         let (home, daemon, id) = setup("stream").await;
         let h = home.path();

@@ -206,6 +206,11 @@ fn invalid_arguments() {
         ),
         (vec!["update", "id"], "NO_UPDATES"),
         (vec!["update", "id", "--max-runs", "0"], "INVALID_INTEGER"),
+        (vec!["update", "id", "--max-runs", "2.5"], "INVALID_INTEGER"),
+        (
+            vec!["update", "id", "--max-runs", "2rows"],
+            "INVALID_INTEGER",
+        ),
         (vec!["update", "id", "--prompt", " "], "INVALID_PROMPT"),
         (
             vec!["update", "id", "--provider", "claude/x", "--model", "y"],
