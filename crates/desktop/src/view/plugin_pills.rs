@@ -108,12 +108,12 @@ struct Look<'a> {
     opens: bool,
 }
 
-/// Upstream `Pill`: a glyph, a one-line label and an optional chevron, 160 pt wide at most.
+/// Upstream `Pill`: a glyph, a one-line label and an optional chevron, 240 pt wide at most.
 fn plugin_pill(key: String, look: Look<'_>, t: &Theme) -> El {
     let mut element = pill(key, t)
         .role("button")
         .label(look.accessible.to_owned())
-        .max_w(160.0)
+        .max_w(240.0)
         .child(icon_slot(look.glyph));
     if !look.label.is_empty() {
         element.push_child(

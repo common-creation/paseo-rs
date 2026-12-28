@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{ConnectionStatus, PluginRuntimeSnapshot, PluginStatus};
 use crate::state::{SettingsSection, open_settings, select_settings_section};
 use crate::tests::{approval_plugin, runtime};
 

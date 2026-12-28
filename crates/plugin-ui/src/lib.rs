@@ -53,7 +53,7 @@ mod types;
 
 pub use bundle::ClientPluginBundle;
 pub use notification_open::PluginNotificationOpened;
-pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
+pub use runtime::{PluginUiRuntime, PluginUiShutdownReport, is_render_error};
 pub use schema::PluginSchemaShape;
 pub use sidebar_view::PluginSidebarView;
 pub use themes::{PluginThemeAppearance, PluginThemeColors, PluginThemeContribution};

@@ -291,6 +291,14 @@ pub(super) fn panel(
                         .color(t.status_danger)
                         .wrap(),
                 );
+                if p.render_failed {
+                    body.push_child(row().pt(12.).child(crate::plugin_view::retry_button(
+                        s,
+                        p,
+                        "explorer-plugin-retry".into(),
+                        t,
+                    )));
+                }
             } else if let Some(tree) = &p.tree {
                 let root = agent_id.as_ref().map_or_else(
                     || "explorer-root".to_owned(),

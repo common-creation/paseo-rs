@@ -5,7 +5,9 @@
 use super::*;
 use paseo_plugin_ui::{PluginEntities, PluginHostSummary};
 
-use crate::state::{HostPluginUpdate, HostPluginsWanted, host_plugin_id, split_host_plugin};
+use crate::state::{
+    HostPluginUpdate, HostPluginsWanted, InstalledHostPlugin, host_plugin_id, split_host_plugin,
+};
 
 pub(super) struct PluginHosts {
     /// Runs the plugins of the manager.
@@ -540,11 +542,23 @@ async fn run(
                 control_events,
             ));
             kept.tell(&supervisor);
-            let list = |plugins: &[PluginInstallation]| {
-                let names = plugins.iter().map(|p| (p.id.clone(), p.title.clone()));
+            let list = |plugins: Option<&[PluginInstallation]>| {
+                let Some(plugins) = plugins else {
+                    let event = BridgeEvent::HostPlugins {
+                        server_id: server_id.clone(),
+                        update: HostPluginUpdate::Unlisted,
+                    };
+                    emit(&events, &waker, event);
+                    return;
+                };
+                let plugins = plugins.iter().map(|plugin| InstalledHostPlugin {
+                    id: plugin.id.clone(),
+                    name: plugin.title.clone(),
+                    running: plugin.enabled && plugin.status == PluginStatus::Running,
+                });
                 let event = BridgeEvent::HostPlugins {
                     server_id: server_id.clone(),
-                    update: HostPluginUpdate::Installed(names.collect()),
+                    update: HostPluginUpdate::Installed(plugins.collect()),
                 };
                 emit(&events, &waker, event);
             };
@@ -564,12 +578,11 @@ async fn run(
             if ended {
                 return;
             }
-            let plugins = Vec::new();
-            emit(
-                &events,
-                &waker,
-                BridgeEvent::PluginPanelsUpdated { plugins },
-            );
+            let event = BridgeEvent::HostPlugins {
+                server_id: server_id.clone(),
+                update: HostPluginUpdate::Lost,
+            };
+            emit(&events, &waker, event);
             if since.elapsed() > AUXILIARY_RECONNECT_MAX {
                 backoff = AUXILIARY_RECONNECT_INITIAL;
             }
@@ -597,7 +610,7 @@ async fn serve(
     mut replies: tokio_mpsc::Receiver<ControlEvent>,
     commands: &mut tokio_mpsc::UnboundedReceiver<PluginPanelCommand>,
     kept: &mut Kept,
-    list: impl Fn(&[PluginInstallation]),
+    list: impl Fn(Option<&[PluginInstallation]>),
 ) -> (bool, PluginPanelSupervisor) {
     // A legacy host sends its statuses without being asked.
     let observed = client.observe_events(&MANAGER_STATUS_EVENTS, None).await;
@@ -635,9 +648,10 @@ async fn serve(
                     }
                     starting = None;
                     let plugins: Vec<_> = plugins.into_iter().map(plugin_installation).collect();
-                    list(&plugins);
+                    list(Some(&plugins));
                     supervisor.send(PluginPanelCommand::PluginsReplaced(plugins));
                 }
+                Some(ControlEvent::PluginListFailed { .. }) => list(None),
                 Some(ControlEvent::PluginCatalogLoaded { plugins }) => {
                     supervisor.send(PluginPanelCommand::CatalogLoaded(plugins));
                 }

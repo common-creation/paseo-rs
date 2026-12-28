@@ -5,8 +5,8 @@ use rune::{El, col, text};
 use crate::i18n::tr;
 use crate::plugin_panel::SIDEBAR_VIEW;
 use crate::state::{
-    ActiveTab, ConnectionStatus, Page, PluginInstallation, PluginRuntimeSnapshot, PluginStatus,
-    PluginWorkspacePanelSnapshot, State, displayed_host_id, split_host_plugin, update_settings,
+    ActiveTab, Page, PluginPlaceholder, PluginWorkspacePanelSnapshot, State, displayed_host_id,
+    split_host_plugin, update_settings,
 };
 use crate::theme::{Theme, type_scale};
 
@@ -140,26 +140,7 @@ fn shown(state: &State) -> Shown<'_> {
         return Shown::View(view);
     }
     let plugin_id = selection.split('/').next().unwrap_or_default();
-    let waiting = match state.connection {
-        _ if !state.live_mode => false,
-        ConnectionStatus::Disconnected { .. } => false,
-        ConnectionStatus::Connecting { .. } => true,
-        ConnectionStatus::Connected { .. } => {
-            let settled = |plugin: &PluginRuntimeSnapshot| {
-                plugin.plugin_id == plugin_id && (plugin.started() || plugin.error.is_some())
-            };
-            // The list comes once the plugins are up; one that is not then will not start.
-            let mut plugins = state.plugins.iter();
-            let runs = |plugin: &PluginInstallation| {
-                plugin.id == plugin_id && plugin.enabled && plugin.status == PluginStatus::Running
-            };
-            !state.plugins_listed
-                || (plugins.any(runs)
-                    && state.plugin_allowed(plugin_id)
-                    && !state.plugin_runtime_snapshots.iter().any(settled))
-        }
-    };
-    if waiting {
+    if state.plugin_placeholder(plugin_id) == PluginPlaceholder::Loading {
         Shown::Loading
     } else {
         Shown::WorkspaceList

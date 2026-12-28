@@ -1011,7 +1011,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         &[&reason],
                     ));
                     state.requested_rows.clear();
-                    state.clear_plugin_snapshots();
+                    state.hold_plugin_snapshots();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                     state.fail_explorer(&reason);
@@ -1442,7 +1442,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.request_plugin_update_preview();
                 }
             }
-            BridgeEvent::PluginListUnavailable => state.plugins_listed = true,
+            BridgeEvent::PluginListUnavailable => {
+                state.plugins_listed = true;
+                state.plugin_list_failed = true;
+                state.drop_gone_plugins();
+            }
             BridgeEvent::PluginSidebarView(event) => {
                 crate::plugin_sidebar_view::apply(state, event);
             }

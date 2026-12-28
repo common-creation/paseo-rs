@@ -11,9 +11,9 @@ use serde_json::Value;
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{
-    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, Page, PluginRuntimeSnapshot, PluginScreenRoute,
-    PluginTextInputState, PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event,
-    dispatch_plugin_ui_event_with_payload, increment_plugin_counter,
+    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, Page, PluginPlaceholder, PluginRuntimeSnapshot,
+    PluginScreenRoute, PluginTextInputState, PluginWorkspacePanelSnapshot, State,
+    dispatch_plugin_ui_event, dispatch_plugin_ui_event_with_payload, increment_plugin_counter,
 };
 use crate::theme::{self, Theme, type_scale};
 use crate::view::{ScrollBarExt, pane_key};
@@ -65,6 +65,7 @@ pub(crate) fn plugin_panel_tab(
             .plugin_runtime_snapshots
             .iter()
             .find(|plugin| plugin.plugin_id == plugin_id)
+            .filter(|_| state.plugin_approval(plugin_id) != Some(false))
         {
             Some(plugin) => root.children(plugin_runtime_content(
                 state,
@@ -74,15 +75,13 @@ pub(crate) fn plugin_panel_tab(
                 &palette,
                 pane,
             )),
-            None => root.child(inline_messages(vec![
-                text(tr(lang, "このプラグインパネルは実行されていません"))
-                    .key(pane_key(pane, "live-plugin-panels-empty"))
-                    .role("status")
-                    .font(type_scale::base())
-                    .color(palette.theme.foreground_muted)
-                    .w_full()
-                    .wrap(),
-            ])),
+            None => root.child(placeholder(
+                state,
+                plugin_id,
+                pane_key(pane, "live-plugin-panels-empty"),
+                "このプラグインパネルは実行されていません",
+                &palette,
+            )),
         }
     };
     col()
@@ -115,7 +114,10 @@ pub(crate) fn screen_content(
     let plugin = state
         .plugin_runtime_snapshots
         .iter()
-        .find(|plugin| plugin.plugin_id == route.plugin_id);
+        .find(|plugin| plugin.plugin_id == route.plugin_id)
+        // One that this app is too old for has its error here even when it is blocked.
+        .filter(|_| state.plugin_approval(&route.plugin_id) != Some(false))
+        .filter(|_| state.holds_screen(route));
     if let Some(plugin) = plugin {
         let screen = state.plugin_surfaces.iter().find(|panel| {
             panel.plugin_id == route.plugin_id
@@ -138,11 +140,108 @@ pub(crate) fn screen_content(
     }
     (
         route.screen_id.clone(),
-        vec![inline_messages(vec![loading_text(
+        vec![placeholder(
+            state,
+            &route.plugin_id,
             "plugin-screen-unavailable".into(),
-            tr(state.settings.lang(), "プラグインを利用できません"),
+            "プラグインを利用できません",
             &palette,
-        )])],
+        )],
+    )
+}
+
+/// What stands in for a plugin that draws nothing (upstream `PluginSurfacePlaceholder` and
+/// `BlockedPluginState`).
+pub(crate) fn placeholder(
+    state: &State,
+    plugin_id: &str,
+    key: String,
+    unavailable: &'static str,
+    palette: &PluginPalette,
+) -> El {
+    let lang = state.settings.lang();
+    let t = &palette.theme;
+    let message = match state.plugin_placeholder(plugin_id) {
+        PluginPlaceholder::Loading => {
+            return row()
+                .key(pane_key_suffix(&key, "loading"))
+                .w_full()
+                .center()
+                .padding(24.0)
+                .child(crate::view::plugin_loading(
+                    tr(lang, "プラグインを読み込み中"),
+                    t,
+                ));
+        }
+        PluginPlaceholder::Blocked => {
+            let plugin_id = plugin_id.to_owned();
+            let allow = tr(lang, "このデバイスで許可");
+            return col()
+                .key(pane_key_suffix(&key, "blocked"))
+                .w_full()
+                .padding(24.0)
+                .gap(12.0)
+                .items_start()
+                .child(
+                    text(tr(
+                        lang,
+                        "このプラグインのアプリ側コードはこのデバイスでブロックされています。",
+                    ))
+                    .font(type_scale::base())
+                    .color(t.foreground_muted)
+                    .w_full()
+                    .wrap(),
+                )
+                .child(crate::view::action_button(
+                    pane_key_suffix(&key, "allow"),
+                    allow,
+                    allow,
+                    true,
+                    t.surface3,
+                    t.foreground,
+                    move |state, _| {
+                        state.set_plugin_approval(&plugin_id, true);
+                        // Its tab was not asked for while it could not run.
+                        state.notify_plugin_workspace();
+                    },
+                ));
+        }
+        PluginPlaceholder::Offline => "ホストがオフラインです",
+        PluginPlaceholder::Unavailable => unavailable,
+    };
+    inline_messages(vec![loading_text(key, tr(lang, message), palette)])
+}
+
+fn pane_key_suffix(key: &str, suffix: &str) -> String {
+    format!("{key}-{suffix}")
+}
+
+/// Mounts a panel that broke anew, and nothing else of its plugin.
+pub(crate) fn retry_button(
+    state: &State,
+    panel: &PluginWorkspacePanelSnapshot,
+    key: String,
+    t: &Theme,
+) -> El {
+    let label = tr(state.settings.lang(), "再試行");
+    let command = crate::bridge::BridgeCommand::RetryPluginPanel {
+        plugin_id: panel.plugin_id.clone(),
+        panel_id: panel.panel_id.clone(),
+        agent_id: panel.agent_id.clone(),
+        location: panel.location.clone(),
+    };
+    crate::view::action_button(
+        key,
+        label,
+        label,
+        state.is_connected() && !state.is_plugin_held(&panel.plugin_id),
+        t.surface3,
+        t.foreground,
+        move |state, _| {
+            if let Some(commands) = &state.bridge_commands {
+                let _ = commands.send(command.clone());
+            }
+        },
     )
 }
 
@@ -565,6 +664,7 @@ fn plugin_runtime_content(
         );
     }
     match panel {
+        // Its screens are not known before it is up.
         None if plugin.error.is_none() => messages.push(loading_text(
             format!("live-plugin-loading-{}", plugin.plugin_id),
             tr(lang, "プラグインのワークスペースパネルを待っています"),
@@ -581,6 +681,20 @@ fn plugin_runtime_content(
                     panel_error(lang, error),
                     palette,
                 ));
+                if panel.render_failed {
+                    messages.push(row().child(retry_button(
+                        state,
+                        panel,
+                        pane_key(
+                            pane,
+                            &format!(
+                                "live-plugin-panel-retry-{}-{}",
+                                panel.plugin_id, panel.panel_id
+                            ),
+                        ),
+                        &palette.theme,
+                    )));
+                }
             } else if panel.tree.is_none() {
                 messages.push(loading_text(
                     format!(
@@ -604,6 +718,8 @@ fn plugin_runtime_content(
     }
     if let Some(panel) = panel
         && let Some(tree) = &panel.tree
+        // Its error takes its place.
+        && !panel.render_failed
     {
         content.push(
             col()
@@ -703,8 +819,42 @@ struct NeutralContext<'a> {
     parent_size: [Option<f32>; 2],
 }
 
-fn plugin_text_input_key(plugin_id: &str, panel_id: &str, node_path: &str) -> String {
-    format!("{plugin_id}\0{panel_id}\0{node_path}")
+fn plugin_text_input_key(plugin_id: &str, tree: &NeutralUiTree, node_path: &str) -> String {
+    let (panel, instance) = (&tree.panel_id, tree.instance_id);
+    format!("{plugin_id}\0{panel}\0{instance}\0{node_path}")
+}
+
+/// What a panel is about when it draws a field.
+fn text_input_scope(
+    location: &str,
+    workspace_id: &str,
+    agent_id: &str,
+    params: Option<&BTreeMap<String, String>>,
+) -> String {
+    format!("{:?}", (location, workspace_id, agent_id, params))
+}
+
+/// Drops what was typed into the panel of a tab that was closed.
+pub(crate) fn forget_text_inputs(
+    state: &mut State,
+    plugin_id: &str,
+    target: &crate::state::PluginPanelTarget,
+    location: &str,
+) {
+    let agent = target.agent_id.as_deref().unwrap_or_default();
+    let scope = text_input_scope(location, &state.selected_workspace, agent, None);
+    let panel = format!("{plugin_id}\0{}\0", target.panel_id);
+    state
+        .plugin_text_inputs
+        .retain(|key, input| !key.starts_with(&panel) || input.scope != scope);
+}
+
+/// Where the text typed into a field waits for the plugin to draw it again, as another instance.
+fn waiting_text_input_key(key: &str, scope: &str) -> Option<String> {
+    let mut parts = key.splitn(4, '\0');
+    let (plugin, panel) = (parts.next()?, parts.next()?);
+    let node_path = parts.nth(1)?;
+    Some(format!("{plugin}\0{panel}\0{scope}\0{node_path}"))
 }
 
 /// Keeps the desktop's per-input editing buffers aligned with the latest plugin trees. A local
@@ -713,38 +863,72 @@ fn plugin_text_input_key(plugin_id: &str, panel_id: &str, node_path: &str) -> St
 pub(crate) fn sync_plugin_text_inputs(
     snapshots: &[PluginRuntimeSnapshot],
     surfaces: &[PluginWorkspacePanelSnapshot],
+    held: &BTreeSet<String>,
+    screen: Option<&crate::state::PluginScreenRoute>,
     inputs: &mut BTreeMap<String, PluginTextInputState>,
 ) {
     let mut seen = BTreeSet::new();
+    let started_over = |key: &str| {
+        let plugin = key.split('\0').next().unwrap_or_default();
+        !held.contains(plugin) && snapshots.iter().any(|own| own.plugin_id == plugin)
+    };
+    let old: Vec<_> = inputs
+        .extract_if(.., |key, input| {
+            input.held && !input.waiting && started_over(key)
+        })
+        .collect();
+    for (key, mut input) in old {
+        if let Some(key) = waiting_text_input_key(&key, &input.scope).filter(|_| input.typed) {
+            input.waiting = true;
+            inputs.insert(key, input);
+        }
+    }
     for runtime in snapshots {
+        // Its handlers are gone, so what is typed waits for the plugin to draw again.
+        if held.contains(&runtime.plugin_id) {
+            continue;
+        }
         let surfaces = surfaces
             .iter()
             .filter(|panel| panel.plugin_id == runtime.plugin_id);
         let panels = runtime.panels.iter().chain(surfaces).filter_map(|panel| {
             let tree = panel.tree.as_ref()?;
-            Some((&tree.panel_id, tree))
+            let agent = panel.agent_id.as_deref().unwrap_or_default();
+            // A screen may show another record under the same id.
+            let params = screen
+                .filter(|_| panel.location == "screen")
+                .map(|route| &route.params);
+            let scope = text_input_scope(&panel.location, &panel.workspace_id, agent, params);
+            Some((scope, tree))
         });
-        let files = runtime.file_panels.trees.values().flatten();
-        for (panel_id, tree) in panels.chain(files.map(|tree| (&tree.panel_id, &**tree))) {
+        let files = runtime.file_panels.trees.iter();
+        let files =
+            files.filter_map(|((_, tab), tree)| Some((format!("{tab:?}"), &**tree.as_ref().ok()?)));
+        for (scope, tree) in panels.chain(files) {
             sync_plugin_text_inputs_node(
                 &tree.root,
                 &runtime.plugin_id,
-                panel_id,
-                tree.revision,
+                tree,
+                &scope,
                 "",
                 &mut seen,
                 inputs,
             );
         }
     }
-    inputs.retain(|key, _| seen.contains(key));
+    // The plugin may draw something else first, such as that it loads, so what was typed stays.
+    inputs.retain(|key, input| {
+        let plugin = key.split('\0').next();
+        seen.contains(key)
+            || (input.held && snapshots.iter().any(|own| Some(&*own.plugin_id) == plugin))
+    });
 }
 
 fn sync_plugin_text_inputs_node(
     node: &NeutralNode,
     plugin_id: &str,
-    panel_id: &str,
-    revision: u64,
+    tree: &NeutralUiTree,
+    scope: &str,
     parent_path: &str,
     seen: &mut BTreeSet<String>,
     inputs: &mut BTreeMap<String, PluginTextInputState>,
@@ -777,14 +961,26 @@ fn sync_plugin_text_inputs_node(
             .copied()
             .map(|handler_id| crate::state::PluginInputTarget {
                 plugin_id: plugin_id.to_owned(),
-                panel_id: panel_id.to_owned(),
-                revision,
+                panel_id: tree.panel_id.clone(),
+                revision: tree.revision,
                 handler_id,
             });
-        let input_key = plugin_text_input_key(plugin_id, panel_id, &node_path);
+        let input_key = plugin_text_input_key(plugin_id, tree, &node_path);
         seen.insert(input_key.clone());
+        let waiting = waiting_text_input_key(&input_key, scope);
+        if let Some(mut entry) = waiting.and_then(|key| inputs.remove(&key)) {
+            // The plugin started over. It gets back what the user typed.
+            entry.held = false;
+            entry.waiting = false;
+            entry.pending_edit = entry.edit.text != value;
+            entry.plugin_value.clone_from(&value);
+            inputs.insert(input_key.clone(), entry);
+        }
         match inputs.get_mut(&input_key) {
             Some(entry) => {
+                if entry.scope != scope {
+                    scope.clone_into(&mut entry.scope);
+                }
                 if entry.plugin_value != value {
                     if entry.pending_edit {
                         if entry.edit.text == value {
@@ -794,14 +990,15 @@ fn sync_plugin_text_inputs_node(
                     } else {
                         if entry.edit.text != value {
                             entry.edit.replace_text(value.clone());
+                            entry.typed = false;
                         }
                         entry.plugin_value = value;
                     }
                 }
                 if let Some(flight) = &entry.in_flight
                     && (flight.plugin_id != plugin_id
-                        || flight.panel_id != panel_id
-                        || flight.revision != revision)
+                        || flight.panel_id != tree.panel_id
+                        || flight.revision != tree.revision)
                 {
                     entry.in_flight = None;
                 }
@@ -814,6 +1011,10 @@ fn sync_plugin_text_inputs_node(
                         edit: TextEdit::new(&value),
                         plugin_value: value,
                         pending_edit: false,
+                        typed: false,
+                        held: false,
+                        waiting: false,
+                        scope: scope.to_owned(),
                         target,
                         in_flight: None,
                     },
@@ -825,8 +1026,8 @@ fn sync_plugin_text_inputs_node(
         sync_plugin_text_inputs_node(
             child,
             plugin_id,
-            panel_id,
-            revision,
+            tree,
+            scope,
             &format!("{node_path}-{}", child_slot(children, index)),
             seen,
             inputs,
@@ -1214,7 +1415,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 || props.get("secureTextEntry") == Some(&Value::Bool(true));
             let invalid = props.get("invalid") == Some(&Value::Bool(true)) || error.is_some();
             let multiline = props.get("multiline") == Some(&Value::Bool(true));
-            let input_key = plugin_text_input_key(plugin_id, &tree.panel_id, &node_path);
+            let input_key = plugin_text_input_key(plugin_id, tree, &node_path);
             let edit = context
                 .state
                 .and_then(|state| state.plugin_text_inputs.get(&input_key))
@@ -1242,6 +1443,10 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                         edit: TextEdit::new(&initial),
                         plugin_value: initial.clone(),
                         pending_edit: false,
+                        typed: false,
+                        held: false,
+                        waiting: false,
+                        scope: String::new(),
                         target: None,
                         in_flight: None,
                     })
@@ -1251,6 +1456,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             raw = raw.on_input_change(move |state: &mut State, _tx: &mut Tx| {
                 if let Some(entry) = state.plugin_text_inputs.get_mut(&change_key) {
                     entry.pending_edit = true;
+                    entry.typed = true;
                 }
                 state
                     .plugin_ui_revision

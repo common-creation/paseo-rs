@@ -1186,6 +1186,13 @@ pub enum BridgeCommand {
         handler_id: u64,
         payload: Option<serde_json::Value>,
     },
+    /// Mounts one plugin panel anew after its render failed.
+    RetryPluginPanel {
+        plugin_id: String,
+        panel_id: String,
+        agent_id: Option<String>,
+        location: String,
+    },
     SelectPluginCommand {
         plugin_id: String,
         item_id: String,
@@ -1587,6 +1594,15 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("panel_id", panel_id)
                 .field("revision", revision)
                 .field("handler_id", handler_id)
+                .finish(),
+            Self::RetryPluginPanel {
+                plugin_id,
+                panel_id,
+                ..
+            } => formatter
+                .debug_struct("RetryPluginPanel")
+                .field("plugin_id", plugin_id)
+                .field("panel_id", panel_id)
                 .finish(),
             Self::SelectPluginCommand {
                 plugin_id, item_id, ..
@@ -7246,6 +7262,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::TransformTimeline(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
+            | Ok(BridgeCommand::RetryPluginPanel { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::RunPluginSlashCommand { .. })
             | Ok(BridgeCommand::OpenPluginNotification { .. })
@@ -10250,6 +10267,13 @@ async fn run_connected(
                                         revision,
                                         handler_id,
                                         payload,
+                                    });
+                                }
+                                Ok(BridgeCommand::RetryPluginPanel { plugin_id, panel_id, agent_id, location }) => {
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::RetryPanel {
+                                        plugin_id,
+                                        target: crate::state::PluginPanelTarget { panel_id, agent_id },
+                                        location,
                                     });
                                 }
                                 Ok(BridgeCommand::RunPluginSlashCommand { plugin_id, name, args, target }) => {

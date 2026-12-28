@@ -1841,6 +1841,41 @@ fn workspace_selector_getter_reentrancy_returns_diagnostic_without_worker_panic(
 }
 
 #[test]
+fn a_panel_that_breaks_after_it_was_drawn_says_so() {
+    let runtime = start_synthetic(
+        r#"import { createElement, useState } from "react";
+        export default function contribute(client) {
+            function Panel() {
+                const [bad, setBad] = useState(false);
+                if (bad) throw new Error("later");
+                return createElement("Pressable", { onPress: () => setBad(true) }, "break");
+            }
+            client.addWorkspacePanel({
+                id: "fragile", title: "Fragile", locations: ["workspace"], Component: Panel,
+            });
+            return function cleanup() {};
+        }"#,
+    )
+    .expect("runtime starts");
+    let tree = runtime
+        .render_workspace_panel("fragile", input())
+        .expect("first render");
+    let NeutralNode::Element { events, .. } = pressable_with_text(&tree, "break").unwrap() else {
+        unreachable!()
+    };
+    let error = runtime
+        .dispatch_ui_event(tree.revision, events["onPress"])
+        .expect_err("the panel breaks");
+    assert!(crate::is_render_error(&error));
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::PanelRenderFailed { instance_id, message }
+            if *instance_id == tree.instance_id && message.contains("later")
+    )));
+    runtime.shutdown().expect("shutdown");
+}
+
+#[test]
 fn cleanup_cannot_start_agents_list_after_runtime_deactivation() {
     let host = Arc::new(FakeHost::default());
     let runtime = start_synthetic_with_host(

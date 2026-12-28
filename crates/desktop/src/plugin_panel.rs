@@ -197,6 +197,12 @@ pub(crate) enum PluginPanelCommand {
         handler_id: u64,
         payload: Option<Value>,
     },
+    /// Mounts one panel anew.
+    RetryPanel {
+        plugin_id: String,
+        target: PluginPanelTarget,
+        location: String,
+    },
     RunCommand {
         plugin_id: String,
         command: PluginCommandRef,
@@ -544,6 +550,7 @@ impl RuntimeEntry {
         {
             panel.tree = Some(tree);
             panel.error = None;
+            panel.render_failed = false;
             return true;
         }
         false
@@ -603,9 +610,11 @@ impl RuntimeEntry {
 }
 
 #[derive(Clone, Copy)]
-enum RenderScope {
+enum RenderScope<'a> {
     All,
     Navigation,
+    /// One panel, at its location.
+    Only(&'a (PluginPanelTarget, String)),
 }
 
 struct SupervisorState {
@@ -956,6 +965,11 @@ impl SupervisorState {
                     self.emit_snapshot();
                 }
             }
+            PluginPanelCommand::RetryPanel {
+                plugin_id,
+                target,
+                location,
+            } => self.retry_panel(&plugin_id, (target, location)),
             PluginPanelCommand::DispatchUiEvent {
                 plugin_id,
                 panel_id,
@@ -1497,7 +1511,7 @@ impl SupervisorState {
         }
     }
 
-    fn render_all_panels(&mut self, scope: RenderScope) {
+    fn render_all_panels(&mut self, scope: RenderScope<'_>) {
         let plugin_ids = self.entries.keys().cloned().collect::<Vec<_>>();
         for plugin_id in plugin_ids {
             self.render_entry_panels(&plugin_id, scope);
@@ -1808,7 +1822,7 @@ impl SupervisorState {
         }
     }
 
-    fn render_entry_panels(&mut self, plugin_id: &str, scope: RenderScope) {
+    fn render_entry_panels(&mut self, plugin_id: &str, scope: RenderScope<'_>) {
         let input = self.workspace_input.clone().unwrap_or_else(|| {
             let mut input = PanelRenderInput::new("", "");
             input.host_id.clone_from(&self.server_id);
@@ -1967,6 +1981,9 @@ impl SupervisorState {
             {
                 continue;
             }
+            if matches!(scope, RenderScope::Only(only) if only != &key) {
+                continue;
+            }
             let mut input = input.clone();
             if matches!(location.as_str(), "settings" | "screen") || is_sidebar(location) {
                 input.workspace_id.clear();
@@ -2000,6 +2017,7 @@ impl SupervisorState {
                         icon: contribution.icon.clone(),
                         tree: None,
                         error: None,
+                        render_failed: false,
                     });
             panel.locations.clone_from(&contribution.locations);
             let active = entry.active_panel_instances.get(&key);
@@ -2012,6 +2030,7 @@ impl SupervisorState {
             if !entry.active_panel_instances.contains_key(&key) {
                 panel.tree = None;
                 panel.error = None;
+                panel.render_failed = false;
             }
             if !requested(&key) {
                 if target.agent_id.is_some() {
@@ -2052,6 +2071,7 @@ impl SupervisorState {
                     let instance_id = tree.instance_id;
                     panel.tree = Some(tree);
                     panel.error = None;
+                    panel.render_failed = false;
                     let active = entry.active_panel_instances.entry(key).or_default();
                     if active.instance_id != instance_id {
                         *active = ActivePanelInstance {
@@ -2072,6 +2092,7 @@ impl SupervisorState {
                             };
                         }
                     }
+                    panel.render_failed = true;
                     panel.error = Some(trf(
                         self.lang.get(),
                         "プラグインパネルの描画に失敗しました: {0}",
@@ -2080,6 +2101,42 @@ impl SupervisorState {
                 }
             }
         }
+    }
+
+    fn retry_panel(&mut self, plugin_id: &str, key: (PluginPanelTarget, String)) {
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return;
+        };
+        let failure = entry.panels.get(&key).and_then(|panel| panel.error.clone());
+        if let Some(active) = entry.active_panel_instances.remove(&key)
+            && let Some(runtime) = &entry.runtime
+        {
+            let _ = if key.1 == "screen" {
+                runtime.unmount_screen(active.instance_id)
+            } else {
+                runtime.unmount_workspace_panel(active.instance_id)
+            };
+        }
+        self.render_entry_panels(plugin_id, RenderScope::Only(&key));
+        let entry = &self.entries[plugin_id];
+        let drawn = |panel: &PluginWorkspacePanelSnapshot| panel.error.is_none();
+        if let Some(failure) = failure
+            && entry.panels.get(&key).is_some_and(drawn)
+            && let Some(runtime) = &entry.runtime
+        {
+            // Another panel may still fail for the same reason.
+            let still = |message: &str| {
+                let mut errors = entry
+                    .panels
+                    .values()
+                    .filter_map(|panel| panel.error.as_ref());
+                errors.any(|error| error.contains(message))
+            };
+            runtime.forget_diagnostics(|known| {
+                failure.contains(&known.message) && !still(&known.message)
+            });
+        }
+        self.emit_snapshot();
     }
 
     fn dispatch_ui_event(
@@ -2175,11 +2232,13 @@ impl SupervisorState {
                 Ok(tree) if tree.instance_id == active_instance => {
                     panel.tree = Some(tree);
                     panel.error = None;
+                    panel.render_failed = false;
                 }
                 Ok(_) => {}
                 // An error takes the place of the whole view, which only a failed render does.
                 Err(_) if panel.location == SIDEBAR_VIEW => {}
                 Err(error) => {
+                    panel.render_failed |= paseo_plugin_ui::is_render_error(&error);
                     panel.error = Some(trf(
                         self.lang.get(),
                         "プラグインの UI イベント処理に失敗しました: {0}",
@@ -2516,6 +2575,10 @@ impl SupervisorState {
                     PluginUiEvent::OpenUnavailable { entity } => {
                         self.emit_sidebar_view(SidebarViewEvent::Unavailable(entity));
                     }
+                    PluginUiEvent::PanelRenderFailed {
+                        instance_id,
+                        message,
+                    } => changed |= self.panel_render_failed(&plugin_id, instance_id, &message),
                     PluginUiEvent::SidebarViewFailed {
                         instance_id,
                         message,
@@ -2602,6 +2665,27 @@ impl SupervisorState {
             handled,
         };
         let _ = emit(&self.events, &self.waker, event);
+    }
+
+    fn panel_render_failed(&mut self, plugin_id: &str, instance: u64, message: &str) -> bool {
+        let lang = self.lang.get();
+        let Some(entry) = self.entries.get_mut(plugin_id) else {
+            return false;
+        };
+        let mut active = entry.active_panel_instances.iter();
+        let Some((key, _)) = active.find(|(_, active)| active.instance_id == instance) else {
+            return false;
+        };
+        let Some(panel) = entry.panels.get_mut(key) else {
+            return false;
+        };
+        panel.render_failed = true;
+        panel.error = Some(trf(
+            lang,
+            "プラグインパネルの描画に失敗しました: {0}",
+            &[message],
+        ));
+        true
     }
 
     /// Unmounts a view that broke, so that it starts afresh when it is next rendered.
@@ -4668,6 +4752,78 @@ mod tests {
             state.process_command(hidden);
             assert!(tree(&state).is_none());
         }
+        state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn a_retry_mounts_only_the_panel_that_broke() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, _updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("retry");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"import {createElement} from "react";
+            export default function contribute(client) {
+                let failed = false;
+                client.addWorkspacePanel({id: "broken", title: "Broken", Component() {
+                    if (!failed) { failed = true; throw new Error("boom"); }
+                    return createElement("Text", null, "fine");
+                }});
+                client.addWorkspacePanel({id: "other", title: "Other", Component() {
+                    return createElement("Text", null, "other");
+                }});
+                return () => {};
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        let key = |id: &str| (PluginPanelTarget::from(id), "workspace".to_owned());
+        state.process_command(PluginPanelCommand::WorkspaceChanged {
+            theme: Default::default(),
+            host_label: "Local".into(),
+            workspace_id: "ws".into(),
+            workspace_name: "Workspace".into(),
+            open_panels: ["broken", "other"]
+                .map(|id| (ID.to_owned(), id.into(), "workspace".to_owned()))
+                .into(),
+        });
+        state.catalog_loaded(vec![catalog]);
+        assert_eq!(state.entries[ID].error, None);
+        let panels = &state.entries[ID].panels;
+        assert!(
+            panels[&key("broken")]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("boom")
+        );
+        assert!(panels[&key("broken")].render_failed);
+        let runtime = state.entries[ID].runtime.as_ref().unwrap();
+        assert!(!runtime.diagnostics().is_empty());
+        let other = panels[&key("other")].tree.clone().unwrap();
+        let (target, location) = key("broken");
+        state.process_command(PluginPanelCommand::RetryPanel {
+            plugin_id: ID.into(),
+            target,
+            location,
+        });
+        let panels = &state.entries[ID].panels;
+        assert_eq!(panels[&key("broken")].error, None);
+        assert!(panels[&key("broken")].tree.is_some());
+        let runtime = state.entries[ID].runtime.as_ref().unwrap();
+        assert_eq!(runtime.diagnostics(), []);
+        assert_eq!(panels[&key("other")].tree.as_ref(), Some(&other));
+
+        let tree = panels[&key("broken")].tree.clone().unwrap();
+        let instance_id = tree.instance_id;
+        assert!(state.panel_render_failed(ID, instance_id, "later"));
+        let panels = &state.entries[ID].panels;
+        assert!(panels[&key("broken")].render_failed);
+        assert_eq!(panels[&key("broken")].tree.as_ref(), Some(&tree));
         state.shutdown_all_runtimes();
     }
 

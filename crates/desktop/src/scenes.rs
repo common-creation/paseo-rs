@@ -1006,6 +1006,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
             icon: None,
             tree: Some(live_counter_tree(1, 0, 1)),
             error: None,
+            render_failed: false,
         }],
         ..Default::default()
     }];
@@ -1092,6 +1093,7 @@ pub(crate) fn plugin_sidebar_view_scene(state: &mut State) {
             shortcuts: Default::default(),
         }),
         error: None,
+        render_failed: false,
     }];
 }
 
@@ -1136,6 +1138,7 @@ pub(crate) fn plugin_footer_scene(state: &mut State) {
                 shortcuts: Default::default(),
             }),
             error: None,
+            render_failed: false,
         }
     };
     let row = HostComponentKind::SidebarRow;
@@ -1259,6 +1262,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
             shortcuts: Default::default(),
         }),
         error: None,
+        render_failed: false,
     };
     state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {

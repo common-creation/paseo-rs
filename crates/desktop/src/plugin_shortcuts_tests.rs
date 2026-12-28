@@ -84,6 +84,7 @@ fn mount(state: &mut State, instance_id: u64, scopes: &[&str], handlers: &[&str]
             },
         }),
         error: None,
+        render_failed: false,
     });
 }
 

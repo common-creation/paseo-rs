@@ -543,6 +543,11 @@ impl Chrome {
     }
 }
 
+/// What turns while a plugin starts.
+pub(crate) fn plugin_loading(label: &'static str, t: &Theme) -> El {
+    session::history_spinner("plugin-loading".into(), label, t)
+}
+
 fn plugin_screen(
     state: &State,
     route: &crate::state::PluginScreenRoute,

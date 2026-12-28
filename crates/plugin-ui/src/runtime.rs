@@ -258,6 +258,13 @@ impl PluginUiRuntime {
         lock_shared(&self.shared).diagnostics.clone()
     }
 
+    /// Drops the diagnostics of what works by now.
+    pub fn forget_diagnostics(&self, settled: impl Fn(&PluginUiDiagnostic) -> bool) {
+        lock_shared(&self.shared)
+            .diagnostics
+            .retain(|diagnostic| !settled(diagnostic));
+    }
+
     /// Drains owned events since the previous call. This polling API is
     /// deliberately thread-safe and does not expose any Boa value.
     pub fn drain_events(&self) -> Vec<PluginUiEvent> {
@@ -1053,7 +1060,7 @@ impl ClientWorker {
             record_error(
                 &self.state,
                 PluginUiDiagnosticKind::Render,
-                "workspace panel render",
+                PANEL_RENDER,
                 error,
             );
         }
@@ -1341,7 +1348,7 @@ impl ClientWorker {
             let (component, revision_input, panel_id, timeline, composer) = {
                 let Some(instance) = state.instances.get_mut(&instance_id) else {
                     return Err(PluginError::job(
-                        "workspace panel render",
+                        PANEL_RENDER,
                         format!("component instance {instance_id} is unavailable"),
                     ));
                 };
@@ -1403,15 +1410,15 @@ impl ClientWorker {
         let mut event_handlers = BTreeMap::new();
         let render_result = (|| {
             let value = call_result.map_err(|error| {
-                js_error_as_plugin("workspace panel render", &error, |message| {
-                    PluginError::job("workspace panel render", message)
+                js_error_as_plugin(PANEL_RENDER, &error, |message| {
+                    PluginError::job(PANEL_RENDER, message)
                 })
             })?;
-            pump_jobs(&mut self.context, &self.executor, "workspace panel render")?;
+            pump_jobs(&mut self.context, &self.executor, PANEL_RENDER)?;
             neutralize_root(value, instance_id, &mut self.context, &mut event_handlers).map_err(
                 |error| {
-                    js_error_as_plugin("neutral UI conversion", &error, |message| {
-                        PluginError::job("neutral UI conversion", message)
+                    js_error_as_plugin(PANEL_CONVERSION, &error, |message| {
+                        PluginError::job(PANEL_CONVERSION, message)
                     })
                 },
             )
@@ -1465,7 +1472,7 @@ impl ClientWorker {
                 .retain(|(id, path), _| *id != instance_id || pressables.contains(path));
             let Some(instance) = state.instances.get_mut(&instance_id) else {
                 return Err(PluginError::job(
-                    "workspace panel render",
+                    PANEL_RENDER,
                     format!("component instance {instance_id} is unavailable"),
                 ));
             };
@@ -1624,8 +1631,8 @@ impl ClientWorker {
         Ok(())
     }
 
-    /// A row badge or pill item that starts failing disappears, and the host hears of a sidebar
-    /// view; other surfaces keep their last tree.
+    /// A row badge or pill item that starts failing disappears. The host hears of the others,
+    /// which keep their last tree.
     fn clear_failed_item(&mut self, instance_id: u64, error: &PluginError) {
         let mut state = self.state.0.borrow_mut();
         let state = &mut *state;
@@ -1655,6 +1662,12 @@ impl ClientWorker {
                 .workspace_row_badge_items
                 .contains_key(&instance.registration_id)
         {
+            let message = error.to_string();
+            let event = PluginUiEvent::PanelRenderFailed {
+                instance_id,
+                message,
+            };
+            emit_event(&state.shared, event);
             return;
         }
         let tree = NeutralUiTree {
@@ -3402,6 +3415,18 @@ fn runtime_limit_error(phase: impl Into<String>, error: &JsError) -> Option<Plug
         limit_name,
         format!("{limit}; configured {budget}"),
     ))
+}
+
+const PANEL_RENDER: &str = "workspace panel render";
+const PANEL_CONVERSION: &str = "neutral UI conversion";
+
+/// Whether a component could not be drawn, rather than its event handler having failed.
+pub fn is_render_error(error: &PluginError) -> bool {
+    matches!(
+        error,
+        PluginError::Job { phase, .. } | PluginError::ExecutionLimit { phase, .. }
+            if phase == PANEL_RENDER || phase == PANEL_CONVERSION
+    )
 }
 
 fn js_error_as_plugin(

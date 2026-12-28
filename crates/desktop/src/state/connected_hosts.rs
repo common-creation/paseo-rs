@@ -356,6 +356,7 @@ pub(crate) fn apply_connected_hosts(
             let before = std::mem::replace(&mut state.connected_hosts, directory.hosts);
             crate::host_route::hosts_changed(state, &before);
             state.connected_hosts_known = true;
+            state.drop_gone_plugins();
             let manager = host_id(state).map(str::to_owned);
             let connected = state.connected_hosts.clone();
             state.host_directories.retain(|id, _| {

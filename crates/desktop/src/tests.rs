@@ -3879,6 +3879,7 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     };
     route.params.insert("name".into(), "Paseo".into());
     state.page = Page::Workspace;
+    state.plugins_listed = true;
     let panels = &mut state.plugin_surfaces;
     let mut second = panels[0].clone();
     second.panel_id = "another".into();
@@ -6849,6 +6850,7 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
             title: "Runtime".into(),
             tree: None,
             error: None,
+            render_failed: false,
         }],
         ..Default::default()
     }];

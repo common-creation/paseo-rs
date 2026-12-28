@@ -810,6 +810,11 @@ pub enum PluginUiEvent {
     SidebarViewSelected {
         selection: Option<String>,
     },
+    /// A mounted panel failed to render again; its last tree is still valid.
+    PanelRenderFailed {
+        instance_id: u64,
+        message: String,
+    },
     /// A mounted sidebar view failed to render again.
     SidebarViewFailed {
         instance_id: u64,

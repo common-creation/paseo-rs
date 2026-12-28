@@ -68,6 +68,8 @@ mod plugin_funding;
 mod plugin_icons;
 mod plugin_notifications;
 mod plugin_panel;
+#[cfg(test)]
+mod plugin_placeholder_tests;
 mod plugin_shortcuts;
 mod plugin_sidebar_view;
 mod plugin_themes;

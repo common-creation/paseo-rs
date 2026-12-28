@@ -906,6 +906,7 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
             icon: None,
             tree: None,
             error: None,
+            render_failed: false,
         }],
         ..Default::default()
     }];

@@ -50,7 +50,7 @@ pub(crate) use host_devices::HostDevices;
 pub use host_devices::{DevicePart, HostReach};
 pub use host_directories::HostWorkspaceDirectory;
 #[doc(hidden)]
-pub use host_plugins::{HostPluginUpdate, HostPluginsWanted};
+pub use host_plugins::{HostPluginUpdate, HostPluginsWanted, InstalledHostPlugin};
 pub(crate) use host_plugins::{HostPlugins, host_plugin_id, split_host_plugin};
 pub(crate) use host_profile::ProfileForm;
 #[doc(hidden)]
@@ -1258,6 +1258,14 @@ pub(crate) struct PluginTextInputState {
     /// overwriting in-progress typing.
     pub plugin_value: String,
     pub pending_edit: bool,
+    /// Whether the text is the user's rather than the plugin's.
+    pub typed: bool,
+    /// Whether the connection went away since the plugin last drew the field.
+    pub held: bool,
+    /// Whether that plugin runs again without having drawn the field yet.
+    pub waiting: bool,
+    /// What the panel was about when it last drew the field: a workspace, an agent or a tab.
+    pub scope: String,
     /// The latest `onChangeText` handler rendered for this field.
     pub target: Option<PluginInputTarget>,
     /// The event sent to the plugin worker and waiting for a newer rendered tree.
@@ -1695,6 +1703,8 @@ pub struct PluginWorkspacePanelSnapshot {
     pub min_width: Option<u32>,
     pub tree: Option<NeutralUiTree>,
     pub error: Option<String>,
+    /// Whether the error is that it could not be drawn, which can be tried again.
+    pub render_failed: bool,
 }
 
 impl PluginWorkspacePanelSnapshot {
@@ -1772,6 +1782,16 @@ pub struct PluginRuntimeSnapshot {
     pub composer_pills: Vec<ComposerPillContribution>,
     pub composer: crate::plugin_composer::ComposerSnapshot,
     pub file_panels: crate::file_panels::FilePanelsSnapshot,
+}
+
+/// What stands in for a plugin that shows nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginPlaceholder {
+    Loading,
+    Offline,
+    /// The user does not let it run on this device.
+    Blocked,
+    Unavailable,
 }
 
 impl PluginRuntimeSnapshot {
@@ -2577,6 +2597,10 @@ pub struct State {
     )>,
     /// The connected host has reported its plugins, or failed to.
     pub(crate) plugins_listed: bool,
+    /// Whether the last request for them failed, so none of them was started.
+    pub(crate) plugin_list_failed: bool,
+    /// The screen that was open when the connection of its plugin went away.
+    held_screen: Option<PluginScreenRoute>,
     plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
     pub(crate) plugin_controls: crate::plugin_composer::PluginControls,
@@ -2587,6 +2611,9 @@ pub struct State {
     pub(crate) host_plugins: HostPlugins,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
     plugin_back_stack: Vec<Page>,
+    /// The plugins whose snapshot is of the connection that went away: they are shown until the
+    /// next one draws them again.
+    held_plugins: BTreeSet<String>,
     pub(crate) plugin_surfaces: Vec<PluginWorkspacePanelSnapshot>,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
@@ -3120,6 +3147,8 @@ impl Default for State {
                 SidebarViewMount::default(),
             )),
             plugins_listed: false,
+            plugin_list_failed: false,
+            held_screen: None,
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
             plugin_controls: Default::default(),
@@ -3129,6 +3158,7 @@ impl Default for State {
             host_plugins: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
             plugin_back_stack: Vec::new(),
+            held_plugins: BTreeSet::new(),
             plugin_surfaces: Vec::new(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
@@ -3703,7 +3733,137 @@ impl State {
         self.sync_settings_screen();
     }
 
+    /// The connection went away for a time: what the plugins drew, and what was typed into it,
+    /// stays until they draw again.
+    pub(crate) fn hold_plugin_snapshots(&mut self) {
+        self.plugin_compact.set(false);
+        self.close_plugin_pill();
+        self.plugin_pills.reset();
+        self.host_plugins.disconnected();
+        self.reset_file_panels();
+        self.plugins_listed = false;
+        self.plugin_select_open = None;
+        self.hold_plugins(|_| true);
+    }
+
+    /// Whether the plugin shows what it drew over an earlier connection.
+    pub(crate) fn is_plugin_held(&self, plugin_id: &str) -> bool {
+        self.held_plugins.contains(plugin_id)
+    }
+
+    /// Whether what is held of the plugin was drawn for this screen.
+    pub(crate) fn holds_screen(&self, route: &PluginScreenRoute) -> bool {
+        !self.held_plugins.contains(&route.plugin_id) || self.held_screen.as_ref() == Some(route)
+    }
+
+    /// Keeps what the plugins that `lost` names, by their ids in the window, have drawn. What
+    /// they would have to run goes.
+    fn hold_plugins(&mut self, lost: impl Fn(&str) -> bool) {
+        // Several failed attempts to connect in a row change nothing about it.
+        let held_before = match &self.page {
+            Page::PluginScreen(route) => self.held_plugins.contains(&route.plugin_id),
+            _ => false,
+        };
+        for plugin in &mut self.plugin_runtime_snapshots {
+            if lost(&plugin.plugin_id) {
+                plugin.composer.slash_commands.clear();
+                plugin.command_center_items.clear();
+                plugin.shortcuts = Default::default();
+                self.held_plugins.insert(plugin.plugin_id.clone());
+            }
+        }
+        match &self.page {
+            _ if held_before => {}
+            Page::PluginScreen(route) if lost(&route.plugin_id) => {
+                self.held_screen = Some(route.clone());
+            }
+            _ => {
+                self.held_screen.take_if(|route| lost(&route.plugin_id));
+            }
+        }
+        for (key, input) in &mut self.plugin_text_inputs {
+            if lost(key.split('\0').next().unwrap_or_default()) {
+                input.target = None;
+                input.in_flight = None;
+                input.held = true;
+            }
+        }
+    }
+
+    /// Whether the plugin will draw again once it is up, as far as the lists tell.
+    fn plugin_expected(&self, id: &str) -> bool {
+        if !self.plugin_allowed(id) {
+            return false;
+        }
+        match split_host_plugin(id) {
+            (plugin, Some(server)) => {
+                !self.host_is_removed(server)
+                    && self.host_plugins.runs(server, plugin) != Some(false)
+            }
+            (plugin, None) => {
+                !self.plugins_listed
+                    || !self.plugin_list_failed
+                        && self.plugins.iter().any(|listed| {
+                        listed.id == plugin
+                            && listed.enabled
+                            && listed.status == PluginStatus::Running
+                    })
+            }
+        }
+    }
+
+    /// Lets go of the held plugins that will not draw again.
+    pub(crate) fn drop_gone_plugins(&mut self) {
+        let gone: Vec<String> = self
+            .held_plugins
+            .iter()
+            .filter(|id| !self.plugin_expected(id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.held_plugins.remove(&id);
+            self.plugin_surfaces.retain(|panel| panel.plugin_id != id);
+            self.plugin_runtime_snapshots
+                .retain(|plugin| plugin.plugin_id != id);
+        }
+    }
+
+    /// Why a plugin shows nothing (upstream `resolvePluginSurfacePlaceholder`).
+    pub(crate) fn plugin_placeholder(&self, plugin_id: &str) -> PluginPlaceholder {
+        if self.plugin_approval(plugin_id) == Some(false) {
+            return PluginPlaceholder::Blocked;
+        }
+        if self.live_mode {
+            match self.connection {
+                ConnectionStatus::Disconnected { .. } => return PluginPlaceholder::Offline,
+                ConnectionStatus::Connecting { .. } => return PluginPlaceholder::Loading,
+                ConnectionStatus::Connected { .. } => {}
+            }
+            let (_, server) = split_host_plugin(plugin_id);
+            if server.is_some_and(|id| self.host_is_away(id) || self.host_is_removed(id)) {
+                return PluginPlaceholder::Offline;
+            }
+            // Until then nobody is asked about the plugin either.
+            if !server.map_or(self.plugins_listed, |server| self.host_plugins.listed(server)) {
+                return PluginPlaceholder::Loading;
+            }
+        }
+        let settled = |plugin: &PluginRuntimeSnapshot| {
+            plugin.plugin_id == plugin_id
+                && !self.is_plugin_held(plugin_id)
+                && (plugin.started() || plugin.error.is_some())
+        };
+        if self.live_mode
+            && self.plugin_expected(plugin_id)
+            && !self.plugin_runtime_snapshots.iter().any(settled)
+        {
+            return PluginPlaceholder::Loading;
+        }
+        PluginPlaceholder::Unavailable
+    }
+
     pub(crate) fn clear_plugin_snapshots(&mut self) {
+        self.held_plugins.clear();
         self.plugin_compact.set(false);
         self.close_plugin_pill();
         self.plugin_pills.reset();
@@ -4058,6 +4218,7 @@ impl State {
         let of_hosts: BTreeMap<_, _> = self
             .host_plugins
             .hosts()
+            .chain(self.held_plugins.iter().filter_map(|id| split_host_plugin(id).1))
             .map(|id| (id.to_owned(), self.prefs.approved_plugin_ids(id)))
             .collect();
         let allowed = |id: &String| {
@@ -4086,6 +4247,12 @@ impl State {
         if had_plugin && !self.explorer_panels.contains_key(&self.selected_workspace) {
             self.ensure_explorer_root();
         }
+        // The tab of one that is blocked says so, and offers to allow it.
+        let blocked = |id: &String| {
+            let (plugin, host) = split_host_plugin(id);
+            let host = host.unwrap_or(&server_id);
+            self.prefs.plugin_approval(host, plugin) == Some(false)
+        };
         let mut changed = false;
         let mut removed_panes = Vec::new();
         for (workspace, layout) in self.workspace_tabs.iter_mut() {
@@ -4094,7 +4261,7 @@ impl State {
                 pane.slots.retain(|tab| {
                     !matches!(tab,
                         WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {plugin_id, ..})
-                        if !allowed(plugin_id)
+                        if !allowed(plugin_id) && !blocked(plugin_id)
                     )
                 });
                 changed |= previous != pane.slots.len();
@@ -4124,7 +4291,8 @@ impl State {
     }
 
     fn update_plugin_approval(&mut self, plugin_id: &str, decision: Option<bool>) {
-        let Some(server_id) = host_id(self).map(str::to_owned) else {
+        let (plugin_id, server_id) = split_host_plugin(plugin_id);
+        let Some(server_id) = server_id.or_else(|| host_id(self)).map(str::to_owned) else {
             return;
         };
         self.prefs
@@ -4273,6 +4441,7 @@ impl State {
         }
         self.plugins = plugins;
         self.plugins_listed = true;
+        self.plugin_list_failed = false;
         // The page of another host's plugin does not depend on this list.
         let remote_page = self.managed_host.is_some() && self.plugin_page;
         let selection_valid = remote_page
@@ -4310,6 +4479,7 @@ impl State {
                 self.plugin_approval_completed = 0;
             }
         }
+        self.drop_gone_plugins();
         crate::plugin_themes::reconcile(self, true);
         self.reconcile_plugin_approvals();
         if self
@@ -4477,12 +4647,30 @@ impl State {
             if host_id(self).is_some() {
                 snapshots.retain(|plugin| self.plugin_snapshot_visible(plugin));
             }
+            let of_host = |id: &str| split_host_plugin(id).1 == host;
+            let returned: Vec<String> = self
+                .held_plugins
+                .iter()
+                .filter(|id| of_host(id))
+                .filter(
+                    |id| match snapshots.iter().find(|plugin| &plugin.plugin_id == *id) {
+                        Some(plugin) => plugin.started() || plugin.error.is_some(),
+                        None => !self.plugin_expected(id),
+                    },
+                )
+                .cloned()
+                .collect();
+            for id in &returned {
+                self.held_plugins.remove(id);
+            }
+            snapshots.retain(|plugin| !self.held_plugins.contains(&plugin.plugin_id));
             let previous = self.explorer_tab();
             if host.is_none() {
                 self.plugin_runtime_details
                     .retain(|id, _| snapshots.iter().any(|plugin| &plugin.plugin_id == id));
             }
-            let others = |id: &str| split_host_plugin(id).1 != host;
+            let held = &self.held_plugins;
+            let others = |id: &str| split_host_plugin(id).1 != host || held.contains(id);
             // Settings lists all non-settings panels. Keep navigation surfaces separate.
             self.plugin_surfaces
                 .retain(|panel| others(&panel.plugin_id));
@@ -4511,6 +4699,11 @@ impl State {
             crate::plugin_view::sync_plugin_text_inputs(
                 &self.plugin_runtime_snapshots,
                 &self.plugin_surfaces,
+                &self.held_plugins,
+                match &self.page {
+                    Page::PluginScreen(route) => Some(route),
+                    _ => None,
+                },
                 &mut self.plugin_text_inputs,
             );
             self.flush_pending_plugin_text_inputs();
@@ -6347,6 +6540,13 @@ impl State {
         {
             return MOCK_COUNTER_PANEL_TITLE.to_owned();
         }
+        if self.plugin_approval(plugin_id) == Some(false) {
+            return tr(
+                self.settings.lang(),
+                "このデバイスでブロックされています",
+            )
+            .to_owned();
+        }
         self.plugin_panel(plugin_id, panel_id, agent_id, "workspace")
             .map(PluginWorkspacePanelSnapshot::tab_title)
             .unwrap_or_else(|| crate::command_center::plugin_name(self, plugin_id).to_owned())
@@ -8115,6 +8315,10 @@ pub(crate) fn dispatch_plugin_ui_event_with_payload(
         });
         return false;
     }
+    // Its handlers went away with the connection, and the ids start over.
+    if state.held_plugins.contains(plugin_id) {
+        return false;
+    }
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
             .send(BridgeCommand::DispatchPluginUiEvent {
@@ -8163,6 +8367,10 @@ pub(crate) fn press_plugin_composer_pill(
             )
             .to_owned(),
         });
+        return;
+    }
+    // It has yet to start again.
+    if state.held_plugins.contains(plugin_id) {
         return;
     }
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
@@ -9461,7 +9669,17 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     }
     state.publish_unsaved();
     state.sync_composer_owner();
-    if matches!(tab, WorkspaceTab::PluginPanel { .. }) {
+    if let WorkspaceTab::PluginPanel {
+        plugin_id,
+        panel_id,
+        agent_id,
+    } = tab
+    {
+        let target = PluginPanelTarget {
+            panel_id: panel_id.clone(),
+            agent_id: agent_id.clone(),
+        };
+        crate::plugin_view::forget_text_inputs(state, plugin_id, &target, "workspace");
         state.notify_plugin_workspace();
     }
     if let WorkspaceTab::Browser { browser_id } = tab {

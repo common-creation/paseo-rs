@@ -620,6 +620,7 @@ impl State {
         if let Some(tabs) = self.explorer_agent_tabs.get_mut(&self.selected_workspace) {
             tabs.remove(tab);
         }
+        crate::plugin_view::forget_text_inputs(self, &tab.0, &tab.1, "explorer");
         if self.explorer_panels.get(&self.selected_workspace) == Some(tab) {
             self.select_explorer_tab(ExplorerTab::Files);
         } else {
