@@ -249,7 +249,10 @@ pub(super) async fn read_history(
         ProviderKind::Pi | ProviderKind::Omp => {
             handle.native_id().unwrap_or(&handle.session_id).to_owned()
         }
-        ProviderKind::GenericAcp | ProviderKind::Antigravity | ProviderKind::Muse => {
+        ProviderKind::GenericAcp
+        | ProviderKind::Antigravity
+        | ProviderKind::MistralVibe
+        | ProviderKind::Muse => {
             bare_session_id(handle.session_id.clone())
         }
         _ => handle.session_id.clone(),

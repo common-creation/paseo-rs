@@ -30,6 +30,33 @@ const CLAUDE_DESCRIPTION: &str =
     "Anthropic's multi-tool assistant with MCP support, streaming, and deep reasoning";
 const CLAUDE_DOCS_URL: &str = "https://paseo.sh/docs/supported-providers/claude-code";
 
+/// Why an installed provider cannot run, for the ones that can tell. Upstream shows the first
+/// line of the reason.
+async fn check_provider(provider: &ResolvedProviderConfig) -> Result<(), String> {
+    if provider.kind != ProviderKind::MistralVibe {
+        return Ok(());
+    }
+    let checked = paseo_agent::providers::check_vibe(provider).await;
+    checked.map_err(|error| {
+        let line = error.lines().map(str::trim).find(|line| !line.is_empty());
+        line.unwrap_or(&error).to_owned()
+    })
+}
+
+/// The availability of an enabled provider other than Claude.
+async fn cli_availability(provider: &ResolvedProviderConfig) -> (bool, OptionalNullable<String>) {
+    let installed = provider
+        .program()
+        .is_some_and(|program| locate_executable(Path::new(program), &provider.env).is_ok());
+    if !installed {
+        return (false, OptionalNullable::Null);
+    }
+    match check_provider(provider).await {
+        Ok(()) => (true, OptionalNullable::Null),
+        Err(error) => (false, OptionalNullable::Value(error)),
+    }
+}
+
 fn unsupported_provider(provider: &str) -> String {
     format!("Provider '{provider}' is not supported by paseo-rs")
 }
@@ -669,6 +696,12 @@ impl CatalogTarget {
             return entry;
         };
 
+        if let Err(error) = check_provider(resolved).await {
+            entry.status = ProviderStatus::Error;
+            entry.error = Some(error);
+            return entry;
+        }
+
         let cwd_path = self.cwd.as_deref().map(Path::new);
         let discover = async {
             tokio::time::timeout(
@@ -684,8 +717,13 @@ impl CatalogTarget {
             })
         };
         let listed = if paseo_agent::providers::lists_models_on_demand(resolved.kind) {
+            // What Vibe listed as a provider that the user set up says less about its modes.
+            let schema = match resolved.kind {
+                ProviderKind::MistralVibe => "acp:mistral-vibe/1",
+                _ => "acp:global/1",
+            };
             let key = serde_json::json!([
-                "acp:global/1",
+                schema,
                 executable,
                 resolved.args(),
                 resolved.env,
@@ -871,13 +909,11 @@ impl AgentService {
                     error,
                 });
             } else {
-                let available = resolved
-                    .program()
-                    .is_some_and(|prog| locate_executable(Path::new(prog), &resolved.env).is_ok());
+                let (available, error) = cli_availability(&resolved).await;
                 out.push(paseo_protocol::DaemonStatusProvider {
                     provider: resolved.id,
                     available,
-                    error: OptionalNullable::Null,
+                    error,
                 });
             }
         }
@@ -1067,14 +1103,15 @@ impl AgentService {
                 if resolved.kind == ProviderKind::Claude && resolved.id == "claude" {
                     providers.push(self.inner.availability.get(&self.inner).await);
                 } else {
-                    let available = resolved.enabled
-                        && resolved.program().is_some_and(|prog| {
-                            locate_executable(Path::new(prog), &resolved.env).is_ok()
-                        });
+                    let (available, error) = if resolved.enabled {
+                        cli_availability(&resolved).await
+                    } else {
+                        (false, OptionalNullable::Null)
+                    };
                     providers.push(ProviderAvailability {
                         provider: resolved.id,
                         available,
-                        error: OptionalNullable::Null,
+                        error,
                     });
                 }
             }

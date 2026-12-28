@@ -92,9 +92,10 @@ pub async fn list_importable_sessions(
 ) -> Result<Vec<ImportableSession>, String> {
     match provider.kind {
         ProviderKind::Codex => super::codex::import::list(provider, options).await,
-        ProviderKind::Copilot | ProviderKind::Antigravity | ProviderKind::GenericAcp => {
-            super::acp::import::list(provider, options).await
-        }
+        ProviderKind::Copilot
+        | ProviderKind::Antigravity
+        | ProviderKind::MistralVibe
+        | ProviderKind::GenericAcp => super::acp::import::list(provider, options).await,
         ProviderKind::OpenCode => super::opencode::import::list(provider, options).await,
         ProviderKind::Pi | ProviderKind::Omp => {
             let (provider, options) = (provider.clone(), options.clone());
@@ -114,9 +115,10 @@ pub async fn read_importable_session(
 ) -> Result<ImportedSession, String> {
     match provider.kind {
         ProviderKind::Codex => super::codex::import::read(provider, handle, cwd, images).await,
-        ProviderKind::Copilot | ProviderKind::Antigravity | ProviderKind::GenericAcp => {
-            super::acp::import::read(provider, handle, cwd).await
-        }
+        ProviderKind::Copilot
+        | ProviderKind::Antigravity
+        | ProviderKind::MistralVibe
+        | ProviderKind::GenericAcp => super::acp::import::read(provider, handle, cwd).await,
         ProviderKind::OpenCode => {
             super::opencode::import::read(provider, handle, cwd, images).await
         }
@@ -162,6 +164,7 @@ pub(super) fn acp_flavor(kind: ProviderKind) -> AcpFlavor {
     match kind {
         ProviderKind::Copilot => AcpFlavor::Copilot,
         ProviderKind::Antigravity => AcpFlavor::Antigravity,
+        ProviderKind::MistralVibe => AcpFlavor::MistralVibe,
         _ => AcpFlavor::Generic,
     }
 }

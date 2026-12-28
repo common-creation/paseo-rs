@@ -104,7 +104,7 @@ impl Fixture {
         let off = json!({"enabled": false});
         let config = json!({
             "agents": {"providers": {"codex": off, "copilot": off, "opencode": off, "pi": off,
-                "antigravity": off, "muse": off,
+                "antigravity": off, "mistral-vibe": off, "muse": off,
                 "second": {"extends": "claude", "label": "Second",
                     "command": [fake_claude.to_string_lossy()],
                     "env": {"PASEO_FAKE_CLAUDE_SCRIPT": "stream"}},

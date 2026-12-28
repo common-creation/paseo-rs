@@ -22,7 +22,8 @@ async fn start_with(home: &Path, command: Value, pi: Value) -> DaemonHandle {
     let config = json!({"agents":{"providers":{"claude":{
         "command":command,
         "env":{"CLAUDE_CONFIG_DIR":home,"PASEO_FAKE_CLAUDE_RECORD_DIR":home}
-    },"pi":pi,"codex":off,"copilot":off,"opencode":off,"antigravity":off}}});
+    },"pi":pi,"codex":off,"copilot":off,"opencode":off,"antigravity":off,
+        "mistral-vibe":off}}});
     fs::write(home.join("config.json"), config.to_string()).unwrap();
     rpc::start(home).await
 }
@@ -164,7 +165,7 @@ async fn legacy_features_fold_draft_values_and_availability_tracks_enablement() 
     assert!(available["fetchedAt"].is_string());
     assert!(available["error"].is_null());
     // Every default provider is listed; only Claude's availability is fixed here.
-    assert_eq!(available["providers"].as_array().unwrap().len(), 8);
+    assert_eq!(available["providers"].as_array().unwrap().len(), 9);
     assert_eq!(available["providers"][0]["provider"], "claude");
     assert_eq!(available["providers"][0]["available"], true);
     assert!(available["providers"][0]["error"].is_null());

@@ -9,6 +9,8 @@
 //! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
 //! inject a fake and never read real credentials or reach the network.
 
+pub(crate) mod builtin;
+mod mistral_vibe;
 pub(crate) mod plugin_sources;
 mod targets;
 
@@ -34,7 +36,7 @@ use self::targets::{TargetLogin, UsageTarget};
 use super::agent::{AgentService, ProviderUsageEnvironment};
 use super::events::EventSources;
 use crate::integrations::{
-    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, sha256_hex,
+    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, UsageHost, sha256_hex,
     suppresses_local_claude_auth,
 };
 use crate::router::{iso8601_utc_from_unix_ms, unix_time_ms};
@@ -367,6 +369,10 @@ impl UsageService {
 
     fn state(&self) -> std::sync::MutexGuard<'_, UsageState> {
         self.inner.state.lock().expect("usage state mutex poisoned")
+    }
+
+    fn host(&self) -> Option<Arc<dyn UsageHost>> {
+        self.inner.backend.usage_host()
     }
 
     /// Upstream `isEnabled`: `daemon.usage.enabled !== false`.

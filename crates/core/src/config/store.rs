@@ -527,6 +527,14 @@ mod tests {
         assert!(goose.command.is_none());
         assert_eq!(goose.label.as_deref(), Some("Goose"));
 
+        let vibe = r#"{"agents":{"providers":{"mistral-vibe":{"extends":"acp","label":"Vibe",
+            "description":"Old","command":["vibe-acp"],"env":{"A":"B"}}}}}"#;
+        let vibe = parse_persisted_config_str(vibe).expect("vibe config");
+        let vibe = vibe.agents.and_then(|agents| agents.providers).unwrap();
+        let vibe = &vibe["mistral-vibe"];
+        assert!(vibe.extends.is_none() && vibe.description.is_none() && vibe.command.is_none());
+        assert!(vibe.env.is_some());
+
         let hermes = providers.get("hermes").expect("hermes");
         assert!(hermes.extends.is_none());
         assert_eq!(

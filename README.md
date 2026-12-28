@@ -24,8 +24,8 @@ The wire protocol and the files in the home follow upstream Paseo. The CLI and t
 
 ### Agents
 
-- **Built-in providers:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Oh My Pi (off by default), Antigravity and Muse Code
-- **More providers:** fx, goose, Hermes and Hoplite, a catalog of other ACP agents such as Cursor, Gemini CLI and Mistral Vibe, custom commands, and providers from plugins
+- **Built-in providers:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Oh My Pi (off by default), Antigravity, Mistral Vibe and Muse Code
+- **More providers:** fx, goose, Hermes and Hoplite, a catalog of other ACP agents such as Cursor and Gemini CLI, custom commands, and providers from plugins
 - Model, effort, permission mode and provider options, also while an agent runs, and switching a running agent to another provider
 - Message queue, steering, interrupting, rewinding, forking, importing existing sessions, and resuming after a restart
 - Permission requests, questions, plans, subagents and usage meters

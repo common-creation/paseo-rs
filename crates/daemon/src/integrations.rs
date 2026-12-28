@@ -459,6 +459,104 @@ pub trait ClaudeUsageBackend: Send + Sync + 'static {
     /// `GET https://api.anthropic.com/api/oauth/<path>` with the login's
     /// bearer token. `Err` is a transport failure (no HTTP status).
     fn fetch(&self, path: &str, access_token: &str) -> Result<ClaudeHttpResponse, String>;
+
+    /// The machine that the other built-in usage sources read. They are off without one.
+    fn usage_host(&self) -> Option<Arc<dyn UsageHost>> {
+        None
+    }
+}
+
+/// What the built-in usage sources take from the machine. The calls block and run on the
+/// blocking pool.
+pub trait UsageHost: Send + Sync + 'static {
+    /// The environment that agents start with.
+    fn variables(&self) -> BTreeMap<String, String>;
+    fn home_dir(&self) -> Option<PathBuf>;
+    /// As in [`std::env::consts::OS`].
+    fn os(&self) -> &str;
+    fn now_ms(&self) -> i64;
+    /// The secret stored for `account` under `service`.
+    fn read_keyring(&self, service: &str, account: &str) -> Option<String>;
+    /// `GET <url>` without following redirects. The error may repeat a header.
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String>;
+}
+
+const USAGE_KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
+const USAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct SystemUsageHost;
+
+impl UsageHost for SystemUsageHost {
+    fn variables(&self) -> BTreeMap<String, String> {
+        paseo_agent::login_shell::launch_env(BTreeMap::new())
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        std::env::home_dir()
+    }
+
+    fn os(&self) -> &str {
+        std::env::consts::OS
+    }
+
+    fn now_ms(&self) -> i64 {
+        crate::router::unix_time_ms()
+    }
+
+    fn read_keyring(&self, service: &str, account: &str) -> Option<String> {
+        // The full path keeps a `security` elsewhere on the path from the question.
+        let (program, args) = if cfg!(target_os = "macos") {
+            let args = ["find-generic-password", "-s", service, "-a", account, "-w"];
+            ("/usr/bin/security", args)
+        } else if cfg!(target_os = "linux") {
+            let args = ["lookup", "service", service, "username", account];
+            (
+                "secret-tool",
+                [args[0], args[1], args[2], args[3], args[4], ""],
+            )
+        } else {
+            return None;
+        };
+        let args = args
+            .iter()
+            .filter(|arg| !arg.is_empty())
+            .collect::<Vec<_>>();
+        let program = Path::new(program);
+        let root = Path::new("/");
+        let output = run_bounded(program, &args, root, &[], None, USAGE_KEYRING_TIMEOUT).ok()?;
+        let secret = output.stdout.trim();
+        (output.success && !secret.is_empty()).then(|| secret.to_owned())
+    }
+
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String> {
+        let mut config = String::new();
+        for (name, value) in headers {
+            let quoted = value.replace('\\', "\\\\").replace('"', "\\\"");
+            if value.chars().any(char::is_control) {
+                return Err(format!("The {name} header has an unexpected shape"));
+            }
+            config.push_str(&format!("header = \"{name}: {quoted}\"\n"));
+        }
+        curl_get(url, &config, USAGE_HTTP_TIMEOUT)
+    }
+}
+
+/// `GET <url>` with `config`, whose headers travel on stdin (`--config -`), never in argv.
+fn curl_get(url: &str, config: &str, timeout: Duration) -> Result<ClaudeHttpResponse, String> {
+    let max_time = timeout.as_secs().to_string();
+    let output = run_bounded(
+        Path::new("curl"),
+        &claude_usage_curl_args(url, &max_time),
+        Path::new("/"),
+        &[],
+        Some(config.as_bytes()),
+        timeout + Duration::from_secs(5),
+    )
+    .map_err(|error| error.to_string())?;
+    if !output.success {
+        return Err(output.stderr.trim().to_owned());
+    }
+    parse_http_response(&output.stdout).ok_or_else(|| "The request got no HTTP response".to_owned())
 }
 
 /// The production backend: the macOS Keychain item `Claude Code-credentials`
@@ -499,30 +597,16 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
         {
             return Err("Claude access token has an unexpected shape".to_owned());
         }
-        // The header travels on stdin (`--config -`), never in argv.
         let config = format!(
             "header = \"Authorization: Bearer {access_token}\"\nheader = \"Accept: application/json\"\nheader = \"anthropic-beta: {CLAUDE_OAUTH_BETA}\"\n"
         );
         let url = format!("https://api.anthropic.com/api/oauth/{path}");
-        let max_time = CLAUDE_OAUTH_TIMEOUT.as_secs().to_string();
-        let args = claude_usage_curl_args(&url, &max_time);
-        let output = run_bounded(
-            Path::new("curl"),
-            &args,
-            Path::new("/"),
-            &[],
-            Some(config.as_bytes()),
-            CLAUDE_OAUTH_TIMEOUT + Duration::from_secs(5),
-        )
-        .map_err(|error| format!("Claude usage request failed: {error}"))?;
-        if !output.success {
-            return Err(format!(
-                "Claude usage request failed: {}",
-                output.stderr.trim()
-            ));
-        }
-        parse_http_response(&output.stdout)
-            .ok_or_else(|| "Claude usage request returned no HTTP response".to_owned())
+        curl_get(&url, &config, CLAUDE_OAUTH_TIMEOUT)
+            .map_err(|error| format!("Claude usage request failed: {error}"))
+    }
+
+    fn usage_host(&self) -> Option<Arc<dyn UsageHost>> {
+        Some(Arc::new(SystemUsageHost))
     }
 }
 

@@ -1060,7 +1060,8 @@ impl AgentService {
             | ProviderKind::Codex
             | ProviderKind::OpenCode
             | ProviderKind::Pi
-            | ProviderKind::Omp => resolved.kind.as_str(),
+            | ProviderKind::Omp
+            | ProviderKind::MistralVibe => resolved.kind.as_str(),
             ProviderKind::GenericAcp if base == "cursor" => "cursor",
             ProviderKind::Copilot
             | ProviderKind::Antigravity
@@ -7082,8 +7083,12 @@ async fn all_providers(
                 service && paseo_agent::providers::opencode_service_fits(&provider.env);
         }
         // Upstream has these only as plugins, which therefore replace the daemon's own.
-        let replaceable =
-            |kind: ProviderKind| matches!(kind, ProviderKind::Antigravity | ProviderKind::Muse);
+        let replaceable = |kind: ProviderKind| {
+            matches!(
+                kind,
+                ProviderKind::Antigravity | ProviderKind::MistralVibe | ProviderKind::Muse
+            )
+        };
         let is_builtin = |id: &str| {
             let mut known = registry.iter().filter(|known| known.id == id);
             known.any(|known| known.source == "builtin" && !replaceable(known.kind))
@@ -7531,7 +7536,10 @@ async fn launch_non_claude(
         mcp_servers,
         resume_session_id: match provider.kind {
             // A removed plugin leaves its agents to the daemon's own client.
-            ProviderKind::GenericAcp | ProviderKind::Antigravity | ProviderKind::Muse => {
+            ProviderKind::GenericAcp
+            | ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
+            | ProviderKind::Muse => {
                 resume_session_id.map(paseo_agent::providers::bare_session_id)
             }
             _ => resume_session_id,

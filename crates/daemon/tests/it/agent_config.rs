@@ -833,6 +833,7 @@ async fn provider_catalogue_lists_claude_models_modes_and_controls() {
             "pi",
             "omp",
             "antigravity",
+            "mistral-vibe",
             "muse"
         ],
         "{snapshot}"

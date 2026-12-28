@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use paseo_agent::ClaudeCliLocator;
-use paseo_agent::providers::{ProviderKind, locate_executable};
+use paseo_agent::providers::{ProviderKind, locate_executable, vibe_version};
 use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_plugin_runtime::PluginProviderInstallationMetadata;
@@ -116,6 +116,7 @@ impl CliDef {
                 checks: true,
             },
             ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
             | ProviderKind::Muse
             | ProviderKind::GenericAcp
             | ProviderKind::Plugin => {
@@ -937,6 +938,13 @@ impl ProviderInstallationService {
         let Some(cli) = CliDef::of(command.kind) else {
             let inspection = match command.locate() {
                 None => Inspection::NotInstalled,
+                Some(path) if command.kind == ProviderKind::MistralVibe => {
+                    let probe = vibe_version(&path, &command.args, &command.env);
+                    match probe.await {
+                        Ok(version) => Inspection::Installed { version },
+                        Err(message) => Inspection::Error { message },
+                    }
+                }
                 Some(path) => {
                     let probe = paseo_agent::providers::probe_cli_version(
                         &path,
@@ -950,7 +958,10 @@ impl ProviderInstallationService {
             };
             let resolved = agent.resolved_provider(provider).await?;
             return Ok(Some(ProviderInstallation {
-                install_url: resolved.and_then(|resolved| resolved.docs_url),
+                install_url: resolved.and_then(|resolved| match resolved.kind {
+                    ProviderKind::MistralVibe => resolved.install_url,
+                    _ => resolved.docs_url,
+                }),
                 update_url: None,
                 can_update: Some(false),
                 inspection: Some(inspection),

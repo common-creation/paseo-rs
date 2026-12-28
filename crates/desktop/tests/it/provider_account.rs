@@ -102,6 +102,7 @@ fn a_provider_signs_in_and_disconnects_in_its_settings() {
         "opencode",
         "pi",
         "antigravity",
+        "mistral-vibe",
     ]
     .map(|id| (id.to_owned(), json!({"enabled": false})));
     let providers: serde_json::Map<_, _> = off.into_iter().collect();

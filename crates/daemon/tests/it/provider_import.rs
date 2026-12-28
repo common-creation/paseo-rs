@@ -101,7 +101,7 @@ fn setup() -> (TempDir, PathBuf) {
     fs::write(
         root.join("config.json"),
         json!({"agents":{"providers":{
-            "claude":off,"copilot":off,"opencode":off,"antigravity":off,"muse":off,
+            "claude":off,"copilot":off,"opencode":off,"antigravity":off,"mistral-vibe":off,"muse":off,
             "codex":{"command":[codex],"label":"Offline Codex","env":{"CODEX_FAKE_HOME":root}},
             "pi":{"env":{"HOME":root.join("missing")}},
             "broken":{"extends":"codex","label":"Broken","command":[root.join("missing-codex")]},

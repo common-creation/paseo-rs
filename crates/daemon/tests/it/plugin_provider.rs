@@ -124,6 +124,7 @@ impl Fixture {
             "pi",
             "omp",
             "antigravity",
+            "mistral-vibe",
             "muse",
         ] {
             providers[id] = json!({"enabled": false});

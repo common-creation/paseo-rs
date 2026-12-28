@@ -365,17 +365,6 @@ pub(crate) const ACP_PROVIDER_CATALOG: &[AcpProviderCatalogEntry] = &[
         supports_mcp_servers: None,
     },
     AcpProviderCatalogEntry {
-        id: "mistral-vibe",
-        title: "Mistral Vibe",
-        description: "Mistral's open-source coding assistant",
-        version: "2.9.3",
-        install_link: "https://github.com/mistralai/mistral-vibe",
-        command: &["vibe-acp"],
-        bundled_host_feature: None,
-        env: &[],
-        supports_mcp_servers: None,
-    },
-    AcpProviderCatalogEntry {
         id: "nova",
         title: "Nova",
         description: "Nova by Compass AI - a fully-fledged software engineer at your command",
@@ -557,12 +546,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_39_entries_and_search_ranks_matches() {
-        assert_eq!(ACP_PROVIDER_CATALOG.len(), 39);
+    fn catalog_has_38_entries_and_search_ranks_matches() {
+        assert_eq!(ACP_PROVIDER_CATALOG.len(), 38);
         let results = search_catalog("gemini");
         assert_eq!(results[0].id, "gemini");
         assert!(!search_catalog("rust").is_empty());
-        assert_eq!(search_catalog("").len(), 39);
+        assert_eq!(search_catalog("").len(), 38);
     }
 
     #[test]

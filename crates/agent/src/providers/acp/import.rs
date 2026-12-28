@@ -94,7 +94,7 @@ impl Probe {
             .rpc
             .request("session/load", params, timeout)
             .await
-            .map_err(|error| format!("ACP session/load failed: {error}"))?;
+            .map_err(|error| request_error(self.flavor, "session/load", error))?;
         let mut conversation = Conversation {
             flavor: self.flavor,
             ..Conversation::default()
@@ -350,7 +350,7 @@ impl Conversation {
             .tools
             .remove(id)
             .unwrap_or_else(|| (self.rows.len(), json!({})));
-        merge_update(&mut merged, update);
+        merge_tool_call(self.flavor, &mut merged, update);
         let Some(item) = tool_item(self.flavor, &merged) else {
             return;
         };

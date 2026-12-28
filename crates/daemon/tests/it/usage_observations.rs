@@ -6,7 +6,8 @@ use crate::workspace_rpc::Client;
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonIntegrations,
-    integrations::OfflineCommitMessageGenerator, start_daemon_with_integrations,
+    integrations::{OfflineCommitMessageGenerator, UsageHost},
+    start_daemon_with_integrations,
 };
 use serde_json::{Value, json};
 use std::{
@@ -28,6 +29,8 @@ struct Backend {
     fetches: AtomicUsize,
     /// The account of Pi's login.
     pi: std::sync::Mutex<Option<&'static str>>,
+    /// The key in the environment that the built-in sources see.
+    mistral_key: Option<&'static str>,
     started: tokio::sync::Notify,
     gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -103,6 +106,46 @@ impl ClaudeUsageBackend for Backend {
             status: if failing { 500 } else { 200 },
             retry_after: None,
             body: body.to_string(),
+        })
+    }
+
+    fn usage_host(&self) -> Option<Arc<dyn UsageHost>> {
+        self.mistral_key
+            .map(|key| Arc::new(MistralHost(key)) as Arc<dyn UsageHost>)
+    }
+}
+
+struct MistralHost(&'static str);
+
+impl UsageHost for MistralHost {
+    fn variables(&self) -> BTreeMap<String, String> {
+        let variables = [("MISTRAL_API_KEY", self.0)];
+        variables.map(|(k, v)| (k.into(), v.into())).into()
+    }
+
+    fn home_dir(&self) -> Option<std::path::PathBuf> {
+        Some("/nonexistent".into())
+    }
+
+    fn os(&self) -> &str {
+        "test"
+    }
+
+    fn now_ms(&self) -> i64 {
+        0
+    }
+
+    fn read_keyring(&self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String> {
+        assert_eq!(url, "https://api.mistral.ai/v1/billing/budget");
+        assert_eq!(headers[0], ("Authorization", "Bearer test-key"));
+        Ok(ClaudeHttpResponse {
+            status: 200,
+            retry_after: None,
+            body: json!({"vibe_budget": {"usage_percentage": 42}}).to_string(),
         })
     }
 }
@@ -884,6 +927,34 @@ async fn exercise_codex_observation() {
     assert_eq!(report["balances"][0]["remaining"], 4.5);
     // The next list answers with the observation instead of fetching again.
     assert_eq!(list(&mut socket, json!({}), None).await, [changed]);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_vibe_login_is_reported_without_a_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let backend = Backend {
+        mistral_key: Some("test-key"),
+        ..Backend::default()
+    };
+    backend.scenario.store(5, Ordering::SeqCst);
+    let config = DaemonConfig {
+        paseo_home: home.path().into(),
+        listen: "0".into(),
+    };
+    let daemon = start_daemon_with_integrations(config, offline(home.path(), Arc::new(backend)))
+        .await
+        .unwrap();
+    let mut socket = connect(daemon.local_addr(), "vibe-usage").await;
+    let reports = timeout(Duration::from_secs(20), list(&mut socket, json!({}), None))
+        .await
+        .expect("Vibe usage timed out");
+    let [report] = &reports[..] else {
+        panic!("one report: {reports:?}");
+    };
+    assert!(report["id"].as_str().unwrap().starts_with("mistral-vibe:"));
+    assert_eq!(report["report"]["windows"][0]["usedPct"], 42.0);
+    assert!(report["icon"].as_str().unwrap().starts_with("<svg"));
     daemon.shutdown().await.unwrap();
 }
 

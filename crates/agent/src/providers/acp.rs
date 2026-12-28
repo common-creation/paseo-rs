@@ -1,5 +1,5 @@
 //! Agent Client Protocol (ACP) backend for Copilot, Antigravity, Generic ACP,
-//! and opt-in bundled ACP providers (fx, goose, hermes, hoplite).
+//! Mistral Vibe, and opt-in bundled ACP providers (fx, goose, hermes, hoplite).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -22,23 +22,27 @@ use crate::translator::ObservedUsageWindow;
 
 use super::common::{
     assistant_message, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    map_tool_detail, mode_changed, new_id, parse_mcp_tool_name, permission_event,
+    json_to_map, map_tool_detail, mode_changed, new_id, parse_mcp_tool_name, permission_event,
     permission_is_allow, reasoning_item, timeline_event, todo_item, tool_call_item, turn_canceled,
     turn_completed, turn_failed, turn_started, with_mcp,
 };
 use super::manifest::{
     ANTIGRAVITY_MODES, AUTO_ACCEPT, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID,
-    COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES, auto_accept,
+    COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES, VIBE_MODES, auto_accept,
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
-use super::stdio_rpc::{JsonRpcIncoming, JsonRpcProcess};
+use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{assistant_chunk, merge_update};
+use super::vibe;
 
 pub(super) mod import;
+mod tool_detail;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a new Vibe session gets to name its commands, which are listed only once.
+const INITIAL_COMMANDS_TIMEOUT: Duration = Duration::from_secs(1);
 
 const ANTIGRAVITY_BUILTIN_COMMANDS: &[&str] = &[
     "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
@@ -51,6 +55,7 @@ pub enum AcpFlavor {
     Generic,
     Copilot,
     Antigravity,
+    MistralVibe,
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +68,8 @@ struct AcpSharedState {
     process_state: ClaudeProcessState,
     session_id: Option<String>,
     current_mode_id: Option<String>,
-    commands: Vec<AgentSlashCommand>,
+    /// `None` until the agent names them.
+    commands: Option<Vec<AgentSlashCommand>>,
     pending_permissions: HashMap<String, PendingAcpPermission>,
     config_options: Vec<Value>,
     /// The whole reply of the turn.
@@ -177,7 +183,7 @@ impl AcpAgentSession {
                 }
                 Err(e) => {
                     rpc.close().await;
-                    return Err(format!("ACP {method} failed: {e}"));
+                    return Err(request_error(flavor, method, e));
                 }
             }
         } else {
@@ -188,7 +194,7 @@ impl AcpAgentSession {
                 Ok(res) => res,
                 Err(e) => {
                     rpc.close().await;
-                    return Err(format!("ACP session/new failed: {e}"));
+                    return Err(request_error(flavor, "session/new", e));
                 }
             }
         };
@@ -209,6 +215,7 @@ impl AcpAgentSession {
             .pointer("/modes/currentModeId")
             .and_then(Value::as_str)
             .map(str::to_owned)
+            .or_else(|| current_mode(&config_options))
             .or_else(|| spec.mode_id.clone())
             .or_else(|| {
                 if flavor == AcpFlavor::Antigravity {
@@ -218,6 +225,8 @@ impl AcpAgentSession {
                 }
             });
 
+        let modes = parse_acp_catalog(&spec.provider_id, flavor, &open_result).modes;
+
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(AcpSharedState {
             process_state: ClaudeProcessState::Ready {
@@ -225,7 +234,7 @@ impl AcpAgentSession {
             },
             session_id: Some(session_id.clone()),
             current_mode_id: initial_mode.clone(),
-            commands: Vec::new(),
+            commands: None,
             pending_permissions: HashMap::new(),
             config_options,
             assistant_text: String::new(),
@@ -233,7 +242,8 @@ impl AcpAgentSession {
             tool_calls: HashMap::new(),
             mcp_calls: HashMap::new(),
             mcp_servers: spec.mcp_servers.keys().cloned().collect(),
-            auto_accept: auto_accept(&spec.provider_options),
+            // Vibe has a mode for it, and agents from before that may still have the option.
+            auto_accept: flavor != AcpFlavor::MistralVibe && auto_accept(&spec.provider_options),
         }));
 
         let rpc_bg = rpc.clone();
@@ -315,7 +325,7 @@ impl AcpAgentSession {
         });
 
         let mut session = Self {
-            provider_id: spec.provider_id,
+            provider_id: spec.provider_id.clone(),
             flavor,
             rpc,
             shared,
@@ -328,22 +338,51 @@ impl AcpAgentSession {
             resumable: supports_load || supports_resume,
         };
 
+        if flavor == AcpFlavor::MistralVibe {
+            // Nothing else knows what the modes of a running agent allow.
+            let mode = initial_mode.clone();
+            let _ = session
+                .events_tx
+                .send(mode_changed(&spec.provider_id, mode, modes));
+
+            let deadline = tokio::time::Instant::now() + INITIAL_COMMANDS_TIMEOUT;
+            while !session.names_commands()
+                && matches!(session.process_state(), ClaudeProcessState::Ready { .. })
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
         // Apply initial model / mode / thinking selection when specified.
-        if let Some(mode_id) = spec.mode_id.as_deref() {
-            let _ = session.set_mode(mode_id).await;
-        }
-        if let Some(model) = spec.model.as_deref() {
-            let _ = session.set_model(Some(model)).await;
-        }
-        if let Some(thinking) = spec.thinking_option_id.as_deref() {
-            let _ = session.set_thinking(Some(thinking)).await;
+        let selected = session.select(&spec).await;
+        if let Err(error) = selected
+            && flavor == AcpFlavor::MistralVibe
+        {
+            let _ = session.close().await;
+            return Err(error.to_string());
         }
 
         Ok(session)
     }
 
+    /// Fails when the mode or the model was refused. The model may not have an old thinking level.
+    async fn select(&mut self, spec: &ProviderLaunchSpec) -> Result<(), ClaudeError> {
+        let mode = match spec.mode_id.as_deref() {
+            Some(mode_id) => self.set_mode(mode_id).await,
+            None => Ok(()),
+        };
+        let model = self.set_model(spec.model.as_deref()).await;
+        let _ = self.set_thinking(spec.thinking_option_id.as_deref()).await;
+        mode.and(model)
+    }
+
     pub fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+
+    pub(super) fn flavor(&self) -> AcpFlavor {
+        self.flavor
     }
 
     pub fn process_state(&self) -> ClaudeProcessState {
@@ -466,12 +505,9 @@ impl AcpAgentSession {
                     }
                 }
                 Err(err) => {
-                    let _ = tx.send(turn_failed(
-                        &provider,
-                        Some(turn_id_bg),
-                        err.message,
-                        err.code.map(|c| c.to_string()),
-                    ));
+                    let code = err.code.map(|c| c.to_string());
+                    let message = error_text(flavor, err);
+                    let _ = tx.send(turn_failed(&provider, Some(turn_id_bg), message, code));
                 }
             }
         }));
@@ -580,17 +616,26 @@ impl AcpAgentSession {
                     .await;
             }
         }
-        self.rpc
-            .request(
-                "session/set_mode",
-                json!({ "sessionId": session_id, "modeId": mode_id }),
-                CONTROL_TIMEOUT,
-            )
-            .await
-            .map_err(|e| ClaudeError::Unsupported {
-                feature: "set_mode",
-                reason: e.message,
-            })?;
+        let config_id = match self.flavor {
+            AcpFlavor::MistralVibe => self.config_id(&["mode"]),
+            _ => None,
+        };
+        if let Some(config_id) = config_id {
+            self.set_config_option(&session_id, &config_id, mode_id, "set_mode")
+                .await?;
+        } else {
+            self.rpc
+                .request(
+                    "session/set_mode",
+                    json!({ "sessionId": session_id, "modeId": mode_id }),
+                    CONTROL_TIMEOUT,
+                )
+                .await
+                .map_err(|e| ClaudeError::Unsupported {
+                    feature: "set_mode",
+                    reason: error_text(self.flavor, e),
+                })?;
+        }
         self.shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -604,7 +649,7 @@ impl AcpAgentSession {
     }
 
     pub fn apply_options(&mut self, patch: &BTreeMap<String, Value>) {
-        if patch.contains_key(AUTO_ACCEPT) {
+        if self.flavor != AcpFlavor::MistralVibe && patch.contains_key(AUTO_ACCEPT) {
             let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             state.auto_accept = auto_accept(patch);
         }
@@ -619,30 +664,9 @@ impl AcpAgentSession {
             actual: "missing session_id".to_owned(),
         })?;
         // Prefer session/set_config_option when a model config option exists.
-        let model_cfg_id = {
-            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.config_options
-                .iter()
-                .find(|o| o.get("category").and_then(Value::as_str) == Some("model"))
-                .and_then(|o| o.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
-        };
-        if let Some(config_id) = model_cfg_id {
-            self.rpc
-                .request(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": session_id,
-                        "configId": config_id,
-                        "value": model,
-                    }),
-                    CONTROL_TIMEOUT,
-                )
-                .await
-                .map_err(|e| ClaudeError::Unsupported {
-                    feature: "set_model",
-                    reason: e.message,
-                })?;
+        if let Some(config_id) = self.config_id(&["model"]) {
+            self.set_config_option(&session_id, &config_id, model, "set_model")
+                .await?;
         } else {
             self.rpc
                 .request(
@@ -656,7 +680,7 @@ impl AcpAgentSession {
                 .await
                 .map_err(|e| ClaudeError::Unsupported {
                     feature: "set_model",
-                    reason: e.message,
+                    reason: error_text(self.flavor, e),
                 })?;
         }
         Ok(())
@@ -670,37 +694,46 @@ impl AcpAgentSession {
             expected: "active ACP session",
             actual: "missing session_id".to_owned(),
         })?;
-        let thinking_cfg_id = {
-            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.config_options
-                .iter()
-                .find(|o| {
-                    matches!(
-                        o.get("category").and_then(Value::as_str),
-                        Some("thought_level" | "reasoning_effort")
-                    )
-                })
-                .and_then(|o| o.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
-        };
-        if let Some(config_id) = thinking_cfg_id {
-            self.rpc
-                .request(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": session_id,
-                        "configId": config_id,
-                        "value": thinking,
-                    }),
-                    CONTROL_TIMEOUT,
-                )
-                .await
-                .map_err(|e| ClaudeError::Unsupported {
-                    feature: "set_thinking",
-                    reason: e.message,
-                })?;
+        if let Some(config_id) = self.config_id(&["thought_level", "reasoning_effort"]) {
+            self.set_config_option(&session_id, &config_id, thinking, "set_thinking")
+                .await?;
         }
         Ok(())
+    }
+
+    fn config_id(&self, categories: &[&str]) -> Option<String> {
+        let state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let option = config_option(&state.config_options, categories)?;
+        option["id"].as_str().map(str::to_owned)
+    }
+
+    async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+        feature: &'static str,
+    ) -> Result<(), ClaudeError> {
+        let params = json!({"sessionId": session_id, "configId": config_id, "value": value});
+        let answer = self
+            .rpc
+            .request("session/set_config_option", params, CONTROL_TIMEOUT)
+            .await
+            .map_err(|e| ClaudeError::Unsupported {
+                feature,
+                reason: error_text(self.flavor, e),
+            })?;
+        // One option can change what the others offer.
+        if let Some(options) = answer["configOptions"].as_array() {
+            let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.config_options.clone_from(options);
+        }
+        Ok(())
+    }
+
+    fn names_commands(&self) -> bool {
+        let state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.commands.is_some()
     }
 
     pub fn list_commands(&self) -> Vec<AgentSlashCommand> {
@@ -709,6 +742,7 @@ impl AcpAgentSession {
             .unwrap_or_else(|e| e.into_inner())
             .commands
             .clone()
+            .unwrap_or_default()
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -764,7 +798,7 @@ pub async fn discover_acp_catalog(
     let result = async {
         rpc.request("initialize", initialize_params(), CATALOG_TIMEOUT)
             .await
-            .map_err(|e| e.message)?;
+            .map_err(|e| error_text(flavor, e))?;
 
         let session = rpc
             .request(
@@ -776,7 +810,7 @@ pub async fn discover_acp_catalog(
                 CATALOG_TIMEOUT,
             )
             .await
-            .map_err(|e| e.message)?;
+            .map_err(|e| error_text(flavor, e))?;
 
         Ok::<Value, String>(session)
     }
@@ -848,7 +882,7 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 is_default: (current == Some(id)).then_some(true),
-                metadata: None,
+                metadata: json_to_map(m["_meta"].clone()),
                 context_window_max_tokens: None,
                 thinking_options: thinking_options.clone(),
                 default_thinking_option_id: default_thinking_id.clone(),
@@ -870,12 +904,18 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
                 label: opt.label,
                 description: opt.description,
                 is_default,
-                metadata: None,
+                metadata: opt.metadata,
                 context_window_max_tokens: None,
                 thinking_options: thinking_options.clone(),
                 default_thinking_option_id: default_thinking_id.clone(),
                 legacy: None,
             });
+        }
+    }
+
+    if flavor == AcpFlavor::MistralVibe {
+        for model in &mut models {
+            vibe::apply_thinking_levels(model, default_thinking_id.as_deref());
         }
     }
 
@@ -917,7 +957,8 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
     let mut default_mode_id = session
         .pointer("/modes/currentModeId")
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| current_mode(&config_options));
 
     match flavor {
         AcpFlavor::Copilot => {
@@ -958,7 +999,7 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
             }
             default_mode_id = Some("full-access".to_owned());
         }
-        AcpFlavor::Generic => {}
+        AcpFlavor::MistralVibe | AcpFlavor::Generic => {}
     }
 
     ProviderCatalogData {
@@ -969,16 +1010,39 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
     }
 }
 
+fn config_option<'a>(options: &'a [Value], categories: &[&str]) -> Option<&'a Value> {
+    options.iter().find(|option| {
+        let category = option["category"].as_str();
+        category.is_some_and(|category| categories.contains(&category))
+    })
+}
+
+fn current_mode(options: &[Value]) -> Option<String> {
+    let mode = config_option(options, &["mode"])?;
+    mode["currentValue"].as_str().map(str::to_owned)
+}
+
 fn decorate_mode(
     flavor: AcpFlavor,
     id: &str,
     label: &str,
     description: Option<String>,
 ) -> AgentMode {
+    if flavor == AcpFlavor::MistralVibe {
+        let look = VIBE_MODES.iter().find(|(known, _, _)| *known == id);
+        return AgentMode {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            description,
+            icon: look.map(|(_, icon, _)| (*icon).to_owned()),
+            color_tier: look.map(|(_, _, tier)| (*tier).to_owned()),
+            is_unattended: (id == "auto-approve").then_some(true),
+        };
+    }
     let manifest = match flavor {
         AcpFlavor::Copilot => COPILOT_MODES.iter().find(|m| m.id == id),
         AcpFlavor::Antigravity => ANTIGRAVITY_MODES.iter().find(|m| m.id == id),
-        AcpFlavor::Generic => None,
+        AcpFlavor::MistralVibe | AcpFlavor::Generic => None,
     };
     AgentMode {
         id: id.to_owned(),
@@ -1011,7 +1075,7 @@ fn parse_select_options(value: Option<&Value>) -> Vec<AgentSelectOption> {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         is_default: None,
-                        metadata: None,
+                        metadata: json_to_map(sub["_meta"].clone()),
                     });
                 }
             }
@@ -1028,7 +1092,7 @@ fn parse_select_options(value: Option<&Value>) -> Vec<AgentSelectOption> {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 is_default: None,
-                metadata: None,
+                metadata: json_to_map(item["_meta"].clone()),
             });
         }
     }
@@ -1080,6 +1144,32 @@ fn initialize_params() -> Value {
     })
 }
 
+fn error_text(flavor: AcpFlavor, error: JsonRpcError) -> String {
+    match vibe::sign_in_message(&error) {
+        Some(message) if flavor == AcpFlavor::MistralVibe => message.to_owned(),
+        _ => error.message,
+    }
+}
+
+/// Why a session did not open.
+fn request_error(flavor: AcpFlavor, method: &str, error: JsonRpcError) -> String {
+    match vibe::sign_in_message(&error) {
+        Some(message) if flavor == AcpFlavor::MistralVibe => message.to_owned(),
+        _ => format!("ACP {method} failed: {error}"),
+    }
+}
+
+/// Adds an update, which carries only the fields that changed, to the call so far.
+fn merge_tool_call(flavor: AcpFlavor, call: &mut Value, update: &Value) {
+    if flavor != AcpFlavor::MistralVibe {
+        merge_update(call, update);
+        return;
+    }
+    let previous = call["content"].take();
+    merge_update(call, update);
+    vibe::join_shell_output(call, previous, update);
+}
+
 fn tool_item(flavor: AcpFlavor, update: &Value) -> Option<AgentTimelineItem> {
     let call_id = update["toolCallId"].as_str().unwrap_or("tool");
     if flavor == AcpFlavor::Antigravity && is_relayed_subagent_tool_call(call_id) {
@@ -1102,7 +1192,11 @@ fn tool_item(flavor: AcpFlavor, update: &Value) -> Option<AgentTimelineItem> {
         Value::Null => None,
         other => Some(other.to_string()),
     });
-    let detail = map_tool_detail(name, &input, output.as_deref());
+    let detail = if flavor == AcpFlavor::MistralVibe {
+        tool_detail::standard_detail(update)
+    } else {
+        map_tool_detail(name, &input, output.as_deref())
+    };
     let error = output.filter(|_| status == ToolCallStatus::Failed);
     Some(tool_call_item(
         call_id.to_owned(),
@@ -1240,7 +1334,7 @@ fn handle_session_update(
                     *call = json!({});
                     st.mcp_calls.remove(id);
                 }
-                merge_update(call, update);
+                merge_tool_call(flavor, call, update);
                 if let Some(mcp) = mcp_tool(flavor, update, call, &st.mcp_servers) {
                     st.mcp_calls.insert(id.to_owned(), mcp);
                 }
@@ -1263,12 +1357,15 @@ fn handle_session_update(
                 .iter()
                 .filter_map(|c| {
                     let name = c.get("name").and_then(Value::as_str)?;
-                    let kind = if flavor == AcpFlavor::Antigravity
-                        && !ANTIGRAVITY_BUILTIN_COMMANDS.contains(&name)
-                    {
-                        SlashCommandKind::Skill
-                    } else {
+                    let builtin = match flavor {
+                        AcpFlavor::Antigravity => ANTIGRAVITY_BUILTIN_COMMANDS.contains(&name),
+                        AcpFlavor::MistralVibe => vibe::BUILTIN_COMMANDS.contains(&name),
+                        _ => true,
+                    };
+                    let kind = if builtin {
                         SlashCommandKind::Command
+                    } else {
+                        SlashCommandKind::Skill
                     };
                     Some(AgentSlashCommand {
                         name: name.to_owned(),
@@ -1286,7 +1383,7 @@ fn handle_session_update(
                     })
                 })
                 .collect();
-            shared.lock().unwrap_or_else(|e| e.into_inner()).commands = parsed;
+            shared.lock().unwrap_or_else(|e| e.into_inner()).commands = Some(parsed);
         }
         "current_mode_update" => {
             if let Some(mode_id) = update.get("currentModeId").and_then(Value::as_str) {
@@ -1299,10 +1396,14 @@ fn handle_session_update(
         }
         "config_option_update" => {
             if let Some(opts) = update.get("configOptions").and_then(Value::as_array) {
-                shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .config_options = opts.clone();
+                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                state.config_options.clone_from(opts);
+                let mode = current_mode(opts).filter(|_| flavor == AcpFlavor::MistralVibe);
+                if mode.is_some() {
+                    state.current_mode_id.clone_from(&mode);
+                    let modes = parse_acp_catalog(provider, flavor, update).modes;
+                    let _ = tx.send(mode_changed(provider, mode, modes));
+                }
             }
         }
         _ => {}

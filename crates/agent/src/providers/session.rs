@@ -144,7 +144,10 @@ pub async fn list_session_commands(
 ) -> Result<Vec<AgentSlashCommand>, String> {
     let waits = matches!(
         spec.kind,
-        ProviderKind::GenericAcp | ProviderKind::Copilot | ProviderKind::Antigravity
+        ProviderKind::GenericAcp
+            | ProviderKind::Copilot
+            | ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
     );
     let mut session = ProviderSession::start_non_claude(spec).await?;
     let mut commands = session.list_commands();
@@ -204,6 +207,9 @@ impl ProviderSession {
             )),
             ProviderKind::Antigravity => Ok(Self::Acp(
                 AcpAgentSession::start(spec, AcpFlavor::Antigravity).await?,
+            )),
+            ProviderKind::MistralVibe => Ok(Self::Acp(
+                AcpAgentSession::start(spec, AcpFlavor::MistralVibe).await?,
             )),
             ProviderKind::GenericAcp => Ok(Self::Acp(
                 AcpAgentSession::start(spec, AcpFlavor::Generic).await?,
@@ -317,6 +323,7 @@ impl ProviderSession {
         match self {
             Self::Codex(_) => codex_option_controls(),
             Self::OpenCode(_) | Self::OpenCode2(_) => opencode_option_controls(),
+            Self::Acp(s) if s.flavor() == AcpFlavor::MistralVibe => Vec::new(),
             Self::Acp(_) => acp_option_controls(),
             _ => Vec::new(),
         }

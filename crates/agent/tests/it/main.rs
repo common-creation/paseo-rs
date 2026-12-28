@@ -22,3 +22,5 @@ mod providers;
 mod sdk_mcp;
 mod session_replay;
 mod structured_generation;
+#[cfg(unix)]
+mod vibe;

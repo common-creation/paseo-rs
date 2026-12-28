@@ -336,6 +336,7 @@ async fn a_person_is_led_from_the_login_to_a_first_trigger() {
         "pi",
         "omp",
         "antigravity",
+        "mistral-vibe",
         "muse",
     ] {
         providers[other] = json!({"enabled": false});

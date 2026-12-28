@@ -39,7 +39,10 @@ pub(super) async fn open(
     let capabilities = SessionCapabilities {
         tools: disabled.is_some() && record.internal != Some(true) && !refuses_mcp,
         disabled_tools: disabled.unwrap_or_default(),
-        append_system_prompt: !matches!(kind, ProviderKind::Copilot | ProviderKind::GenericAcp),
+        append_system_prompt: !matches!(
+            kind,
+            ProviderKind::Copilot | ProviderKind::MistralVibe | ProviderKind::GenericAcp
+        ),
         mcp_servers: kind != ProviderKind::Pi && !refuses_mcp,
     };
     mcp.plugin_tools.open(record, reason, capabilities).await

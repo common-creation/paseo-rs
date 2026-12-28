@@ -20,6 +20,7 @@ pub mod session;
 pub mod stdio_rpc;
 mod stream;
 mod turn_metrics;
+mod vibe;
 
 pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
 pub use codex::{
@@ -54,6 +55,7 @@ pub use plugin::{
     PluginInput, archive_plugin_session, bare_session_id, list_plugin_commands,
     list_plugin_sessions, read_plugin_session,
 };
+pub use vibe::{check_vibe, vibe_version};
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
     ProviderSession, StoredPrompt, is_launch_wrap_unsupported, launch_wrap_unsupported,
@@ -74,7 +76,10 @@ pub fn lists_models_by_workspace(kind: ProviderKind) -> bool {
 pub fn lists_models_on_demand(kind: ProviderKind) -> bool {
     matches!(
         kind,
-        ProviderKind::Copilot | ProviderKind::Antigravity | ProviderKind::GenericAcp
+        ProviderKind::Copilot
+            | ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
+            | ProviderKind::GenericAcp
     )
 }
 
@@ -95,32 +100,15 @@ pub async fn discover_provider_catalog(
         ProviderKind::Codex => {
             discover_codex_catalog(&provider.id, &provider.command, &provider.env).await
         }
-        ProviderKind::Copilot => {
+        kind @ (ProviderKind::Copilot
+        | ProviderKind::Antigravity
+        | ProviderKind::MistralVibe
+        | ProviderKind::GenericAcp) => {
             discover_acp_catalog(
                 &provider.id,
                 &provider.command,
                 &provider.env,
-                AcpFlavor::Copilot,
-                cwd,
-            )
-            .await
-        }
-        ProviderKind::Antigravity => {
-            discover_acp_catalog(
-                &provider.id,
-                &provider.command,
-                &provider.env,
-                AcpFlavor::Antigravity,
-                cwd,
-            )
-            .await
-        }
-        ProviderKind::GenericAcp => {
-            discover_acp_catalog(
-                &provider.id,
-                &provider.command,
-                &provider.env,
-                AcpFlavor::Generic,
+                import::acp_flavor(kind),
                 cwd,
             )
             .await

@@ -109,3 +109,11 @@ report entries) embeds `plugins/claude-usage-source/icon.svg` from upstream Pase
 (https://github.com/getpaseo/paseo), unchanged. Upstream Paseo is Copyright (c) 2025-present
 Mohamed Boudra and licensed under the Apache License, Version 2.0
 (https://www.apache.org/licenses/LICENSE-2.0). The Claude mark it draws belongs to Anthropic.
+
+## Paseo Mistral Vibe usage source icon
+
+The daemon (`crates/daemon/assets/mistral-vibe-icon.svg`, sent as the `icon` of its Mistral Vibe
+usage report entries) embeds `plugins/mistral-vibe-provider/icon.svg` from upstream Paseo
+(https://github.com/getpaseo/paseo), unchanged. Upstream Paseo is Copyright (c) 2025-present
+Mohamed Boudra and licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). The Mistral mark it draws belongs to Mistral AI.

@@ -2,7 +2,13 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
-const BUNDLED_FORMER_ACP_PROVIDERS: [&str; 2] = ["goose", "hermes"];
+/// The providers that came with Paseo after users could set them up themselves, and the command
+/// that those set up.
+const BUNDLED_FORMER_ACP_PROVIDERS: [(&str, &[&str]); 3] = [
+    ("goose", &["goose", "acp"]),
+    ("hermes", &["hermes", "acp"]),
+    ("mistral-vibe", &["vibe-acp"]),
+];
 
 /// Apply the two load/save boundary normalizations present in upstream:
 /// legacy speech credential folding and provider-command migration. The input
@@ -29,7 +35,7 @@ fn normalize_agent_providers(value: &Value) -> Value {
     };
     let mut raw_providers = object.clone();
 
-    for provider_id in BUNDLED_FORMER_ACP_PROVIDERS {
+    for (provider_id, default_command) in BUNDLED_FORMER_ACP_PROVIDERS {
         let Some(entry) = raw_providers
             .get(provider_id)
             .and_then(Value::as_object)
@@ -41,11 +47,7 @@ fn normalize_agent_providers(value: &Value) -> Value {
             continue;
         }
         let uses_default_command = match entry.get("command") {
-            Some(Value::Array(argv)) => {
-                argv.len() == 2
-                    && argv[0] == Value::String(provider_id.to_owned())
-                    && argv[1] == Value::String("acp".to_owned())
-            }
+            Some(Value::Array(argv)) => argv.iter().eq(default_command.iter()),
             _ => false,
         };
         let command = entry.get("command").cloned();

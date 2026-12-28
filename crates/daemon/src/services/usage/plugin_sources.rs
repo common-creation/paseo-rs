@@ -1,4 +1,4 @@
-//! `usage.list_reports` for the usage sources plugins register.
+//! `usage.list_reports` for the usage sources plugins register and the ones in [`super::builtin`].
 //!
 //! Ported from upstream `plugins/usage-sources/index.ts` (`UsageSourceRegistry`): discovery
 //! per scope, one report per account with its logins as fallbacks, and the fetch cache with
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::builtin::{self, BuiltinSource};
 use super::targets::{MAX_WAIT, TARGET_TTL_MS, TargetReport, TargetReports, UsageTarget};
 use super::{
     ERROR_RETRY_MS, SOURCE_ID, TRANSIENT_BACKOFF_GRACE_MS, UsageService, error_report, iso,
@@ -43,13 +44,15 @@ const FETCH_DEADLINE: Duration = Duration::from_secs(20);
 /// Upstream `discoveryTtlMs` as the daemon configures it.
 const DISCOVERY_TTL_MS: i64 = 60_000;
 
-/// A usage source of one running plugin process.
+/// A usage source of one running plugin process, or one that comes with the daemon.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PluginUsageSource {
     pub(crate) plugin_id: String,
     /// Changes when the plugin restarts, which drops what its former process reported.
     pub(crate) instance: u64,
     pub(crate) metadata: PluginUsageSourceMetadata,
+    /// Answers in place of a plugin.
+    pub(crate) builtin: Option<BuiltinSource>,
 }
 
 impl PluginUsageSource {
@@ -68,6 +71,11 @@ impl PluginUsageSource {
             .filter(|ttl| *ttl > 0)
             .unwrap_or(DEFAULT_TTL_MS)
     }
+}
+
+enum SourceCall {
+    Discover(Value),
+    Fetch(Value),
 }
 
 /// Upstream `DiscoveredAccountSchema`.
@@ -1210,7 +1218,10 @@ impl PluginUsageService {
 
     fn sources(&self) -> Vec<Arc<PluginUsageSource>> {
         let mut sources: Vec<Arc<PluginUsageSource>> = Vec::new();
-        for source in self.inner.plugins.usage_sources() {
+        // A plugin replaces the daemon's own source of the same account.
+        let builtin = self.inner.usage.host().map(|_| builtin::sources());
+        let plugins = self.inner.plugins.usage_sources().into_iter();
+        for source in plugins.chain(builtin.into_iter().flatten()) {
             // Report ids start with the source id, so the first plugin to claim one keeps it.
             if source.id() != SOURCE_ID && sources.iter().all(|known| known.id() != source.id()) {
                 sources.push(Arc::new(source));
@@ -1449,13 +1460,12 @@ impl PluginUsageService {
             return pending.clone();
         }
         let epoch = state.epoch(source.id());
-        let (plugin_id, source_id) = (source.plugin_id.clone(), source.id().to_owned());
+        let source_id = source.id().to_owned();
         let service = self.clone();
         let task = {
-            let (plugins, scope) = (Arc::clone(&self.inner.plugins), scope.clone());
-            let source_id = source_id.clone();
+            let (service, source, scope) = (self.clone(), source.clone(), scope.clone());
             tokio::spawn(async move {
-                let accounts = plugins.usage_discover(&plugin_id, &source_id, scope);
+                let accounts = service.ask(&source, SourceCall::Discover(scope));
                 accounts.await.and_then(parse_accounts)
             })
         };
@@ -1482,6 +1492,23 @@ impl PluginUsageService {
         tokio::spawn(request.clone());
         state.discovering.insert(key, request.clone());
         request
+    }
+
+    /// Asks the plugin of the source, or the daemon's own one.
+    async fn ask(&self, source: &PluginUsageSource, call: SourceCall) -> Result<Value, String> {
+        let Some(builtin) = source.builtin else {
+            let (plugins, id) = (&self.inner.plugins, &source.plugin_id);
+            return match call {
+                SourceCall::Discover(scope) => plugins.usage_discover(id, source.id(), scope).await,
+                SourceCall::Fetch(input) => plugins.usage_fetch(id, source.id(), input).await,
+            };
+        };
+        let host = self.inner.usage.host();
+        let host = host.ok_or("This host has no usage to read")?;
+        match call {
+            SourceCall::Discover(scope) => builtin.discover(host, scope).await,
+            SourceCall::Fetch(input) => builtin.fetch(host, input).await,
+        }
     }
 
     async fn fetch_all(
@@ -1661,10 +1688,7 @@ impl PluginUsageService {
     }
 
     async fn fetch_login(&self, source: &PluginUsageSource, login: &Login) -> UsageEntryReport {
-        let fetch =
-            self.inner
-                .plugins
-                .usage_fetch(&source.plugin_id, source.id(), login.input.clone());
+        let fetch = self.ask(source, SourceCall::Fetch(login.input.clone()));
         match tokio::time::timeout(FETCH_DEADLINE, fetch).await {
             Err(_) => error_report("Usage fetch timed out".into()),
             Ok(result) => result
@@ -1712,6 +1736,7 @@ mod tests {
     fn known(refresh: Option<&str>, inputs: &[Value]) -> KnownReport {
         let mut known = KnownReport {
             source: Arc::new(PluginUsageSource {
+                builtin: None,
                 plugin_id: "acme".into(),
                 instance: 1,
                 metadata: PluginUsageSourceMetadata {
