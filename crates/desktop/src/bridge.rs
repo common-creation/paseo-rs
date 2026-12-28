@@ -1012,6 +1012,17 @@ pub enum BridgeCommand {
         server_id: String,
         provider: String,
     },
+    FetchProviderReport {
+        server_id: String,
+        provider: String,
+        request_id: String,
+    },
+    /// Writes the command that resumes a session outside Paseo, with its provider's settings.
+    ResumeCommand {
+        server_id: String,
+        provider: String,
+        session_id: String,
+    },
     PatchHostProviders {
         server_id: String,
         patch: paseo_protocol::MutableDaemonConfigPatch,
@@ -1705,6 +1716,8 @@ impl std::fmt::Debug for BridgeCommand {
                 formatter.write_str("FetchHostProviderControls")
             }
             Self::RefreshHostProvider { .. } => formatter.write_str("RefreshHostProvider"),
+            Self::FetchProviderReport { .. } => formatter.write_str("FetchProviderReport"),
+            Self::ResumeCommand { .. } => formatter.write_str("ResumeCommand"),
             Self::AddConnectedHost { .. } => formatter.write_str("AddConnectedHost"),
             Self::UpdateConnectedHost { .. } => formatter.write_str("UpdateConnectedHost"),
             Self::RemoveConnectedHost { .. } => formatter.write_str("RemoveConnectedHost"),
@@ -3279,6 +3292,11 @@ pub enum BridgeEvent {
         entries: Result<Vec<crate::state::HostProviderView>, String>,
         config: Result<serde_json::Value, String>,
     },
+    ProviderReport {
+        request_id: String,
+        text: String,
+    },
+    ResumeCommand(Option<String>),
     ConnectedHosts {
         server_id: String,
         result: Result<paseo_protocol::HostDirectory, String>,
@@ -6857,6 +6875,8 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchHostProviders { .. }
                 | BridgeCommand::FetchHostProviderControls { .. }
                 | BridgeCommand::RefreshHostProvider { .. }
+                | BridgeCommand::FetchProviderReport { .. }
+                | BridgeCommand::ResumeCommand { .. }
                 | BridgeCommand::AddConnectedHost { .. }
                 | BridgeCommand::UpdateConnectedHost { .. }
                 | BridgeCommand::RemoveConnectedHost { .. }
@@ -7021,6 +7041,21 @@ fn drain_disconnected_commands(
                         entries: Err(message.clone()),
                         config: Err(message),
                     },
+                    BridgeCommand::FetchProviderReport { request_id, .. } => {
+                        BridgeEvent::ProviderReport {
+                            request_id,
+                            text: message,
+                        }
+                    }
+                    BridgeCommand::ResumeCommand {
+                        provider,
+                        session_id,
+                        ..
+                    } => BridgeEvent::ResumeCommand(crate::tab_menu::resume_command(
+                        &provider,
+                        &session_id,
+                        &Value::Null,
+                    )),
                     BridgeCommand::RefreshHostProvider { server_id, .. }
                     | BridgeCommand::PatchHostProviders { server_id, .. } => {
                         BridgeEvent::HostProviderChange {
@@ -7775,6 +7810,36 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 config,
             }
         }
+        BridgeCommand::FetchProviderReport {
+            server_id,
+            provider,
+            request_id,
+        } => {
+            let text = provider_report(connector, &server_id, &provider)
+                .await
+                .unwrap_or_else(|error| error);
+            BridgeEvent::ProviderReport { request_id, text }
+        }
+        BridgeCommand::ResumeCommand {
+            server_id,
+            provider,
+            session_id,
+        } => {
+            // Upstream also writes the plain command while it has no config.
+            let providers = match host_client(connector, &server_id).await {
+                Ok(mut client) => {
+                    let config = client.get_daemon_config().await;
+                    client.completed();
+                    config.map(provider_config).unwrap_or_default()
+                }
+                Err(_) => Value::Null,
+            };
+            BridgeEvent::ResumeCommand(crate::tab_menu::resume_command(
+                &provider,
+                &session_id,
+                &providers,
+            ))
+        }
         BridgeCommand::PatchHostProviders { server_id, patch } => {
             let removed = patch.extra.contains_key("removeProviders");
             let result = async {
@@ -7832,6 +7897,28 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
     }
 }
 
+/// The daemon runs the provider for this, for up to two minutes, and then lists its models again.
+const PROVIDER_REPORT_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn provider_report(
+    connector: &ComposerConnector,
+    server_id: &str,
+    provider: &str,
+) -> Result<String, String> {
+    let id = new_request_id();
+    let mut client = host_client(connector, server_id).await?;
+    let request = DaemonClient::provider_diagnostic_request(&id, provider);
+    let response = client
+        .request_with_timeout(request, &id, PROVIDER_REPORT_TIMEOUT)
+        .await
+        .map_err(|error| error.to_string())?;
+    client.completed();
+    match response {
+        SessionOutboundMessage::ProviderDiagnosticResponse { payload } => Ok(payload.diagnostic),
+        _ => Err(tr(connector.lang.get(), "診断レポートを取得できませんでした").to_owned()),
+    }
+}
+
 async fn host_providers(
     lang: &LangHandle,
     client: &mut DaemonClient,
@@ -7857,6 +7944,8 @@ async fn host_providers(
                         .collect(),
                     description: entry.description,
                     authentication: entry.authentication,
+                    docs_url: entry.docs_url,
+                    checked_at: entry.fetched_at,
                 })
                 .collect()
         })
@@ -9591,6 +9680,7 @@ async fn run_connected(
                                     | BridgeCommand::FetchHostProviderControls { .. }
                                     | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
                                     | BridgeCommand::RemoveConnectedHost { .. }
+                                    | BridgeCommand::FetchProviderReport { .. } | BridgeCommand::ResumeCommand { .. }
                                     | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
                                     // A long update must not block the event stream or control socket.
                                     let connector = checkout_connector.clone();

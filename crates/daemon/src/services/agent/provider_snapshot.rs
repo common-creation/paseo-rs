@@ -750,6 +750,17 @@ impl AgentService {
         });
     }
 
+    /// What a provider lists once it was asked again.
+    pub(crate) async fn checked_provider(&self, provider: &str) -> Option<ProviderSnapshotEntry> {
+        let host = || CatalogTarget::resolve(None);
+        let filter = Some(vec![provider.to_owned()]);
+        let refresh = self.refresh(Some(host()), filter, Refresh::Manual, REFRESH_INTERVAL);
+        Box::pin(refresh).await;
+        let snapshot = Box::pin(self.snapshot(host())).await;
+        let mut entries = snapshot.records.into_iter().map(|record| record.entry);
+        entries.find(|entry| entry.provider == provider)
+    }
+
     pub(super) async fn refresh_providers_snapshot(
         &self,
         ctx: &SessionContext,

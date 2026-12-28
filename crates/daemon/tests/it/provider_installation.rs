@@ -37,7 +37,9 @@ case "$*" in
         else
             cat "$CLAUDE_CONFIG_DIR/version"
         fi ;;
-    "auth status") echo "Signed in for testing" ;;
+    "auth status")
+        if [ -f "$CLAUDE_CONFIG_DIR/signed-out" ]; then echo "Signed out"; exit 1; fi
+        echo "Signed in for testing" ;;
     update)
         cd "$CLAUDE_CONFIG_DIR" || exit 2
         echo run >> runs
@@ -136,7 +138,11 @@ async fn rpc(client: &mut Client, operation: &str, provider: &str, refresh: bool
         message["refresh"] = json!(true);
     }
     send(client, message).await;
-    let response = receive(client).await;
+    let mut response = receive(client).await;
+    // A report asks the provider for its models again.
+    while operation == DIAGNOSTIC && response["type"] == "providers_snapshot_update" {
+        response = receive(client).await;
+    }
     assert_eq!(
         response["type"],
         format!("{operation}{separator}response"),
@@ -498,6 +504,11 @@ async fn diagnostic_inspection_and_cached_channel_checks() {
     ] {
         assert!(report.contains(expected), "{report}");
     }
+    // Signed out, Claude fails and says so on stdout.
+    fs::write(home.join("signed-out"), "").unwrap();
+    let report = rpc(&mut client, DIAGNOSTIC, "claude", false).await;
+    let report = report["diagnostic"].as_str().unwrap();
+    assert!(report.contains("\n  Auth: Signed out\n"), "{report}");
     let inspection = rpc(&mut client, INSPECT, "claude", false).await;
     assert_eq!(
         inspection["installation"],
@@ -750,5 +761,138 @@ async fn every_updatable_provider_reports_checks_and_updates_its_own_cli() {
         rpc(&mut observer, CHECK, "missing", false).await["updateCheck"],
         json!({"status":"unknown","message":"Not installed"})
     );
+    handle.shutdown().await.unwrap();
+}
+
+const ACP_AGENT: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("studio 1.2.3")
+    sys.exit()
+assert sys.argv[1:] == ["serve"], sys.argv
+if "BROKEN" in os.environ:
+    sys.exit("no license")
+for line in sys.stdin:
+    request = json.loads(line)
+    results = {
+        "initialize": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}},
+        "session/new": {"sessionId": "s", "modes": {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "Ask"}]},
+            "models": {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "1"}, {"modelId": "m2", "name": "2"}]}},
+    }
+    if request["method"] == "session/close":
+        print("closed", request["params"]["sessionId"], file=open(os.environ["CLOSED"], "w"))
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": results.get(request["method"], {})}), flush=True)
+"#;
+
+#[tokio::test]
+async fn every_provider_reports_its_command_and_an_acp_agent_what_it_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    for (name, script) in [
+        ("studio", ACP_AGENT),
+        ("omp", PROVIDER_CLI),
+        ("my-pi", PROVIDER_CLI),
+        ("bun", "#!/bin/sh\necho 1.3.20\n"),
+    ] {
+        fs::write(home.join(name), script).unwrap();
+        fs::set_permissions(home.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let studio = home.join("studio").display().to_string();
+    let closed = home.join("closed");
+    let acp = |label: &str, command: Value, env: Value| json!({"extends":"acp","label":label,"command":command,"env":env});
+    let path = format!("{}:/usr/bin:/bin", home.display());
+    let mut providers = json!({
+        "studio": acp("Studio", json!([studio, "serve"]), json!({"CLOSED": closed})),
+        "broken": acp("Broken", json!([studio, "serve"]), json!({"BROKEN": "1"})),
+        "absent": acp("Absent", json!([home.join("none"), "serve"]), json!({})),
+        "omp": {"command": [home.join("omp")], "env": {
+            "CALLS": home.join("calls"), "OMP_PROFILE": "work", "PATH": path}},
+        "bad-omp": {"extends": "omp", "label": "Bad", "env": {"OMP_PROFILE": "Work"}},
+        "pi": {"command": ["my-pi"], "env": {"CALLS": home.join("calls"), "PATH": path}},
+    });
+    for other in [
+        "antigravity",
+        "claude",
+        "codex",
+        "copilot",
+        "mistral-vibe",
+        "muse",
+        "opencode",
+    ] {
+        providers[other] = json!({"enabled": false});
+    }
+    fs::write(
+        home.join("config.json"),
+        json!({"agents":{"providers":providers}}).to_string(),
+    )
+    .unwrap();
+    let handle = DaemonConfig {
+        paseo_home: home.clone(),
+        listen: "0".into(),
+    }
+    .start_with_release_fetcher(|url| panic!("unexpected release lookup {url}"))
+    .await
+    .unwrap();
+    let mut client = connect(&handle, "reports", true, "daemon.read").await;
+    // The times differ between runs.
+    let time = regex::Regex::new(r"\(\d+ms").unwrap();
+    let mut report = async |provider: &str| {
+        let answer = rpc(&mut client, DIAGNOSTIC, provider, false).await;
+        let report = answer["diagnostic"].as_str().unwrap().to_owned();
+        time.replace_all(&report, "(ms").into_owned()
+    };
+    assert_eq!(
+        report("studio").await,
+        format!(
+            "Studio (ACP)\n  Provider ID: studio\n  Configured command: {studio} serve\n  \
+             Launcher binary: {studio}\n  Resolved path: {studio}\n  Version: studio 1.2.3\n  \
+             Version command: {studio} --version\n  ACP spawn: ok (ms)\n  \
+             ACP initialize: ok (ms)\n  ACP session/new: ok (ms; models=2; modes=1)\n  \
+             ACP cleanup: ok (ms)\n  Models: 2\n  Status: Ready"
+        )
+    );
+    assert_eq!(fs::read_to_string(&closed).unwrap(), "closed s\n");
+    let broken = report("broken").await;
+    assert!(broken.contains("\n  ACP initialize: error: "), "{broken}");
+    assert!(broken.contains("\n  ACP stderr: no license\n"), "{broken}");
+    assert!(
+        broken.contains("\n  Models: —\n  Status: Error: "),
+        "{broken}"
+    );
+    let absent = report("absent").await;
+    assert!(
+        absent.contains("\n  Resolved path: not found\n"),
+        "{absent}"
+    );
+    assert!(absent.contains("\n  ACP spawn: error: "), "{absent}");
+    assert!(
+        absent.ends_with("\n  Models: —\n  Status: Unavailable"),
+        "{absent}"
+    );
+    let omp = report("omp").await;
+    let program = home.join("omp").display().to_string();
+    for row in [
+        "Command source: override".to_owned(),
+        format!("Daemon PATH: {path}"),
+        format!("PATH matches: {program}"),
+        format!("Binary (override): {program}"),
+        "Version: omp/18.6.1".to_owned(),
+        "Version support: 18.6.1 (supported; minimum 16.3.9)".to_owned(),
+        "Active profile: work".to_owned(),
+        "Bun runtime: 1.3.20; npm-installed OMP requires Bun >= 1.3.14".to_owned(),
+    ] {
+        assert!(omp.lines().any(|line| line.trim() == row), "{row}\n{omp}");
+    }
+    assert!(omp.starts_with("Oh My Pi (OMP)\n"), "{omp}");
+    let omp = report("bad-omp").await;
+    let error = "\n  Error: Invalid OMP profile \"Work\"\n";
+    assert!(omp.contains(error), "{omp}");
+    let pi = report("pi").await;
+    assert!(pi.contains("\n  which -a my-pi: "), "{pi}");
+    assert!(!pi.contains("which -a pi:"), "{pi}");
+    let codex = report("codex").await;
+    assert!(codex.contains("\n  Command source: default\n"), "{codex}");
+    assert!(codex.ends_with("\n  Status: Unavailable"), "{codex}");
     handle.shutdown().await.unwrap();
 }

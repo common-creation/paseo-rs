@@ -2076,7 +2076,7 @@ pub(crate) fn open_plugin_agent(state: &mut State, server_id: &str, agent_id: &s
     state.sync_settings_screen();
 }
 
-fn open_sidebar_link(
+pub(crate) fn open_sidebar_link(
     state: &mut State,
     url: &str,
     open: fn(crate::i18n::Lang, &str) -> Result<(), String>,

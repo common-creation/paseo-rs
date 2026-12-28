@@ -805,8 +805,31 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     {
                         settings.select(Some(added_id));
                     }
+                    let mut entries = entries;
+                    // A refresh empties a provider's models until it answers.
+                    if let (Ok(entries), Some(Ok(shown))) = (&mut entries, &state.host_providers) {
+                        for entry in entries {
+                            if entry.status == "loading"
+                                && entry.models.is_empty()
+                                && let Some(shown) = shown.iter().find(|shown| shown.id == entry.id)
+                            {
+                                entry.models.clone_from(&shown.models);
+                            }
+                        }
+                    }
                     state.host_providers = Some(entries);
                 }
+            }
+            BridgeEvent::ProviderReport { request_id, text } => {
+                if let Some(report) = &mut state.provider_settings.report
+                    && report.request_id.as_ref() == Some(&request_id)
+                {
+                    report.request_id = None;
+                    report.text = Some(text);
+                }
+            }
+            BridgeEvent::ResumeCommand(command) => {
+                crate::tab_menu::copy_resume_command(state, tx, command);
             }
             BridgeEvent::ConnectedHosts { server_id, result } => {
                 if let Ok(directory) = &result

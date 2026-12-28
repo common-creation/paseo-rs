@@ -818,6 +818,9 @@ pub struct HostProviderView {
     pub description: Option<String>,
     /// The account the provider signs in with.
     pub authentication: Option<paseo_protocol::AuthenticationLink>,
+    pub docs_url: Option<String>,
+    /// When the provider last answered, as ISO 8601.
+    pub checked_at: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -8863,11 +8866,21 @@ pub(crate) struct ProviderSettings {
     pub adding: bool,
     pub catalog_search: TextEdit,
     pub adding_provider_id: Option<String>,
+    /// The open diagnostic report of the selected provider.
+    pub report: Option<ProviderReport>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderReport {
+    /// The running request, whose answer is the only one shown.
+    pub request_id: Option<String>,
+    pub text: Option<String>,
 }
 
 impl ProviderSettings {
     pub fn select(&mut self, id: Option<String>) {
         self.selected = id;
+        self.report = None;
         self.adding = false;
         self.adding_provider_id = None;
         self.confirm_remove = false;
@@ -8877,6 +8890,7 @@ impl ProviderSettings {
 
     pub fn open_add(&mut self) {
         self.selected = None;
+        self.report = None;
         self.adding = true;
         self.error = None;
         self.confirm_remove = false;
@@ -8898,6 +8912,38 @@ pub(crate) fn request_host_providers(state: &mut State) {
         .is_some_and(|id| state.provider_writes.borrow().contains_key(id));
     state.host_providers = None;
     load_host_providers(state);
+}
+
+/// Opens the selected provider's diagnostic report, or runs it again.
+pub(crate) fn request_provider_report(state: &mut State) {
+    let lang = state.settings.lang();
+    let Some(provider) = state.provider_settings.selected.clone() else {
+        return;
+    };
+    let mut report = state.provider_settings.report.take().unwrap_or_default();
+    if report.request_id.is_none() {
+        let request_id = paseo_client::new_request_id();
+        let sent = state.settings_online()
+            && state
+                .settings_target_server_id()
+                .map(str::to_owned)
+                .is_some_and(|server_id| {
+                    send_host_command(
+                        state,
+                        BridgeCommand::FetchProviderReport {
+                            server_id,
+                            provider,
+                            request_id: request_id.clone(),
+                        },
+                    )
+                });
+        if sent {
+            report.request_id = Some(request_id);
+        } else {
+            report.text = Some(tr(lang, "ホストが利用できません").into());
+        }
+    }
+    state.provider_settings.report = Some(report);
 }
 
 /// Reconnects keep the editor for the current host. Host switches reset it separately.
@@ -8938,6 +8984,8 @@ fn load_host_providers(state: &mut State) {
             source: None,
             description: None,
             authentication: None,
+            docs_url: None,
+            checked_at: None,
         }]))
     } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
         && state.settings_online()

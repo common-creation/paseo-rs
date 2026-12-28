@@ -926,9 +926,15 @@ pub(crate) async fn fetch_provider_entries(
     cwd: Option<&str>,
     lang: &LangHandle,
 ) -> Result<Vec<ProviderSnapshotEntry>, String> {
-    fetch_snapshot(client, cwd, None, Some(lang))
-        .await?
-        .resolved_entries()
+    let snapshot = fetch_snapshot(client, cwd, None, Some(lang)).await?;
+    let mut entries = snapshot.resolved_entries()?;
+    // A snapshot reports the times apart from its entries, to keep its hash.
+    if let Some(mut times) = snapshot.fetched_at {
+        for entry in &mut entries {
+            entry.fetched_at = times.remove(&entry.provider).or(entry.fetched_at.take());
+        }
+    }
+    Ok(entries)
 }
 
 async fn fetch_snapshot(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge::BridgeCommand;
-use crate::state::send_host_command;
-use crate::view::action_button;
+use crate::state::{request_provider_report, send_host_command};
+use crate::view::{ScrollBarExt, action_button};
 use rune_kit::{Dialog, Kit, TextInput};
 use serde_json::{Value, json};
 
@@ -88,41 +88,15 @@ pub(super) fn render(
     }
     let mut body = page("provider-detail", &p.label, p.description.as_deref(), t)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .child(action_button(
-                    "provider-back",
-                    tr(lang, "← プロバイダー"),
-                    tr(lang, "プロバイダーに戻る"),
-                    true,
-                    t.surface1,
-                    t.foreground,
-                    |s, _| s.provider_settings.select(None),
-                ))
-                .child(action_button(
-                    "provider-refresh",
-                    tr(lang, "再読み込み"),
-                    tr(lang, "再読み込み"),
-                    !settings.busy,
-                    t.surface1,
-                    t.foreground,
-                    |s, _| {
-                        let server_id =
-                            s.settings_target_server_id().unwrap_or_default().to_owned();
-                        if let Some(provider) = s.provider_settings.selected.clone() {
-                            send(
-                                s,
-                                BridgeCommand::RefreshHostProvider {
-                                    server_id,
-                                    provider,
-                                },
-                            );
-                        }
-                    },
-                )),
-        )
+        .child(row().w_full().child(action_button(
+            "provider-back",
+            tr(lang, "← プロバイダー"),
+            tr(lang, "プロバイダーに戻る"),
+            true,
+            t.surface1,
+            t.foreground,
+            |s, _| s.provider_settings.select(None),
+        )))
         .children(
             settings
                 .error
@@ -132,6 +106,7 @@ pub(super) fn render(
         .child(card("provider-summary", summary_rows, t))
         .children(account::render(state, p, t, kit, layer));
 
+    let mut lists_models = false;
     if enabled
         && !matches!(
             p.status.as_str(),
@@ -141,11 +116,15 @@ pub(super) fn render(
     {
         let overrides = config.unwrap_or(&Value::Null);
         let additional = configured_models(state, "additionalModels");
-        if feature("providerShownModels") && p.status != "error" && !p.models.is_empty() {
-            body = body.child(discovered(state, p, overrides, t));
+        lists_models = p.status != "error";
+        if lists_models {
+            let curating = feature("providerShownModels");
+            body = body.child(discovered(state, p, overrides, curating, t));
         }
         body = body.child(custom(state, p, additional, t, kit));
     }
+    body = body.child(troubleshooting(state, p, !lists_models, t));
+    report_dialog(state, t, kit, layer);
     if feature("providerRemoval")
         && p.source.as_deref() == Some("custom")
         && config.is_some_and(|c| {
@@ -169,6 +148,185 @@ pub(super) fn render(
     body
 }
 
+/// Asks the provider again for its status and models.
+fn refresh_button(state: &State, p: &HostProviderView, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let busy = state.provider_settings.busy || p.status == "loading";
+    let label = if busy {
+        tr(lang, "更新中...")
+    } else {
+        tr(lang, "再読み込み")
+    };
+    action_button(
+        "provider-refresh",
+        label,
+        label,
+        !busy,
+        t.surface3,
+        t.foreground,
+        |s, _| {
+            let server_id = s.settings_target_server_id().unwrap_or_default().to_owned();
+            if let Some(provider) = s.provider_settings.selected.clone() {
+                send(
+                    s,
+                    BridgeCommand::RefreshHostProvider {
+                        server_id,
+                        provider,
+                    },
+                );
+            }
+        },
+    )
+}
+
+/// Upstream `useCheckedLabel`: nothing before the provider's first answer.
+fn checked_label(state: &State, p: &HostProviderView) -> Option<String> {
+    let lang = state.settings.lang();
+    let time = crate::agent_usage::ago(p.checked_at.as_deref()?, state.access_now_ms(), lang)?;
+    Some(trf(lang, "確認: {0}", &[&time]))
+}
+
+/// `refresh` is set when no model list carries the button.
+fn troubleshooting(state: &State, p: &HostProviderView, refresh: bool, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let link = |key: &str, title: &'static str, mark: &'static rune::Icon| {
+        setting_row(
+            title,
+            None,
+            Some(icon(mark, metrics::ICON_MD).color(t.foreground_muted)),
+            t,
+        )
+        .key(key)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .hover_fill(t.interaction_highlight)
+    };
+    let mut rows = vec![];
+    if refresh {
+        rows.push(setting_row(
+            tr(lang, "プロバイダーの状態"),
+            checked_label(state, p),
+            Some(refresh_button(state, p, t)),
+            t,
+        ));
+    }
+    let report = tr(lang, "診断レポート");
+    rows.push(
+        link("provider-diagnostic-report", report, &icons::CHEVRON_RIGHT)
+            .on_press(request_provider_report),
+    );
+    if let Some(url) = p.docs_url.clone().filter(|url| !url.is_empty()) {
+        let docs = tr(lang, "公式ドキュメント");
+        rows.push(link("provider-docs", docs, &icons::EXTERNAL_LINK).on_press(
+            move |s: &mut State| {
+                crate::sidebar_actions::open_sidebar_link(s, &url, crate::editors::open_url);
+            },
+        ));
+    }
+    section(
+        "provider-troubleshooting",
+        tr(lang, "トラブルシューティング"),
+        t,
+    )
+    .mt(12.0)
+    .child(card("provider-troubleshooting-card", rows, t))
+}
+
+/// Upstream `DiagnosticSheet`. An earlier report stays while it runs again.
+fn report_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let Some(report) = &state.provider_settings.report else {
+        return;
+    };
+    let running = report.request_id.is_some();
+    let content = if let Some(report) = &report.text {
+        col()
+            .key("provider-report")
+            .w_full()
+            .max_h(480.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                text(report.clone())
+                    .key("provider-report-text")
+                    .w_full()
+                    .wrap()
+                    .selectable(true)
+                    .font(type_scale::code())
+                    .color(t.foreground),
+            )
+            .with_scroll_bar(t)
+    } else {
+        let label = tr(lang, "診断を実行しています...");
+        row()
+            .key("provider-report-running")
+            .role("status")
+            .label(label)
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(crate::view::session::history_spinner(
+                "provider-report-spinner".into(),
+                label,
+                t,
+            ))
+            .child(
+                text(label)
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            )
+    };
+    let title = tr(lang, "診断レポート");
+    let again = if running {
+        tr(lang, "診断を実行しています...")
+    } else {
+        tr(lang, "再実行")
+    };
+    let actions = row()
+        .gap(8.0)
+        .child(action_button(
+            "provider-report-again",
+            again,
+            again,
+            !running,
+            t.surface3,
+            t.foreground,
+            |s, _| request_provider_report(s),
+        ))
+        .child(action_button(
+            "provider-report-copy",
+            tr(lang, "レポートをコピー"),
+            tr(lang, "レポートをコピー"),
+            report.text.is_some(),
+            t.surface3,
+            t.foreground,
+            move |s, tx| {
+                let report = s.provider_settings.report.as_ref();
+                if let Some(report) = report.and_then(|report| report.text.clone()) {
+                    tx.copy(report);
+                    crate::sidebar_archive::toast(s, tr(lang, "レポートをコピーしました"));
+                }
+            },
+        ))
+        .child(action_button(
+            "provider-report-close",
+            tr(lang, "閉じる"),
+            tr(lang, "閉じる"),
+            true,
+            t.surface3,
+            t.foreground,
+            |s, _| s.provider_settings.report = None,
+        ));
+    Dialog::new("provider-report-dialog", title)
+        .open(true)
+        .width(620.0)
+        .fit()
+        .child(col().w_full().padding(16.0).child(content))
+        .footer(actions)
+        .on_close(|s: &mut State| s.provider_settings.report = None)
+        .build(kit, layer);
+}
+
 fn configured_models(state: &State, key: &str) -> Vec<Value> {
     let settings = &state.provider_settings;
     settings
@@ -179,7 +337,17 @@ fn configured_models(state: &State, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn discovered(state: &State, p: &HostProviderView, config: &Value, t: &Theme) -> El {
+/// Upstream `discoveredList`: a provider can report hundreds of models, and the rest of the page
+/// stays in reach.
+const DISCOVERED_MAX_HEIGHT: f32 = 320.0;
+
+fn discovered(
+    state: &State,
+    p: &HostProviderView,
+    config: &Value,
+    curating: bool,
+    t: &Theme,
+) -> El {
     let lang = state.settings.lang();
     let busy = state.provider_settings.busy;
     let shown = config["shownModels"]
@@ -191,10 +359,25 @@ fn discovered(state: &State, p: &HostProviderView, config: &Value, t: &Theme) ->
     } else {
         tr(lang, "選択したモデルを優先して表示").into()
     };
-    let mut rows = vec![setting_row(
-        tr(lang, "モデル"),
-        Some(hint),
-        Some(action_button(
+    let count = (!p.models.is_empty()).then(|| p.models.len().to_string());
+    let facts = [count, checked_label(state, p)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut trailing = row()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(facts)
+                .key("provider-models-checked")
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        )
+        .child(refresh_button(state, p, t));
+    let curating = curating && !p.models.is_empty();
+    if curating {
+        trailing.push_child(action_button(
             "provider-reset",
             tr(lang, "リセット"),
             tr(lang, "すべてのモデルを表示"),
@@ -202,35 +385,57 @@ fn discovered(state: &State, p: &HostProviderView, config: &Value, t: &Theme) ->
             t.surface3,
             t.foreground,
             |s, _| update(s, json!({"shownModels":[]})),
-        )),
-        t,
-    )];
-    for (id, label) in &p.models {
-        let checked = shown.iter().any(|v| v == id);
-        let model_id = id.clone();
-        rows.push(setting_row(
-            label,
-            Some(id.clone()),
-            Some(switch(
-                format!("show-model-{id}"),
-                label.clone(),
-                checked,
-                busy,
-                t,
-                move |s| {
-                    let mut next = configured_models(s, "shownModels");
-                    if checked {
-                        next.retain(|v| v != &model_id);
-                    } else {
-                        next.push(json!(model_id));
-                    }
-                    update(s, json!({"shownModels":next}));
-                },
-            )),
-            t,
         ));
     }
-    card("provider-models", rows, t)
+    let hint = curating.then_some(hint);
+    let header = setting_row(tr(lang, "モデル"), hint, Some(trailing), t);
+    if p.models.is_empty() {
+        let message = if p.status == "loading" {
+            tr(lang, "モデルを読み込んでいます...")
+        } else {
+            tr(lang, "モデルが見つかりません")
+        };
+        let empty = value_text("provider-models-empty", message, t);
+        let empty = row().w_full().padding(16.0).child(empty);
+        return card("provider-models", vec![header, empty], t);
+    }
+    let mut list = col()
+        .key("provider-discovered-models")
+        .w_full()
+        .max_h(DISCOVERED_MAX_HEIGHT)
+        .scroll(ScrollSpec::default());
+    for (index, (id, label)) in p.models.iter().enumerate() {
+        let checked = shown.iter().any(|v| v == id);
+        let model_id = id.clone();
+        let mut line = setting_row(
+            label,
+            Some(id.clone()),
+            curating.then(|| {
+                switch(
+                    format!("show-model-{id}"),
+                    label.clone(),
+                    checked,
+                    busy,
+                    t,
+                    move |s| {
+                        let mut next = configured_models(s, "shownModels");
+                        if checked {
+                            next.retain(|v| v != &model_id);
+                        } else {
+                            next.push(json!(model_id));
+                        }
+                        update(s, json!({"shownModels":next}));
+                    },
+                )
+            }),
+            t,
+        );
+        if index > 0 {
+            line = line.border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+        }
+        list.push_child(line);
+    }
+    card("provider-models", vec![header, list.with_scroll_bar(t)], t)
 }
 
 fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, kit: &Kit) -> El {

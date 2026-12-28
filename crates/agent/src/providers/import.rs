@@ -12,6 +12,7 @@ use super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
 use crate::{ChildHistoryEntry, ProviderImageStore, SessionHistoryEntry};
 
 mod session_files;
+pub use session_files::{omp_config_root, omp_profile_name};
 pub(super) use session_files::{Replay, omp_blobs, omp_children};
 
 const PREVIEW_LENGTH: usize = 160;

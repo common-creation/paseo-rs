@@ -71,6 +71,15 @@ struct HttpTarget {
 
 impl HttpTarget {
     fn from_url(url: &str, password: Option<&str>) -> Result<Self, String> {
+        // Upstream `resolveExternalOpenCodeServer`. The message must not repeat them.
+        let authority = url.split_once("//").map_or(url, |(_, rest)| rest);
+        let authority = authority.split(['/', '?', '#']).next();
+        if authority.is_some_and(|authority| authority.contains('@')) {
+            return Err(
+                "The OpenCode server URL must not contain credentials; use PASEO_OPENCODE_SERVER_PASSWORD"
+                    .into(),
+            );
+        }
         let stripped = url
             .strip_prefix("http://")
             .ok_or_else(|| format!("Unsupported OpenCode server URL (expected http://): {url}"))?;
@@ -386,6 +395,27 @@ fn server_env<const N: usize>(env: &BTreeMap<String, String>, keys: [&str; N]) -
     keys.into_iter()
         .filter_map(value)
         .find(|value| !value.trim().is_empty())
+}
+
+/// The address of the server that takes the sessions, when it is not one that Paseo starts.
+pub async fn opencode_server_url(provider: &ResolvedProviderConfig) -> Option<String> {
+    if let Some(url) = server_env(&provider.env, SERVER_URL_ENV) {
+        let url = url.trim();
+        return Some(match HttpTarget::from_url(url, None) {
+            Ok(_) => url.to_owned(),
+            Err(error) => format!("Error - {error}"),
+        });
+    }
+    if !provider.opencode_service {
+        return None;
+    }
+    let HttpTarget {
+        host,
+        port,
+        base_path,
+        ..
+    } = v2::service::running(&provider.env, [2, 0, 10]).await?;
+    Some(format!("http://{host}:{port}{base_path}"))
 }
 
 impl Server {
@@ -2014,6 +2044,10 @@ mod tests {
 
     #[test]
     fn only_this_machine_is_local() {
+        let secret = HttpTarget::from_url("http://me:secret@127.0.0.1:4096/base", None);
+        let error = secret.err().unwrap();
+        assert!(error.contains("credentials") && !error.contains("secret"));
+        assert!(HttpTarget::from_url("http://127.0.0.1:4096/@base", None).is_ok());
         let local = |url: &str| HttpTarget::from_url(url, None).unwrap().is_local();
         for url in [
             "http://localhost:1",

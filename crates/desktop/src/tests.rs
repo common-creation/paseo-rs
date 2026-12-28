@@ -5768,6 +5768,40 @@ fn tab_menu_copy_and_rename() {
 }
 
 #[test]
+fn a_live_resume_command_waits_for_the_provider_settings() {
+    let mut s = State::default();
+    s.workspaces[0].agents[0].provider_session_id = Some("provider-id".into());
+    s.server_info.get_or_insert_default().server_id = "here".into();
+    let (commands, sent) = std::sync::mpsc::channel();
+    let (events, incoming) = std::sync::mpsc::channel();
+    s.live_mode = true;
+    s.bridge_commands = Some(commands);
+    s.bridge_events = Some(incoming);
+    let clipboard = rune::clipboard::memory();
+    let mut rt = tab_menu_runtime(s, "tab-agent-claude");
+    rt.use_clipboard(&clipboard);
+    rt.click("tab-menu-resume");
+    assert!(sent.try_iter().any(|command| command
+        == BridgeCommand::ResumeCommand {
+            server_id: "here".into(),
+            provider: "Claude Code".into(),
+            session_id: "provider-id".into(),
+        }));
+    assert!(clipboard.text().is_none());
+    let command = "CLAUDE_CONFIG_DIR=/work claude --resume provider-id";
+    events
+        .send(BridgeEvent::ResumeCommand(Some(command.into())))
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0.0, tx);
+    });
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(command)
+    );
+}
+
+#[test]
 fn tab_menu_rename_cancel_and_live_request() {
     let mut s = State::default();
     let (tx, rx) = std::sync::mpsc::channel();

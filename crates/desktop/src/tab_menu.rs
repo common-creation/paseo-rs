@@ -38,21 +38,103 @@ impl TabActions {
     }
 }
 
-pub(crate) fn resume_command(provider: &str, session_id: &str) -> Option<String> {
+/// Upstream `buildProviderCommand`: walks a derived provider's `extends` chain to the first one
+/// with a command, setting the environment of each. Without `CLAUDE_CONFIG_DIR`, for example, the
+/// CLI reads another directory and cannot find the session. `providers` is the daemon's config.
+pub(crate) fn resume_command(
+    provider: &str,
+    session_id: &str,
+    providers: &serde_json::Value,
+) -> Option<String> {
     let id = session_id.trim();
     if id.is_empty() {
         return None;
     }
-    let prefix = match provider.to_ascii_lowercase().as_str() {
-        "claude" | "claude code" => "claude --resume",
-        "codex" => "codex resume",
-        "hermes" => "hermes --resume",
-        "pi" => "pi --session",
-        "omp" => "omp --session",
-        "opencode" => "opencode --session",
-        _ => return None,
+    // Agent views show this name in place of the id.
+    let mut current = if provider == "Claude Code" {
+        "claude"
+    } else {
+        provider
     };
-    Some(format!("{prefix} {id}"))
+    let mut chain = vec![];
+    let command = loop {
+        if chain.contains(&current) {
+            return None;
+        }
+        chain.push(current);
+        match current {
+            "claude" => break "claude --resume",
+            "codex" => break "codex resume",
+            "hermes" => break "hermes --resume",
+            "pi" => break "pi --session",
+            "omp" => break "omp --session",
+            "opencode" => break "opencode --session",
+            _ => current = providers[current]["extends"].as_str()?,
+        }
+    };
+    // The derived profile's values win over its base's.
+    let mut env = serde_json::Map::new();
+    for id in chain.iter().rev() {
+        let values = providers[*id]["env"].as_object();
+        for (name, value) in values.into_iter().flatten() {
+            if env_name(name) && value.is_string() {
+                env.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    let mut line = String::new();
+    for (name, value) in &env {
+        line += &format!("{name}={} ", shell_quote(value.as_str()?));
+    }
+    Some(format!("{line}{command} {id}"))
+}
+
+fn env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn shell_quote(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+-".contains(c);
+    if !value.is_empty() && value.chars().all(plain) {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Copies the command once the host has answered with its provider settings.
+fn request_resume_command(s: &mut State, tx: &mut Tx, provider: String, session: Option<String>) {
+    let Some(session_id) = session.filter(|id| !id.trim().is_empty()) else {
+        return copy_resume_command(s, tx, None);
+    };
+    let plain = resume_command(&provider, &session_id, &serde_json::Value::Null);
+    let sent = s.live_mode
+        && crate::state::displayed_host(s)
+            .map(str::to_owned)
+            .is_some_and(|server_id| {
+                crate::state::send_host_command(
+                    s,
+                    BridgeCommand::ResumeCommand {
+                        server_id,
+                        provider,
+                        session_id,
+                    },
+                )
+            });
+    if !sent {
+        copy_resume_command(s, tx, plain);
+    }
+}
+
+pub(crate) fn copy_resume_command(s: &mut State, tx: &mut Tx, command: Option<String>) {
+    let lang = s.settings.lang();
+    if let Some(command) = command {
+        tx.copy(command);
+        toast(s, tr(lang, "再開コマンドをコピーしました"));
+    } else {
+        toast(s, tr(lang, "再開コマンドを取得できません"));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -762,16 +844,9 @@ pub(crate) fn wrap(
                                     toast(s, tr(lang, "エージェントIDをコピーしました"));
                                 }
                                 "resume" => {
-                                    if let Some(cmd) = a
-                                        .provider_session_id
-                                        .as_deref()
-                                        .and_then(|sid| resume_command(&a.provider, sid))
-                                    {
-                                        tx.copy(cmd);
-                                        toast(s, tr(lang, "再開コマンドをコピーしました"));
-                                    } else {
-                                        toast(s, tr(lang, "再開コマンドを取得できません"));
-                                    }
+                                    let provider = a.provider.clone();
+                                    let session = a.provider_session_id.clone();
+                                    request_resume_command(s, tx, provider, session);
                                 }
                                 _ => {
                                     let mut input = TextEdit::new(&a.title);
@@ -1342,8 +1417,10 @@ mod tests {
 
     #[test]
     fn commands() {
+        let none = serde_json::Value::Null;
         for (provider, prefix) in [
             ("claude", "claude --resume"),
+            ("Claude Code", "claude --resume"),
             ("codex", "codex resume"),
             ("pi", "pi --session"),
             ("omp", "omp --session"),
@@ -1351,12 +1428,39 @@ mod tests {
             ("opencode", "opencode --session"),
         ] {
             assert_eq!(
-                resume_command(provider, "abc"),
+                resume_command(provider, "abc", &none),
                 Some(format!("{prefix} abc"))
             );
         }
-        assert_eq!(resume_command("unknown", "abc"), None);
-        assert_eq!(resume_command("codex", " "), None);
+        assert_eq!(resume_command("unknown", "abc", &none), None);
+        assert_eq!(resume_command("codex", " ", &none), None);
+    }
+
+    /// Upstream `provider-command-templates.test.ts`.
+    #[test]
+    fn a_derived_provider_resumes_with_its_base_command_and_environment() {
+        let providers = serde_json::json!({
+            "claude": {"env": {"BASE": "1", "SHARED": "base"}},
+            "work": {"extends": "claude", "env": {
+                "CLAUDE_CONFIG_DIR": "/home/me/.claude-work", "SHARED": "it's mine",
+                "EMPTY": "", "NOT-A-NAME": "x", "1ST": "x", "NUMBER": 1,
+            }},
+            "client": {"extends": "work", "env": {"BASE": "$HOME"}},
+            "a": {"extends": "b"},
+            "b": {"extends": "a"},
+            "acp": {"extends": "acp-base"},
+        });
+        let resume = |provider| resume_command(provider, "abc", &providers);
+        assert_eq!(
+            resume("claude").unwrap(),
+            "BASE=1 SHARED=base claude --resume abc"
+        );
+        assert_eq!(
+            resume("client").unwrap(),
+            r"BASE='$HOME' SHARED='it'\''s mine' CLAUDE_CONFIG_DIR=/home/me/.claude-work EMPTY='' claude --resume abc"
+        );
+        assert_eq!(resume("a"), None);
+        assert_eq!(resume("acp"), None);
     }
     #[test]
     fn mixed_targets() {

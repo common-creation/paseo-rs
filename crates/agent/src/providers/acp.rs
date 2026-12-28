@@ -37,8 +37,11 @@ use super::stream::{assistant_chunk, merge_update};
 use super::{antigravity, vibe};
 
 pub(super) mod import;
+mod probe;
 mod thinking;
 mod tool_detail;
+
+pub use probe::probe_acp;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);

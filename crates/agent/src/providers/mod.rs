@@ -23,15 +23,15 @@ mod stream;
 mod turn_metrics;
 mod vibe;
 
-pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
+pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog, probe_acp};
 pub use codex::{
     CodexAgentSession, discover_codex_catalog, encode_uri_component, list_codex_commands,
     refresh_codex_prompts,
 };
 pub use import::{
     ImportListOptions, ImportableSession, ImportedSession, archive_native_session,
-    list_importable_sessions, read_importable_session, session_import_needs_cli,
-    shared_session_store, supports_session_import,
+    list_importable_sessions, omp_config_root, omp_profile_name, read_importable_session,
+    session_import_needs_cli, shared_session_store, supports_session_import,
 };
 pub use manifest::{
     ANTIGRAVITY_MODES, AUTO_ACCEPT, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
@@ -49,7 +49,8 @@ pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::v2::OpenCodeV2Session;
 pub use opencode::v2::service::opencode_service_fits;
 pub use opencode::{
-    OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands, read_legacy_mode,
+    OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands, opencode_server_url,
+    read_legacy_mode,
 };
 pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{

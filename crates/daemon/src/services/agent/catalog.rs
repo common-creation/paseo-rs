@@ -22,7 +22,9 @@ use paseo_protocol::{
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
 use super::provider_snapshot::{CatalogRequest, Need, PluginEntry};
-use crate::services::provider_installation::{PluginInstallation, ProviderCommand};
+use crate::services::provider_installation::{
+    DiagnosedLaunch, DiagnosedProvider, PluginInstallation, ProviderCommand,
+};
 
 const CLAUDE_PROVIDER: &str = "claude";
 const CLAUDE_LABEL: &str = "Claude";
@@ -773,9 +775,6 @@ impl AgentService {
         &self,
         id: &str,
     ) -> Result<Option<PluginInstallation>, String> {
-        let Some(service) = self.inner.plugin.get().and_then(std::sync::Weak::upgrade) else {
-            return Ok(None);
-        };
         let providers = super::plugin_providers(&self.inner).await?;
         let Some(mut provider) = providers.into_iter().find(|found| found.config.id == id) else {
             return Ok(None);
@@ -783,6 +782,15 @@ impl AgentService {
         let Some(metadata) = provider.metadata.installation.take() else {
             return Ok(None);
         };
+        Ok(self.plugin_launch(provider, metadata).await)
+    }
+
+    async fn plugin_launch(
+        &self,
+        provider: super::PluginProvider,
+        metadata: paseo_plugin_runtime::PluginProviderInstallationMetadata,
+    ) -> Option<PluginInstallation> {
+        let service = self.inner.plugin.get()?.upgrade()?;
         // The links do not need a launch, so one that cannot happen only shows in the calls.
         let instance = provider.resolve_instance(&self.inner, &service).await;
         let launch = instance.map(|instance| {
@@ -794,12 +802,41 @@ impl AgentService {
             })
             .unwrap_or_default()
         });
-        Ok(Some(PluginInstallation {
+        Some(PluginInstallation {
             service,
             plugin_id: provider.plugin_id,
             metadata,
             provider_id: provider.metadata.id,
             launch,
+        })
+    }
+
+    /// A configured provider with what it runs, for a report. `None` for an unknown one.
+    pub(crate) async fn diagnosed_provider(
+        &self,
+        id: &str,
+    ) -> Result<Option<DiagnosedProvider>, String> {
+        let overrides = super::read_provider_overrides(&self.inner.paseo_home)?;
+        let providers = super::plugin_providers(&self.inner).await?;
+        if let Some(mut provider) = providers.into_iter().find(|found| found.config.id == id) {
+            let config = provider.config.clone();
+            let has_status = provider.metadata.has_status;
+            let metadata = provider.metadata.installation.take().unwrap_or_default();
+            let launch = self.plugin_launch(provider, metadata).await;
+            return Ok(launch.map(|launch| DiagnosedProvider {
+                overridden: super::configures_command(&overrides, &config),
+                config,
+                runs: DiagnosedLaunch::Plugin(Box::new(launch), has_status),
+            }));
+        }
+        let Some(config) = self.resolved_provider(id).await? else {
+            return Ok(None);
+        };
+        let command = self.installation_command(id).await?;
+        Ok(command.map(|command| DiagnosedProvider {
+            overridden: super::configures_command(&overrides, &config),
+            config,
+            runs: DiagnosedLaunch::Cli(command),
         }))
     }
 
@@ -846,17 +883,6 @@ impl AgentService {
             },
             provider,
         ))
-    }
-
-    pub(crate) async fn diagnostic_model_count(
-        &self,
-        executable: &Path,
-        provider: &ProviderOverride,
-        version: Option<&str>,
-    ) -> usize {
-        resolved_models(&self.inner, executable, provider, version)
-            .await
-            .len()
     }
 
     pub(crate) async fn resolved_provider(

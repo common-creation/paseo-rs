@@ -122,7 +122,7 @@ async fn provider_requests_return_the_claude_catalogue() {
         panic!("unexpected response: {response:?}");
     };
     let entries = payload.resolved_entries().expect("entries");
-    assert_eq!(entries.len(), 8);
+    assert_eq!(entries.len(), 9);
     let claude = entries
         .iter()
         .find(|entry| entry.provider == "claude")

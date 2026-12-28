@@ -86,6 +86,25 @@ pub(in super::super) async fn connect(
     cwd: &Path,
     oldest: [u32; 3],
 ) -> Option<Server> {
+    let target = running(env, oldest).await?;
+    if let Err(error) = install_plugin(&target, env, cwd).await {
+        eprintln!("The running OpenCode service cannot take the session: {error}");
+        return None;
+    }
+    Some(Server {
+        target,
+        version: OpenCodeApiVersion::V2,
+        child: None,
+        service: true,
+        plugin: None,
+    })
+}
+
+/// The address of the running service, when it is `oldest` or newer. Changes nothing.
+pub(in super::super) async fn running(
+    env: &BTreeMap<String, String>,
+    oldest: [u32; 3],
+) -> Option<HttpTarget> {
     if server_env(env, SERVER_URL_ENV).is_some() {
         return None;
     }
@@ -108,20 +127,7 @@ pub(in super::super) async fn connect(
         return None;
     }
     let version = super::super::version_numbers(version.as_str()?)?;
-    if version < oldest || version[0] != 2 {
-        return None;
-    }
-    if let Err(error) = install_plugin(&target, env, cwd).await {
-        eprintln!("The running OpenCode service cannot take the session: {error}");
-        return None;
-    }
-    Some(Server {
-        target,
-        version: OpenCodeApiVersion::V2,
-        child: None,
-        service: true,
-        plugin: None,
-    })
+    (version >= oldest && version[0] == 2).then_some(target)
 }
 
 async fn install_plugin(
