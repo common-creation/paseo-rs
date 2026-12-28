@@ -29,6 +29,7 @@ pub mod browser_webview;
 mod changelog;
 mod code_comments;
 mod code_keys;
+mod cli_install;
 mod closed_tabs;
 mod command_center;
 mod completion;
@@ -62,6 +63,7 @@ mod markdown_html;
 mod mcp_apps;
 mod model_browser;
 mod notifications;
+mod open_project;
 mod plugin_bundle_cache;
 mod plugin_composer;
 #[cfg(test)]
@@ -236,6 +238,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let file_scroll = state.poll_file_scroll(tx);
     let file_saved = state.poll_autosave(seconds, tx);
     let fonts_changed = view::poll_fonts(state, tx);
+    let launch_changed = open_project::poll(state, tx);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
@@ -245,6 +248,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         || file_scroll
         || file_saved
         || fonts_changed
+        || launch_changed
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {
@@ -596,6 +600,7 @@ pub fn start_with(
         return Ok(());
     }
     let (home, mut rune_args) = home_override_from_args(args)?;
+    let instance = instance_id(home.as_deref());
     let mut pending_agent_link = None;
     rune_args.retain(|arg| {
         if let Some(link) = internal_link::parse_agent_link(arg) {
@@ -619,6 +624,15 @@ pub fn start_with(
     let app = if headless {
         app(spec())
     } else {
+        rune::url_schemes(["paseo"]);
+        let shared = std::env::var_os("PASEO_DISABLE_SINGLE_INSTANCE_LOCK").is_none_or(|v| v != "1");
+        if shared && !rune::single_instance(&instance) {
+            return Ok(());
+        }
+        let launch = open_project::folder_argument(&rune_args);
+        if launch.is_some() {
+            rune_args.pop();
+        }
         #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
         load_shell_env(&rune_args);
         app_icon::install();
@@ -627,14 +641,20 @@ pub fn start_with(
         browser_tabs::install(live_app(), move || {
             let mut state = State::default();
             state.pending_agent_link = pending_agent_link;
+            state.launch = launch.map(open_project::Launch::new);
             state
         })
-        .on_open_url(|state, url, _| {
+        .on_open_url(|state, url, tx| {
             if let Some(link) = internal_link::parse_agent_link(url) {
                 state.pending_agent_link = Some(link);
                 internal_link::resolve(state);
+                if let Some(key) = tx.window_key().map(str::to_owned) {
+                    tx.focus_window(key);
+                }
             }
         })
+        .on_open_files(|state, paths, _| open_project::folders_opened(state, paths))
+        .on_open_args(|state, launch, _| open_project::launched_again(state, launch.args()))
         .on_close(|state, tx| {
             window_size::flush(state);
             tx.quit();
@@ -647,6 +667,21 @@ pub fn start_with(
     };
     app.run();
     Ok(())
+}
+
+/// One process runs per user, and one more for each `--home`.
+fn instance_id(home: Option<&str>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut id = "dev.paseo-rs.desktop".to_owned();
+    if cfg!(debug_assertions) {
+        id.push_str(".debug");
+    }
+    if let Some(home) = home {
+        let mut hasher = std::hash::DefaultHasher::new();
+        home.hash(&mut hasher);
+        id.push_str(&format!(".h{:x}", hasher.finish()));
+    }
+    id
 }
 
 fn live_app() -> App<State> {
@@ -683,14 +718,21 @@ fn project_window(
     project: String,
     workspace_id: Option<String>,
 ) -> rune::WindowSpec<State> {
-    static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
-    let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
-    let app = browser_tabs::install(app, move || {
+    additional_window(app, move || {
         let mut state = State::for_project_window(project, workspace_id);
         state.quit_guard = guard;
         state
     })
-    .on_close(|state, tx| {
+}
+
+/// A window besides the primary one. `init` gives its state the primary's quit guard.
+fn additional_window(
+    app: App<State>,
+    init: impl FnOnce() -> State + 'static,
+) -> rune::WindowSpec<State> {
+    static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
+    let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
+    let app = browser_tabs::install(app, init).on_close(|state, tx| {
         window_size::flush(state);
         live::disconnect_bridge(state, tx);
     });

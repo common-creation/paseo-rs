@@ -106,7 +106,7 @@ Agents need their own CLI, installed and signed in by you, for example [Claude C
 
 Download a build from the [releases page](https://github.com/common-creation/paseo-rs/releases):
 
-- **macOS:** open the `.dmg` and drag `Paseo.rs.app` to Applications. It is signed and notarized. The CLI is at `Paseo.rs.app/Contents/MacOS/paseo-rs`.
+- **macOS:** open the `.dmg` and drag `Paseo.rs.app` to Applications. It is signed and notarized. The CLI is at `Paseo.rs.app/Contents/MacOS/paseo-rs`; Settings > General > Command line links it into `~/.local/bin`.
 - **Linux and Windows:** unpack the archive and run `paseo-desktop` or `paseo-rs`. The builds are not signed. Keep the programs together in one folder.
 
 v0.1.0 is much older than this README and has no Intel build for macOS. Build from source to get the features listed here.

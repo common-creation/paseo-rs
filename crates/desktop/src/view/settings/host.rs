@@ -100,9 +100,28 @@ fn route_line(route: Route, lang: Lang, t: &Theme) -> El {
         }))
 }
 
-/// The hosts whose name has `query`. `current` is the one in use, if any stands out; `select`
+fn has_query(label: &str, server_id: &str, query: &str) -> bool {
+    label.to_lowercase().contains(query) || server_id.to_lowercase().contains(query)
+}
+
+/// The ids of the hosts that [`options`] shows for `query`.
+pub(crate) fn matching(state: &State, query: &str) -> Vec<String> {
+    let manager = crate::state::host_id(state).map(|id| (id, host_display_label(state)));
+    let others = state.connected_hosts.iter().filter_map(|host| {
+        let id = host.server_id.as_option()?;
+        Some((id.as_str(), remote_label(state, host).to_owned()))
+    });
+    manager
+        .into_iter()
+        .chain(others)
+        .filter(|(id, label)| has_query(label, id, query))
+        .map(|(id, _)| id.to_owned())
+        .collect()
+}
+
+/// The hosts whose name or id has `query`. `current` is the one in use, if any stands out; `select`
 /// gets no id for the manager.
-pub(in crate::view) fn options(
+pub(crate) fn options(
     state: &State,
     t: &Theme,
     query: &str,
@@ -143,14 +162,14 @@ fn option(
         || host_display_label(state),
         |h| remote_label(state, h).to_owned(),
     );
-    if !query.is_empty() && !label.to_lowercase().contains(query) {
-        return None;
-    }
     let key = host.map_or("self", |h| h.registration_id.as_str());
     let server_id = id
         .as_deref()
         .or_else(|| crate::state::host_id(state))
         .unwrap_or_default();
+    if !has_query(&label, server_id, query) {
+        return None;
+    }
     let route = match (host, &state.connection) {
         (Some(_), _) => Some(Route::via(host_display_label(state))),
         (

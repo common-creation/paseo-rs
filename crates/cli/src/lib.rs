@@ -9,6 +9,7 @@ mod home;
 mod output;
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -24,6 +25,15 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Run the CLI with the process arguments.
 pub fn run() -> ExitCode {
     let arguments = or_onboard(std::env::args_os().collect());
+    if let Some(folder) = folder_to_open(&arguments) {
+        return match commands::desktop::open(folder.as_os_str()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                ExitCode::FAILURE
+            }
+        };
+    }
     let matches = match commands::root_command().try_get_matches_from(arguments) {
         Ok(matches) => matches,
         Err(error) => {
@@ -82,6 +92,23 @@ fn or_onboard(mut arguments: Vec<OsString>) -> Vec<OsString> {
         arguments.insert(at, "onboard".into());
     }
     arguments
+}
+
+/// `paseo-rs .` opens a folder in the desktop app. A command of the same name comes first.
+fn folder_to_open(arguments: &[OsString]) -> Option<PathBuf> {
+    let first = arguments.get(1)?;
+    let name = first.to_string_lossy();
+    if name.starts_with('-') || name == "help" {
+        return None;
+    }
+    let root = commands::root_command();
+    if root.get_subcommands().any(|command| {
+        command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
+    }) {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    commands::desktop::folder_argument(first, &cwd, std::env::home_dir().as_deref())
 }
 
 async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
@@ -204,6 +231,20 @@ mod tests {
         );
         assert_eq!(given(&["paseo-rs", "--help"]), ["paseo-rs", "--help"]);
         assert_eq!(given(&["paseo-rs", "ls"]), ["paseo-rs", "ls"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_no_command_opens_in_the_desktop() {
+        let folder = |argument: &str| {
+            folder_to_open(&["paseo-rs", argument].map(OsString::from)).map(|path| path.is_dir())
+        };
+        for argument in [".", "src"] {
+            assert_eq!(folder(argument), Some(true), "{argument}");
+        }
+        for argument in ["ls", "daemon", "help", "--home", "no-such-folder"] {
+            assert_eq!(folder(argument), None, "{argument}");
+        }
+        assert!(folder_to_open(&["paseo-rs".into()]).is_none());
     }
 
     #[test]

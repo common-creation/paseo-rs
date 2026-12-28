@@ -617,6 +617,8 @@ mod tests {
                 ..Default::default()
             }];
             assert_eq!(state.latest_rewind_modes().is_empty(), body.is_empty());
+            // The host is asked for the image, which is not on this computer.
+            state.live_mode = true;
             state.rewind_prompt("prompt-1", mode);
             state.set_composer_text(&key, "Too early".into());
             assert!(!crate::composer::can_send(&state));

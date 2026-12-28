@@ -409,6 +409,7 @@ pub(crate) fn plugin_counter_scene(state: &mut State) {
 /// The Settings page as the sidebar gear opens it, on 一般.
 pub(crate) fn settings_scene(state: &mut State) {
     default_scene(state);
+    state.cli_install = crate::cli_install::sample("/home/me".into());
     open_settings(state);
 }
 
@@ -2744,6 +2745,11 @@ pub(crate) static SCENES: SceneTable = &[
         new_workspace_form_plugin_items,
     ),
     ("new-workspace-form-hosts", new_workspace_form_hosts),
+    ("host-chooser", |state| {
+        new_workspace_form_hosts(state);
+        state.open_menu = None;
+        crate::open_project::scene(state);
+    }),
     (
         "new-workspace-form-ref-picker",
         new_workspace_form_ref_picker,

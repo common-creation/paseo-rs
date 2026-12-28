@@ -16,7 +16,7 @@ mod devices;
 pub(super) use devices::{confirm_dialog as confirm_tailscale, connect_phone};
 mod gallery;
 mod general;
-pub(super) mod host;
+pub(crate) mod host;
 mod host_appearance;
 pub(super) mod mcp_server;
 mod notifications;

@@ -49,6 +49,8 @@ impl Host {
         let Ok(exe) = std::env::current_exe() else {
             return Self::Search(Vec::new());
         };
+        // The desktop app installs the command as a link to the one next to the host.
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         let name = format!("paseo-plugin-host{}", std::env::consts::EXE_SUFFIX);
         // mbx also runs test executables under <profile>/build/<crate>/<hash>/out.
         let mbx_profile = exe

@@ -1580,6 +1580,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "new-workspace-form",
             "new-workspace-form-plugin-items",
             "new-workspace-form-hosts",
+            "host-chooser",
             "new-workspace-form-ref-picker",
             "setup-completed",
             "setup-failed",
@@ -1664,7 +1665,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("schedules-pane").is_some());
             continue;
         }
-        if name.starts_with("new-workspace-form") {
+        if name.starts_with("new-workspace-form") || name == "host-chooser" {
             assert!(rt.find("new-workspace-form").is_some());
             assert!(rt.find("workspace-tabs").is_none());
             assert!(rt.find("timeline-scroll").is_none());

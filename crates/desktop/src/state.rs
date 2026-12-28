@@ -1921,6 +1921,10 @@ pub enum MockOutgoingAction {
     },
     /// プロジェクトを追加: the live app asks for a folder first.
     AddProjectRequested,
+    /// Opens a window, for a folder when one was given.
+    OpenWindow {
+        folder: Option<String>,
+    },
     OpenProjectWindow {
         project_id: String,
         workspace_id: Option<String>,
@@ -2867,6 +2871,9 @@ pub struct State {
     /// A new window's one-shot target, resolved against its own directory.
     pub(crate) initial_project: Option<ProjectWindowTarget>,
     pub(crate) pending_agent_link: Option<crate::internal_link::AgentLink>,
+    /// The folder the window was opened for, until its project is there.
+    pub(crate) launch: Option<crate::open_project::Launch>,
+    pub(crate) cli_install: crate::cli_install::CliInstall,
     pub(crate) opened_plugin_notification: Option<crate::plugin_notifications::OpenedNotification>,
     pub(crate) directory_loaded: bool,
     /// Set until the host has listed its own workspaces.
@@ -3362,6 +3369,8 @@ impl Default for State {
             live_mode: false,
             initial_project: None,
             pending_agent_link: None,
+            launch: None,
+            cli_install: Default::default(),
             opened_plugin_notification: None,
             directory_loaded: false,
             saved_directory: None,
@@ -9257,6 +9266,7 @@ fn load_host_providers(state: &mut State) {
 /// Opens the Settings page in place of the workspace shell, on its 一般 section as upstream's
 /// `/settings` route redirects to `general` on desktop.
 pub(crate) fn open_settings(state: &mut State) {
+    state.cli_install.refresh();
     state.confirm_restart = false;
     state.remote_settings.confirm_update = false;
     state.history_controls.reopening = None;
@@ -9308,6 +9318,9 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         state.plugin_page = false;
     }
     state.shortcut_capture = None;
+    if section == SettingsSection::General {
+        state.cli_install.refresh();
+    }
     state.settings_section = section;
     state.settings_list = false;
     state.fetch_host_remote_data();

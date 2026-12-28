@@ -69,11 +69,8 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.enter_live_mode();
     state.attention.enable_os_notifications();
     state.attention.track_permission(waker.clone());
-    let role = if state.initial_project.is_some() {
-        WindowRole::Project
-    } else {
-        WindowRole::Primary
-    };
+    let role = state.quit_guard.role;
+    state.cli_install = crate::cli_install::CliInstall::find();
     if registers_click_waker(role) {
         crate::notifications::set_click_waker(waker.clone());
     }

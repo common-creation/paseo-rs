@@ -124,6 +124,21 @@ paseo_app_write_info_plist() {
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
 	<string>${name}</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>${PASEO_APP_EXECUTABLE}</string>
 	<key>CFBundleIconFile</key>
