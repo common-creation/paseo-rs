@@ -52,8 +52,8 @@ pub use agent_message_queue::{
     SqliteAgentMessageQueueStore, WithdrawStoreResult, create_sqlite_agent_message_queue_store,
 };
 pub use atomic_file::{
-    AtomicFileOperations, AtomicPlatform, SystemAtomicFileOperations, write_file_atomic,
-    write_file_atomic_with, write_json_file_atomic, write_json_file_atomic_with,
+    AtomicFileOperations, AtomicPlatform, SystemAtomicFileOperations, rename_with_windows_retry,
+    write_file_atomic, write_file_atomic_with, write_json_file_atomic, write_json_file_atomic_with,
 };
 pub use config::{
     AgentsConfig, AppConfig, ConfigError, DaemonConfig, FeaturesConfig, LogConfig,

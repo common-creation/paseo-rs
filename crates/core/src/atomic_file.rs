@@ -141,6 +141,22 @@ pub(crate) fn write_file_atomic_with_publication_check(
     Ok(())
 }
 
+/// Move a file or directory with the same bounded Windows retry as the atomic writer (upstream
+/// `renameWithWindowsRetry`). It blocks for up to a second while something holds the source open.
+pub fn rename_with_windows_retry(source: &Path, destination: &Path) -> io::Result<()> {
+    rename_with_windows_retry_with(source, destination, &mut SystemAtomicFileOperations::new())
+}
+
+fn rename_with_windows_retry_with(
+    source: &Path,
+    destination: &Path,
+    operations: &mut dyn AtomicFileOperations,
+) -> io::Result<()> {
+    replace_file(source, destination, operations, &mut |_| {
+        Ok(AtomicPublication::Replace)
+    })
+}
+
 fn temporary_path(file_path: &Path) -> PathBuf {
     let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
     let basename = file_path
@@ -287,11 +303,17 @@ where
 }
 
 fn is_retriable_windows_replace_failure(platform: AtomicPlatform, error: &io::Error) -> bool {
+    // std has no kind for these two, which Node reports as EBUSY.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
     platform == AtomicPlatform::Windows
-        && matches!(
+        && (matches!(
             error.kind(),
             ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
-        )
+        ) || matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ))
 }
 
 /// Serialize JSON with two-space indentation and atomically write it.
@@ -433,6 +455,53 @@ mod tests {
         );
         assert_eq!(operations.attempts.len(), 4);
         assert!(operations.now > 0);
+    }
+
+    #[test]
+    fn a_directory_moves_once_a_windows_lock_is_released() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (staging, installed) = (temp.path().join("staging"), temp.path().join("installed"));
+        fs::create_dir(&staging).expect("staging directory");
+        fs::write(staging.join("index.js"), "plugin").expect("plugin file");
+
+        let mut held = FakeOperations::new(
+            AtomicPlatform::Windows,
+            ErrorKind::PermissionDenied,
+            usize::MAX,
+        );
+        let error = rename_with_windows_retry_with(&staging, &installed, &mut held)
+            .expect_err("a lasting lock must surface");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(held.now, 1_000);
+        assert!(staging.join("index.js").exists() && !installed.exists());
+
+        let mut elsewhere =
+            FakeOperations::new(AtomicPlatform::Macos, ErrorKind::PermissionDenied, 1);
+        rename_with_windows_retry_with(&staging, &installed, &mut elsewhere)
+            .expect_err("only Windows retries");
+        assert!(elsewhere.waits.is_empty());
+
+        let mut released =
+            FakeOperations::new(AtomicPlatform::Windows, ErrorKind::PermissionDenied, 3);
+        rename_with_windows_retry_with(&staging, &installed, &mut released)
+            .expect("a released lock lets the move through");
+        assert_eq!(released.waits, [10, 20, 40]);
+        assert_eq!(
+            fs::read_to_string(installed.join("index.js")).expect("moved file"),
+            "plugin"
+        );
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn windows_sharing_and_lock_violations_are_transient() {
+        let retried = |platform, code| {
+            is_retriable_windows_replace_failure(platform, &io::Error::from_raw_os_error(code))
+        };
+        for code in [32, 33] {
+            assert!(retried(AtomicPlatform::Windows, code));
+            assert!(!retried(AtomicPlatform::Linux, code));
+        }
     }
 
     #[test]
