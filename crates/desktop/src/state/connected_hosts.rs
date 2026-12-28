@@ -14,6 +14,8 @@ pub(crate) struct HostManagement {
     pub appearance_menu: Option<HostAppearanceMenu>,
     pub picker_open: bool,
     pub adding: Option<AddHostForm>,
+    /// What the user has to confirm before the pairing link in `adding` is used.
+    pub confirming: Option<HostQuestion>,
     pub removing: Option<String>,
     pub pending: bool,
     pub error: Option<String>,
@@ -22,6 +24,7 @@ pub(crate) struct HostManagement {
 impl HostManagement {
     pub(super) fn close_dialog(&mut self) {
         self.adding = None;
+        self.confirming = None;
         self.removing = None;
     }
 }
@@ -351,6 +354,7 @@ pub(crate) fn apply_connected_hosts(
         Ok(directory) => {
             let was_online = state.settings_online();
             state.connected_hosts = directory.hosts;
+            state.connected_hosts_known = true;
             let manager = host_id(state).map(str::to_owned);
             let connected = state.connected_hosts.clone();
             state.host_directories.retain(|id, _| {
@@ -502,6 +506,7 @@ pub(crate) fn toggle_connected_host(state: &mut State, registration_id: String, 
         registration_id,
         enabled: Some(enabled),
         label: None,
+        connection: None,
     });
 }
 
@@ -552,6 +557,7 @@ pub(crate) fn sample_connected_hosts() -> Vec<ConnectedHost> {
             version: OptionalNullable::Value("0.20.3".into()),
             permissions: None,
             connected_at: OptionalNullable::Missing,
+            relay: None,
         },
     )
     .collect()

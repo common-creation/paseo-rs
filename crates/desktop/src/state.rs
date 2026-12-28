@@ -2716,6 +2716,8 @@ pub struct State {
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
     /// Whether the first connected-host directory request has finished.
     pub(crate) connected_hosts_loaded: bool,
+    /// Whether the manager has told its connected hosts, unlike a request that failed.
+    pub(crate) connected_hosts_known: bool,
     pub managed_host: Option<String>,
     pub(crate) remote_settings: RemoteSettings,
     pub(crate) mcp: McpServers,
@@ -3256,6 +3258,7 @@ impl Default for State {
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
             connected_hosts_loaded: false,
+            connected_hosts_known: false,
             managed_host: None,
             remote_settings: RemoteSettings::default(),
             mcp: McpServers::default(),
@@ -8649,6 +8652,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         apply_daemon_handshake(state, &info, changed_host);
     }
     state.connected_hosts_loaded = false;
+    state.connected_hosts_known = false;
     if routed {
         // A routed session is carried through the manager, so the manager is still online.
         if let Some(manager) = state.manager_server_info.clone() {

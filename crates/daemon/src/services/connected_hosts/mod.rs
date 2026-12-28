@@ -72,6 +72,7 @@ impl State {
     }
     fn summary(&self, row: &Saved) -> ConnectedHost {
         let mut host = row.host.clone();
+        host.relay = relay_identity(&row.connection);
         if let Some(link) = self.live.get(&host.registration_id) {
             host.version = link
                 .version
@@ -121,8 +122,33 @@ fn load(path: &Path) -> Result<Vec<Saved>, ()> {
         row.host.version = OptionalNullable::Missing;
         row.host.permissions = None;
         row.host.connected_at = OptionalNullable::Missing;
+        row.host.relay = None;
     }
     Ok(rows)
+}
+
+fn relay_identity(connection: &str) -> Option<HostRelayIdentity> {
+    let (offer, _) = paseo_relay::Offer::parse(connection)?.ok()?;
+    Some(HostRelayIdentity {
+        key_fingerprint: offer.key_fingerprint(),
+        key_hash: offer.key_hash(),
+        connection_hash: offer.connection_hash(),
+        server_id: offer.server_id,
+    })
+}
+
+/// `next` with what `saved` has to get in, when both lead to a daemon with the same key.
+fn with_credentials_of(saved: &str, next: String) -> String {
+    let read = |connection: &str| paseo_relay::Offer::parse(connection)?.ok();
+    let (Some((old, old_password)), Some((mut offer, password))) = (read(saved), read(&next))
+    else {
+        return next;
+    };
+    if old.server_id != offer.server_id || old.key_hash() != offer.key_hash() {
+        return next;
+    }
+    offer.protected |= old.protected;
+    offer.uri(password.or(old_password).as_deref())
 }
 
 fn connection_target(connection: &str) -> Result<target::Target, Error> {
@@ -416,16 +442,17 @@ impl ConnectedHostsService {
             version: OptionalNullable::Missing,
             permissions: None,
             connected_at: OptionalNullable::Missing,
+            relay: None,
         };
         let mut rows = state.rows.clone();
         rows.push(Saved {
-            host: host.clone(),
+            host,
             connection: input.connection,
         });
         self.commit(&mut state, rows).await?;
         self.start(&mut state, index);
         self.changed(&state);
-        Ok(host)
+        Ok(state.summary(&state.rows[index]))
     }
 
     fn manages(&self, ctx: &SessionContext, row: &Saved) -> bool {
@@ -456,13 +483,36 @@ impl ConnectedHostsService {
         self: &Arc<Self>,
         ctx: &SessionContext,
         id: &str,
-        p: HostsUpdatePatch,
+        mut p: HostsUpdatePatch,
     ) -> Result<ConnectedHost, Error> {
+        let replace = p.replace_identity == Some(true);
         let mut state = self.writable().await?;
-        let index = state.index(id)?;
+        let mut index = state.index(id)?;
+        if p.pairing == Some(true)
+            && let Some(connection) = &mut p.connection
+            && self.manages(ctx, &state.rows[index])
+        {
+            let before = state.rows[index].connection.clone();
+            let pinned = state.rows[index].host.server_id.0.clone();
+            let pinned = pinned.filter(|_| !replace);
+            if !replace {
+                *connection = with_credentials_of(&before, std::mem::take(connection));
+            }
+            // It takes a while, and the other hosts go on meanwhile.
+            drop(state);
+            self.try_pairing(id, connection, pinned.as_deref())
+                .await?;
+            state = self.writable().await?;
+            index = state.index(id)?;
+            if state.rows[index].connection != before {
+                return Err(error(
+                    "host_changed",
+                    "The host was changed meanwhile. Try again.",
+                ));
+            }
+        }
         let mut rows = state.rows.clone();
         let row = &mut rows[index];
-        let replace = p.replace_identity == Some(true);
         let restart = p.connection.is_some() || p.enabled.is_some() || replace;
         if (p.connection.is_some() || p.metadata.is_some() || replace) && !self.manages(ctx, row) {
             return Err(error(

@@ -392,6 +392,28 @@ fn authentication_failed() -> Error {
     )
 }
 
+fn server_changed() -> Error {
+    error(
+        "server_id_mismatch",
+        "Daemon identity changed. Verify the destination and explicitly replace its identity.",
+    )
+}
+
+fn self_host() -> Error {
+    error(
+        "self_host",
+        "This connection reaches this daemon. Remove it or replace the connection.",
+    )
+}
+
+fn serves_host_links(info: &ServerInfoStatusPayload) -> bool {
+    info.features.as_ref().is_some_and(|features| {
+        ["connectedHosts", "hostMultiplexing"]
+            .iter()
+            .all(|key| features.get(*key) == Some(&Value::Bool(true)))
+    })
+}
+
 fn offline() -> Error {
     error(
         "host_offline",
@@ -721,10 +743,7 @@ impl ConnectedHostsService {
         let server = info.server_id.as_str();
         if let Some(pin) = &state.rows[index].host.server_id.0 {
             if pin != server {
-                return Err(error(
-                    "server_id_mismatch",
-                    "Daemon identity changed. Verify the destination and explicitly replace its identity.",
-                ));
+                return Err(server_changed());
             }
         } else {
             let mut rows = state.rows.clone();
@@ -733,10 +752,7 @@ impl ConnectedHostsService {
             self.changed(&state);
         }
         if server == self.identity.server_id {
-            return Err(error(
-                "self_host",
-                "This connection reaches this daemon. Remove it or replace the connection.",
-            ));
+            return Err(self_host());
         }
         if state.rows[..index]
             .iter()
@@ -747,11 +763,7 @@ impl ConnectedHostsService {
                 "Another registration already owns this daemon. Remove the duplicate registration.",
             ));
         }
-        if !info.features.as_ref().is_some_and(|features| {
-            ["connectedHosts", "hostMultiplexing"]
-                .iter()
-                .all(|key| features.get(*key) == Some(&Value::Bool(true)))
-        }) {
+        if !serves_host_links(&info) {
             return Err(error(
                 "unsupported_capability",
                 "Update the destination daemon to use connected hosts; retrying automatically.",
@@ -770,24 +782,74 @@ impl ConnectedHostsService {
         Ok(link)
     }
 
-    async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
-        let (socket, info, ssh_process) = {
-            let ssh_slot: StdMutex<Option<Arc<SshProcess>>> = StdMutex::new(None);
-            match timeout(
-                Duration::from_secs(10),
-                self.dial(id, connection, &ssh_slot),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    // A dial deadline can fire after authentication failure was already
-                    // printed to stderr, so classify what was read before calling it offline.
-                    let process = ssh_slot.lock().unwrap().clone();
-                    return Err(dial_failure(process.as_ref(), offline()).await);
-                }
+    async fn dial_in_time(
+        &self,
+        id: &str,
+        connection: &str,
+    ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
+        let ssh_slot: StdMutex<Option<Arc<SshProcess>>> = StdMutex::new(None);
+        match timeout(
+            Duration::from_secs(10),
+            self.dial(id, connection, &ssh_slot),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // A dial deadline can fire after authentication failure was already
+                // printed to stderr, so classify what was read before calling it offline.
+                let process = ssh_slot.lock().unwrap().clone();
+                Err(dial_failure(process.as_ref(), offline()).await)
             }
+        }
+    }
+
+    /// Whether the link of a daemon gets in there, before it replaces what is saved (upstream
+    /// `probeAndUpsertOffer`).
+    pub(super) async fn try_pairing(
+        &self,
+        id: &str,
+        connection: &str,
+        pinned: Option<&str>,
+    ) -> Result<(), Error> {
+        let expected = target::parse(connection)?
+            .relay
+            .map(|offer| offer.server_id);
+        let Some(expected) = expected else {
+            return Err(error("invalid_connection", "This is not a pairing link."));
         };
+        if pinned.is_some_and(|pinned| pinned != expected) {
+            return Err(server_changed());
+        }
+        // The session of the host itself goes on under its own client ID.
+        let tried = self
+            .dial_in_time(&format!("{id}-pairing"), connection)
+            .await;
+        let (mut socket, info, _) = tried.map_err(|failure| match failure.code.as_str() {
+            "host_offline" => error("host_offline", "Cannot reach host. Check the connection."),
+            _ => failure,
+        })?;
+        let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
+        if info.server_id.as_str() != expected {
+            return Err(error(
+                "server_id_mismatch",
+                "The link leads to another daemon than it says.",
+            ));
+        }
+        if expected == self.identity.server_id {
+            return Err(self_host());
+        }
+        if !serves_host_links(&info) {
+            return Err(error(
+                "unsupported_capability",
+                "Update the destination daemon to use connected hosts.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
+        let (socket, info, ssh_process) = self.dial_in_time(id, connection).await?;
         let (tx, rx) = mpsc::channel(256);
         let link = match self.accept(id, info, tx.clone()).await {
             Ok(link) => link,

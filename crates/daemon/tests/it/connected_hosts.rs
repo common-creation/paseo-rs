@@ -119,6 +119,27 @@ async fn persistence_and_crud() {
 }
 
 #[tokio::test]
+async fn a_relay_host_tells_its_identity_without_its_key() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let key = "q83vASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4k";
+    let saved = format!("relay://127.0.0.1:1/srv?key={key}&security=protected&password=secret");
+    let request = json!({"type":"hosts.add.request","input":{"connection":saved}});
+    let host = client.request(request, "hosts.add.response").await["host"].clone();
+    assert_eq!(host["relay"]["serverId"], "srv");
+    assert_eq!(host["relay"]["keyFingerprint"], "q83v ASNF … vASN FZ4k");
+    assert!(!host.to_string().contains(key), "{host}");
+    assert!(!host.to_string().contains("secret"), "{host}");
+
+    let rows = std::fs::read(home.path().join("hosts.json")).unwrap();
+    let rows: Value = serde_json::from_slice(&rows).unwrap();
+    assert_eq!(rows[0]["connection"], saved);
+    assert!(rows[0].get("relay").is_none());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn trusted_tls_forwards_with_password() {
     let (ah, bh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let hash = paseo_core::auth::bcrypt_hash("private", 4).unwrap();

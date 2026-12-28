@@ -3968,6 +3968,10 @@ impl<'de> Deserialize<'de> for ServerInfoStatusLiteral {
     }
 }
 
+/// The daemon tells the relay identity of its connected hosts and tries a pairing link before it
+/// replaces one (`HostsUpdatePatch::pairing`). Only Paseo.rs daemons have it.
+pub const HOST_PAIRING_UPDATES_FEATURE: &str = "hostPairingUpdates";
+
 fn is_known_boolean_server_feature(key: &str) -> bool {
     matches!(
         key,
@@ -4077,6 +4081,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | WORKSPACE_MARK_UNREAD_FEATURE
             | "hubRelationship"
             | "relayProtectedSecurity"
+            | HOST_PAIRING_UPDATES_FEATURE
             | "projectGithubClone"
             | "workspaceGithubRepositorySearch"
             | "projectCreateDirectory"

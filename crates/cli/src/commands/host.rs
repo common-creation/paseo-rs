@@ -164,6 +164,7 @@ fn patch(
         enabled: None,
         connection: args.get_one::<String>("connection").cloned(),
         replace_identity: args.get_flag("replace-identity").then_some(true),
+        pairing: None,
     })
 }
 

@@ -2,7 +2,9 @@
 //! what that way asks for.
 use super::connected_hosts::normalize_connected_host;
 use super::*;
+use crate::bridge::HostConnectionChange;
 use paseo_client::{DaemonTransport, parse_daemon_endpoint, target_with_password};
+use paseo_protocol::{ConnectedHost, HostStatus};
 
 const DEFAULT_PORT: &str = "6767";
 
@@ -25,6 +27,63 @@ pub(crate) struct AddHostForm {
     pub use_tls: bool,
     pub password: TextEdit,
     pub label: TextEdit,
+    /// What the user agreed to, so a link that failed is not asked about twice.
+    approved: Option<HostQuestion>,
+}
+
+/// What a pairing link would do that the user has to agree to (upstream
+/// `HostConfirmationQuestion`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostQuestion {
+    pub server_id: String,
+    /// The key of the link, for the user to compare with what the daemon shows.
+    pub key: String,
+    pub relay: String,
+    pub change: HostChange,
+    connection_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostChange {
+    New,
+    /// The host has another way or none over a relay.
+    Connection {
+        saved_label: String,
+    },
+    /// The host has another key. Agreeing replaces it and drops the saved password.
+    Key {
+        saved_label: String,
+        saved_key: String,
+    },
+}
+
+/// The question about a pairing link, or none when it matches the saved host.
+fn host_question(
+    offer: &paseo_client::Offer,
+    saved: Option<&ConnectedHost>,
+) -> Option<HostQuestion> {
+    let change = match saved {
+        None => HostChange::New,
+        Some(host) => {
+            let saved_label = host.label.0.clone().filter(|label| !label.is_empty());
+            let saved_label = saved_label.unwrap_or_else(|| offer.server_id.clone());
+            match &host.relay {
+                Some(saved) if saved.key_hash != offer.key_hash() => HostChange::Key {
+                    saved_label,
+                    saved_key: saved.key_fingerprint.clone(),
+                },
+                Some(saved) if saved.connection_hash == offer.connection_hash() => return None,
+                _ => HostChange::Connection { saved_label },
+            }
+        }
+    };
+    Some(HostQuestion {
+        server_id: offer.server_id.clone(),
+        key: offer.key_fingerprint(),
+        relay: offer.relay.endpoint.clone(),
+        change,
+        connection_hash: offer.connection_hash(),
+    })
 }
 
 /// What an address says about the fields of the form.
@@ -99,6 +158,7 @@ impl AddHostForm {
             use_tls: false,
             password: TextEdit::default().secure(),
             label: TextEdit::new(""),
+            approved: None,
         }
     }
 
@@ -255,6 +315,7 @@ pub(crate) fn edit_add_host(state: &mut State) -> &mut AddHostForm {
 
 pub(crate) fn submit_connected_host(state: &mut State) {
     let lang = state.settings.lang();
+    let supports_updates = state.manager_supports(paseo_protocol::HOST_PAIRING_UPDATES_FEATURE);
     let management = &mut state.host_management;
     if management.pending {
         return;
@@ -271,11 +332,85 @@ pub(crate) fn submit_connected_host(state: &mut State) {
     };
     let label = form.label.text.trim();
     let label = (!label.is_empty()).then(|| label.to_owned());
-    connected_hosts::send_change(state, |server_id| BridgeCommand::AddConnectedHost {
+    let endpoint = parse_daemon_endpoint(&connection).ok();
+    let has_password = endpoint.as_ref().is_some_and(|own| own.password.is_some());
+    let Some(DaemonTransport::Relay(offer)) = endpoint.map(|own| own.transport) else {
+        connected_hosts::send_change(state, |server_id| BridgeCommand::AddConnectedHost {
+            server_id,
+            connection,
+            label,
+        });
+        return;
+    };
+    if !state.connected_hosts_known {
+        management.error = Some(tr(lang, "ホストが利用できません").to_owned());
+        return;
+    }
+    let hosts = &state.connected_hosts;
+    // One with a key to compare comes first.
+    let saved = hosts
+        .iter()
+        .find(|host| {
+            let relay = host.relay.as_ref();
+            relay.is_some_and(|relay| relay.server_id == offer.server_id)
+        })
+        .or_else(|| {
+            let server_id = Some(&offer.server_id);
+            hosts
+                .iter()
+                .find(|host| host.server_id.0.as_ref() == server_id)
+        });
+    if saved.is_some() && !supports_updates {
+        // It would replace the saved connection without telling whether the key is another one.
+        management.error =
+            Some(tr(lang, "これを使用するにはホストを更新してください。").to_owned());
+        return;
+    }
+    let question = host_question(&offer, saved);
+    if question.is_some() && question != form.approved {
+        management.confirming = question;
+        return;
+    }
+    let Some(saved) = saved else {
+        connected_hosts::send_change(state, |server_id| BridgeCommand::AddConnectedHost {
+            server_id,
+            connection,
+            label,
+        });
+        return;
+    };
+    let online = saved.enabled && saved.status == HostStatus::Online;
+    if question.is_none() && online && label.is_none() && !has_password {
+        // It is connected this way already.
+        management.close_dialog();
+        return;
+    }
+    let registration_id = saved.registration_id.clone();
+    let replace_identity =
+        question.is_some_and(|question| matches!(question.change, HostChange::Key { .. }));
+    connected_hosts::send_change(state, |server_id| BridgeCommand::UpdateConnectedHost {
         server_id,
-        connection,
+        registration_id,
+        enabled: Some(true),
         label,
+        connection: Some(HostConnectionChange {
+            connection,
+            replace_identity,
+        }),
     });
+}
+
+/// Answers the question about the pairing link. The saved hosts can have changed since, and then
+/// it is asked anew.
+pub(crate) fn answer_host_question(state: &mut State, agreed: bool) {
+    let management = &mut state.host_management;
+    let Some(question) = management.confirming.take() else {
+        return;
+    };
+    if agreed && let Some(form) = &mut management.adding {
+        form.approved = Some(question);
+        submit_connected_host(state);
+    }
 }
 
 #[cfg(test)]

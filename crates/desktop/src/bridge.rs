@@ -706,6 +706,14 @@ pub enum UploadSource {
     Bytes(Arc<[u8]>),
 }
 
+/// Another way to a registered host. It can hold a password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostConnectionChange {
+    pub connection: String,
+    /// The host may be another daemon than before, which must not get the saved password.
+    pub replace_identity: bool,
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
@@ -877,6 +885,7 @@ pub enum BridgeCommand {
         registration_id: String,
         enabled: Option<bool>,
         label: Option<String>,
+        connection: Option<HostConnectionChange>,
     },
     RemoveConnectedHost {
         server_id: String,
@@ -7692,9 +7701,16 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             registration_id,
             enabled,
             label,
+            connection,
         } => {
+            let replace = connection
+                .as_ref()
+                .is_some_and(|change| change.replace_identity);
             let patch = paseo_protocol::HostsUpdatePatch {
                 enabled,
+                pairing: connection.is_some().then_some(true),
+                connection: connection.map(|change| change.connection),
+                replace_identity: replace.then_some(true),
                 label: label
                     .map(paseo_protocol::OptionalNullable::Value)
                     .unwrap_or_default(),

@@ -59,6 +59,24 @@ pub struct ConnectedHost {
     pub permissions: Option<Vec<DaemonPermission>>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub connected_at: OptionalNullable<String>,
+    /// Which daemon the pairing link of the host was for. Only Paseo.rs daemons tell.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt"
+    )]
+    pub relay: Option<HostRelayIdentity>,
+}
+
+/// What tells whether a pairing link leads to the same daemon, without what lets one in.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRelayIdentity {
+    pub server_id: String,
+    /// The daemon's key for people to compare.
+    pub key_fingerprint: String,
+    pub key_hash: String,
+    pub connection_hash: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -134,6 +152,15 @@ pub struct HostsUpdatePatch {
         deserialize_with = "opt"
     )]
     pub replace_identity: Option<bool>,
+    /// The connection is a pairing link's. It has to work before it replaces the saved one, whose
+    /// password and required security it takes over when it leads to a daemon with the same key.
+    /// Only Paseo.rs daemons know it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt"
+    )]
+    pub pairing: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

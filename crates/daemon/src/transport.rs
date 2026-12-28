@@ -1454,6 +1454,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("hopliteProvider".into(), Value::Bool(true)),
                 ("connectedHosts".into(), Value::Bool(true)),
                 ("hostMultiplexing".into(), Value::Bool(true)),
+                (
+                    paseo_protocol::HOST_PAIRING_UPDATES_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
                 ("relayConfig".into(), Value::Bool(true)),
                 ("relayProtectedSecurity".into(), Value::Bool(true)),
                 ("networkTunnel".into(), Value::Bool(true)),

@@ -105,6 +105,10 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     if !state.manager_supports("connectedHosts") {
         return;
     }
+    if let Some(question) = &management.confirming {
+        super::add_host::confirmation(state, question, t, kit, layer);
+        return;
+    }
     if let Some(form) = &management.adding {
         super::add_host::dialog(state, form, t, kit, layer);
         return;

@@ -576,6 +576,7 @@ mod tests {
                 .features
                 .insert("connectedHosts".into());
             s.connected_hosts = crate::state::sample_connected_hosts();
+            s.connected_hosts_known = true;
         });
         rt.frame(0.0);
         (rt, rx)
@@ -992,14 +993,113 @@ mod tests {
         rt.click("connected-host-password");
         rt.paste("secret");
         rt.click("connected-host-add-confirm");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            BridgeCommand::AddConnectedHost {
-                server_id: "test-host".into(),
-                connection: format!("{link}&password=secret"),
-                label: None
+        // The user sees where the link leads first, and can go back to it.
+        assert!(rx.try_recv().is_err());
+        let shown = |rt: &rune::Runtime<State>, value: &str| {
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some(value))
+        };
+        for value in ["srv", "k", "relay.example:443"] {
+            assert!(shown(&rt, value), "{value}");
+        }
+        rt.click("host-confirmation-cancel");
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-add-confirm");
+        rt.click("host-confirmation-connect");
+        let add = BridgeCommand::AddConnectedHost {
+            server_id: "test-host".into(),
+            connection: format!("{link}&password=secret"),
+            label: None,
+        };
+        assert_eq!(rx.try_recv().unwrap(), add);
+        // Trying again after a failure does not ask again.
+        rt.update(|s, _| {
+            crate::state::apply_connected_host_change(s, "test-host".into(), Err("offline".into()))
+        });
+        rt.frame(0.0);
+        rt.click("connected-host-add-confirm");
+        assert_eq!(rx.try_recv().unwrap(), add);
+    }
+
+    #[test]
+    fn a_link_to_a_saved_host_changes_it_after_asking() {
+        let identity = |link: &str| {
+            let endpoint = paseo_client::parse_daemon_endpoint(link).unwrap();
+            let paseo_client::DaemonTransport::Relay(offer) = endpoint.transport else {
+                panic!("a relay link");
+            };
+            paseo_protocol::HostRelayIdentity {
+                server_id: offer.server_id.clone(),
+                key_fingerprint: offer.key_fingerprint(),
+                key_hash: offer.key_hash(),
+                connection_hash: offer.connection_hash(),
             }
-        );
+        };
+        let saved = "relay://relay.example:443/srv?key=saved&ssl=true";
+        for (link, asks, replaces) in [
+            (saved.to_owned(), false, false),
+            (saved.replace("&ssl=true", ""), true, false),
+            (saved.replace("relay.example", "other.example"), true, false),
+            (saved.replace("key=saved", "key=other"), true, true),
+        ] {
+            let (mut rt, rx) = connected_hosts_settings();
+            rt.update(|s, _| {
+                let host = &mut s.connected_hosts[1];
+                host.server_id = paseo_protocol::RequiredNullable::value("srv".into());
+                host.relay = Some(identity(saved));
+                // Another registration of the daemon has no key to compare.
+                s.connected_hosts[0].server_id = host.server_id.clone();
+                s.connected_hosts_known = false;
+            });
+            rt.click("connected-host-add");
+            rt.click("add-host-method-pair-link");
+            rt.paste(&link);
+            // Nothing is sent while the saved hosts are unknown.
+            rt.click("connected-host-add-confirm");
+            assert!(rt.state.host_management.error.is_some());
+            assert!(rx.try_recv().is_err());
+            rt.update(|s, _| s.connected_hosts_known = true);
+            // A daemon that cannot tell the keys apart never replaces one.
+            rt.click("connected-host-add-confirm");
+            assert!(rt.state.host_management.error.is_some());
+            assert!(rt.find("host-confirmation-connect").is_none());
+            assert!(rx.try_recv().is_err());
+            rt.update(|s, _| {
+                let features = &mut s.server_info.as_mut().unwrap().features;
+                features.insert(paseo_protocol::HOST_PAIRING_UPDATES_FEATURE.into());
+            });
+            rt.click("connected-host-add-confirm");
+            assert_eq!(rt.find("host-confirmation-connect").is_some(), asks);
+            if asks {
+                assert!(rx.try_recv().is_err());
+                let texts: Vec<_> = rt
+                    .elements()
+                    .iter()
+                    .filter_map(|el| el.text.clone())
+                    .collect();
+                let shows = |key: &str| texts.iter().any(|text| &**text == key);
+                assert_eq!(
+                    (shows("save d"), shows("othe r")),
+                    (true, replaces),
+                    "{link}"
+                );
+                rt.click("host-confirmation-connect");
+            }
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                BridgeCommand::UpdateConnectedHost {
+                    server_id: "test-host".into(),
+                    registration_id: "reg-offline".into(),
+                    enabled: Some(true),
+                    label: None,
+                    connection: Some(crate::bridge::HostConnectionChange {
+                        connection: link,
+                        replace_identity: replaces,
+                    }),
+                }
+            );
+        }
     }
 
     #[test]
@@ -1025,7 +1125,8 @@ mod tests {
                 server_id: "test-host".into(),
                 registration_id: "reg-online".into(),
                 enabled: Some(false),
-                label: None
+                label: None,
+                connection: None,
             }
         );
     }
