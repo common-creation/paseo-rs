@@ -381,6 +381,73 @@ async fn suggestions_group_and_exclude_added_projects() {
     daemon.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn suggestions_count_pruned_worktrees_toward_their_repository() {
+    use paseo_core::agent_storage::{AgentStorage, StoredAgentRecord};
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (app, notes) = (root.join("app"), root.join("notes"));
+    fs::create_dir(&notes).unwrap();
+    let output = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let worktrees = home.path().join("worktrees/a1b2c3d4");
+    let pruned = worktrees.join("hulking-robin");
+    fs::create_dir_all(&pruned).unwrap();
+    fs::write(
+        pruned.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            app.join(".git/worktrees/hulking-robin").display()
+        ),
+    )
+    .unwrap();
+    let leftover = worktrees.join("busy-eagle");
+    fs::create_dir_all(leftover.join(".dev")).unwrap();
+    let storage = AgentStorage::new(home.path().join("agents"));
+    for (id, cwd, day) in [
+        ("app", &app, 1),
+        ("pruned", &pruned, 3),
+        ("leftover", &leftover, 3),
+        ("notes", &notes, 2),
+    ] {
+        storage
+            .upsert(StoredAgentRecord::minimal(
+                id,
+                "claude",
+                cwd.to_string_lossy(),
+                format!("2025-01-0{day}T00:00:00.000Z"),
+            ))
+            .unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let result = client
+        .call(json!({"type":"project.suggestions.request","since":"2025-01-01T00:00:00.000Z"}))
+        .await;
+    let found: Vec<_> = result["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|suggestion| {
+            (
+                suggestion["rootPath"].clone(),
+                suggestion["sessionCount"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [(json!(app), json!(2)), (json!(notes), json!(1))],
+        "{result}"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn github_offline_search_and_clone() {

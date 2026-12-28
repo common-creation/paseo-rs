@@ -215,11 +215,18 @@ impl<R: ProcessRunner> GitClient<R> {
         let common_path = resolve_git_rev_parse_path(cwd, &common);
         let common_identity = normalize_path_for_identity(&common_path.to_string_lossy());
         let common_path = PathBuf::from(&common_identity);
-        let main = if common_path.file_name().and_then(|value| value.to_str()) == Some(".git") {
-            common_path
-                .parent()
-                .map(|value| normalize_path_for_identity(&value.to_string_lossy()))
-                .filter(|main| main != &root_identity)
+        let common_parent = common_path
+            .parent()
+            .filter(|_| common_path.file_name().is_some_and(|name| name == ".git"))
+            .map(|value| normalize_path_for_identity(&value.to_string_lossy()));
+        // Checked before the common directory's own location: `git worktree list` names the Git
+        // directory, not the working tree, for a repository created with `--separate-git-dir`.
+        let main = if common_parent.as_ref() == Some(&root_identity)
+            || self.is_main_checkout(cwd, &common_identity)?
+        {
+            None
+        } else if common_parent.is_some() {
+            common_parent
         } else {
             let selected = select_main_checkout(&self.worktree_entries(cwd)?, &common_identity);
             (selected != root_identity).then_some(selected)
@@ -230,6 +237,13 @@ impl<R: ProcessRunner> GitClient<R> {
             remote_url: remote,
             main_repo_root: main,
         })
+    }
+
+    /// Upstream `isMainCheckoutRoot`: a main checkout's `.git` leads straight to the common
+    /// directory, a linked worktree's to `<common dir>/worktrees/<name>`.
+    fn is_main_checkout(&self, cwd: &Path, common_identity: &str) -> io::Result<bool> {
+        let git_dir = self.git(cwd, &["rev-parse", "--absolute-git-dir"])?;
+        Ok(normalize_path_for_identity(&git_dir) == common_identity)
     }
 
     /// The git directory of a bare repository when `cwd` is that directory itself; `None` for a

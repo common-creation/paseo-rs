@@ -6,10 +6,14 @@ use super::{
 };
 use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
 use paseo_core::{
-    paths::{are_equivalent_paths, last_path_segment, normalize_path_for_identity},
+    paths::{
+        are_equivalent_paths, is_realpath_inside_root, last_path_segment,
+        normalize_path_for_identity, resolve_path_string,
+    },
     registry::{ProjectAllocationInput, generate_workspace_id, get_or_create_active_project},
     workspace_provisioning::{
         GitClient, SystemProcessRunner, expand_tilde, project_kind_for_checkout,
+        resolve_paseo_worktrees_base_root,
     },
 };
 use paseo_protocol::{
@@ -25,11 +29,13 @@ use paseo_protocol::{
     WireBool, WorkspaceGithubSearchRepositoriesRequestPayload,
     WorkspaceGithubSearchRepositoriesResponsePayload,
 };
+use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::Path,
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::task::spawn_blocking;
@@ -439,6 +445,32 @@ struct SuggestionSession {
     metadata: bool,
 }
 
+/// Upstream `resolveLeftoverWorktree`: a folder git no longer reads as a checkout. Archiving a
+/// worktree leaves the folder behind when it still holds files, and git may have pruned the
+/// worktree already. Its `.git` file still names the repository, so its sessions count toward
+/// that repository. Any other folder in Paseo's worktrees root is not a project, and a plain
+/// folder elsewhere is suggested as itself.
+fn resolve_leftover_worktree(cwd: String, worktrees_root: &Path) -> Option<String> {
+    if let Some(main) = read_pruned_worktree_main_root(&cwd)
+        && Path::new(&main).is_dir()
+    {
+        return Some(main);
+    }
+    (!is_realpath_inside_root(&worktrees_root.to_string_lossy(), &cwd)).then_some(cwd)
+}
+
+fn read_pruned_worktree_main_root(cwd: &str) -> Option<String> {
+    static WORKTREE_GITDIR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^gitdir:\s*(.+?)[\\/]\.git[\\/]worktrees[\\/][^\\/]+[\\/]?\s*$")
+            .expect("valid pattern")
+    });
+    let pointer = fs::read_to_string(Path::new(cwd).join(".git")).ok()?;
+    let main = WORKTREE_GITDIR.captures(&pointer)?.get(1)?.as_str();
+    Some(resolve_path_string(
+        &Path::new(cwd).join(main).to_string_lossy(),
+    ))
+}
+
 fn suggestions(
     inner: &WorkspaceServiceInner,
     history: Vec<(paseo_agent::PersistedSession, i64)>,
@@ -507,6 +539,10 @@ fn suggestions(
     }
     sessions.extend(by_id.into_values());
     sessions.sort_by_key(|session| std::cmp::Reverse(session.time));
+    let worktrees_root = resolve_paseo_worktrees_base_root(
+        &inner.paseo_home,
+        crate::services::worktrees_root(&inner.paseo_home).as_deref(),
+    );
     let mut roots = HashMap::new();
     let mut groups = HashMap::new();
     for session in sessions.into_iter().take(SESSION_LIMIT) {
@@ -524,7 +560,8 @@ fn suggestions(
             }
             .checkout(Path::new(&cwd))
             .map(|git| git.main_repo_root.unwrap_or(git.root_path))
-            .unwrap_or(cwd);
+            .ok()
+            .or_else(|| resolve_leftover_worktree(cwd, &worktrees_root))?;
             (Path::new(&root).parent().is_some() && Path::new(&root).is_dir()).then_some(root)
         }) else {
             continue;
