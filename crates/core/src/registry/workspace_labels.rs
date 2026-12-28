@@ -5,6 +5,7 @@
 use super::{Cache, WorkspaceRecord, WorkspaceRegistry, read_disk_baseline};
 use crate::{storage_json::optional_nonnull, write_json_file_atomic};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{fs, io, path::Path};
 
 pub const STORAGE_UNCERTAIN: &str =
@@ -54,6 +55,25 @@ fn read_optional<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     read_disk_baseline(path)?
         .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
         .transpose()
+}
+
+/// Labels as another version may have stored them, after `repair` had a look at each.
+fn read_labels<T: DeserializeOwned>(
+    path: &Path,
+    lists: &[&str],
+    repair: fn(&mut Value),
+) -> io::Result<Option<T>> {
+    let Some(mut stored) = read_optional::<Value>(path)? else {
+        return Ok(None);
+    };
+    if lists.is_empty() {
+        stored.as_array_mut().into_iter().flatten().for_each(repair);
+    }
+    for list in lists {
+        let labels = stored.get_mut(list).and_then(Value::as_array_mut);
+        labels.into_iter().flatten().for_each(repair);
+    }
+    serde_json::from_value(stored).map(Some).map_err(Into::into)
 }
 
 /// The daemon supplies its wire definition type so the on-disk palette is
@@ -114,13 +134,15 @@ pub struct LabelEdit<L> {
 }
 
 impl<L: Clone + PartialEq + Serialize + DeserializeOwned> WorkspaceLabelCatalog<L> {
-    pub fn open(workspaces: &WorkspaceRegistry) -> io::Result<Self> {
+    /// `repair` changes what a stored label has that `L` would refuse.
+    pub fn open(workspaces: &WorkspaceRegistry, repair: fn(&mut Value)) -> io::Result<Self> {
         let mut catalog = Self {
             workspaces: workspaces.clone(),
             labels: Vec::new(),
         };
         let path = catalog.transaction_path();
-        let transaction = read_optional::<Transaction<L>>(&path)?;
+        let lists = ["beforeLabels", "afterLabels"];
+        let transaction = read_labels::<Transaction<L>>(&path, &lists, repair)?;
         if let Some(tx) = &transaction
             && tx.phase == Phase::Prepared
         {
@@ -129,7 +151,7 @@ impl<L: Clone + PartialEq + Serialize + DeserializeOwned> WorkspaceLabelCatalog<
         } else {
             // A committed marker is cleanup only. Newer writes can already
             // exist, so never replay either of its images.
-            catalog.labels = read_optional(&catalog.catalog_path())?.unwrap_or_default();
+            catalog.labels = read_labels(&catalog.catalog_path(), &[], repair)?.unwrap_or_default();
             if transaction.is_some() {
                 let _ = fs::remove_file(path);
             }
@@ -450,7 +472,7 @@ mod tests {
         second.workspace_id = "second".into();
         second.labels = Some(vec!["Other".into(), "CURRENT".into()]);
         registry.upsert(second).unwrap();
-        let mut store = WorkspaceLabelCatalog::<Value>::open(&registry).unwrap();
+        let mut store = WorkspaceLabelCatalog::<Value>::open(&registry, |_| ()).unwrap();
         store.labels = vec![
             json!({"name":"Current","color":"red"}),
             json!({"name":"Other","color":"blue"}),
@@ -506,7 +528,7 @@ mod tests {
             );
         }
         assert_eq!(
-            WorkspaceLabelCatalog::<Value>::open(&registry)
+            WorkspaceLabelCatalog::<Value>::open(&registry, |_| ())
                 .unwrap()
                 .labels()
                 .len(),
@@ -538,7 +560,7 @@ mod tests {
                 "afterWorkspaces": [{"workspaceId":"w","labels":["After"],"updatedAt":"after"}]
             });
             write_json_file_atomic(&journal, &transaction).unwrap();
-            let loaded = WorkspaceLabelCatalog::<Value>::open(&registry).unwrap();
+            let loaded = WorkspaceLabelCatalog::<Value>::open(&registry, |_| ()).unwrap();
             assert!(!journal.exists());
             let expected = if phase == "prepared" {
                 &transaction["beforeLabels"]
@@ -581,7 +603,7 @@ mod tests {
     fn failed_catalog_rollback_freezes_registry_until_recovery() {
         let home = tempfile::tempdir().unwrap();
         let registry = seed(home.path());
-        let mut store = WorkspaceLabelCatalog::<Value>::open(&registry).unwrap();
+        let mut store = WorkspaceLabelCatalog::<Value>::open(&registry, |_| ()).unwrap();
         // Make the catalog destination unavailable even for rollback.
         fs::create_dir(store.catalog_path()).unwrap();
         let result = store.commit_assignment("w", "now".into(), |labels, names| {
@@ -607,7 +629,7 @@ mod tests {
         );
         fs::remove_dir(store.catalog_path()).unwrap();
         let restarted = WorkspaceRegistry::new(registry.path());
-        WorkspaceLabelCatalog::<Value>::open(&restarted).unwrap();
+        WorkspaceLabelCatalog::<Value>::open(&restarted, |_| ()).unwrap();
         assert!(!store.transaction_path().exists());
         assert_eq!(restarted.list_all().unwrap(), registry.list_all().unwrap());
         assert!(restarted.archive("w", "later").unwrap());

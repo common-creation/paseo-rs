@@ -9,7 +9,7 @@ use paseo_core::registry::workspace_labels::{
     LabelAssignment, LabelError, LabelRules, WorkspaceLabelCatalog,
 };
 use paseo_protocol::{
-    DirectorySyncMode, SessionOutboundMessage, SubscribeRequest,
+    DirectorySyncMode, SessionOutboundMessage, SubscribeRequest, WORKSPACE_LABEL_COLORS,
     WorkspaceLabelAssignmentSetResponsePayload, WorkspaceLabelColor, WorkspaceLabelDefinition,
     WorkspaceLabelDeleteInspectRequest, WorkspaceLabelDeleteInspectResponsePayload,
     WorkspaceLabelDeleteRequest, WorkspaceLabelDeleteResponsePayload,
@@ -17,6 +17,8 @@ use paseo_protocol::{
     WorkspaceLabelSyncRemoval, WorkspaceLabelUpdateKind, WorkspaceLabelUpdateRequest,
     WorkspaceLabelUpdateResponsePayload, normalize_workspace_label_name, workspace_label_key,
 };
+use serde::Deserialize as _;
+use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{SessionContext, WorkspaceService, WorkspaceUpdatePublisher, iso8601_utc_now};
@@ -25,6 +27,19 @@ use crate::router::OwnedSubscriptionIds;
 const JOURNAL_LIMIT: usize = 256;
 const LIST: &str = "workspace.label.list.request";
 const ASSIGN: &str = "workspace.label.assignment.set.request";
+
+/// A label of a newer version may have a color that this one does not know (upstream
+/// `StoredCatalogSchema`). Only the color is lost.
+fn known_color(label: &mut serde_json::Value) {
+    let known = label
+        .get("color")
+        .is_some_and(|color| WorkspaceLabelColor::deserialize(color).is_ok());
+    if let Some(label) = label.as_object_mut()
+        && !known
+    {
+        label.insert("color".into(), json!(WORKSPACE_LABEL_COLORS[0]));
+    }
+}
 
 struct Rules;
 impl LabelRules<WorkspaceLabelDefinition> for Rules {
@@ -148,7 +163,7 @@ pub(super) struct WorkspaceLabels {
 
 impl WorkspaceLabels {
     pub(super) fn new(registry: &WorkspaceRegistry) -> Self {
-        let state = WorkspaceLabelCatalog::open(registry).map(|catalog| {
+        let state = WorkspaceLabelCatalog::open(registry, known_color).map(|catalog| {
             Arc::new(AsyncMutex::new(LabelState {
                 catalog,
                 generation: uuid::Uuid::new_v4().to_string(),

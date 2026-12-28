@@ -1679,6 +1679,25 @@ fn ref_picker(
         .build(&kit, layer)
 }
 
+/// Upstream `COMPACT_CONTENT_WIDTH`.
+const COMPACT_CONTENT_WIDTH: f32 = 500.0;
+
+/// Upstream `resolveCenterChrome`: whether what the sidebar and the Explorer leave of the window
+/// is too narrow for all of the header's buttons.
+fn compact_header(state: &State, chrome: Chrome) -> bool {
+    if super::is_compact(chrome.window_width) {
+        return true;
+    }
+    let mut center = chrome.window_width;
+    if state.sidebar_visible_at(chrome.window_width) {
+        center -= state.visible_sidebar_width();
+    }
+    if state.explorer_open {
+        center -= super::explorer::docked_width(state, center);
+    }
+    center < COMPACT_CONTENT_WIDTH
+}
+
 /// The 36 pt header: workspace name, its project in muted text, and the workspace menu.
 fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
@@ -1742,18 +1761,31 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
                     .truncate(),
             );
         }
-        let buttons = super::plugin_pills::menu_buttons(state, chrome.window_width);
-        bar.push_child(workspace_menu(state, workspace, &buttons, t, kit, layer));
+        let compact = compact_header(state, chrome);
+        let buttons = super::plugin_pills::menu_buttons(state, compact);
+        header_actions::service_url_dialog(state, t, kit, layer);
+        bar.push_child(workspace_menu(
+            state, workspace, &buttons, compact, t, kit, layer,
+        ));
         bar.push_child(spacer());
-        if let Some(plugins) = super::plugin_pills::header(state, chrome.window_width, t, layer) {
-            bar.push_child(plugins);
+        if compact
+            && matches!(
+                state.open_menu,
+                Some(ShellMenu::Scripts | ShellMenu::Editor | ShellMenu::PluginHeader)
+            )
+        {
+            // The button that the menu belongs to is gone.
+            let gone = el().key("workspace-header-menu-gone").size(0.0, 0.0);
+            bar.push_child(gone.on_mount(|state: &mut State, _| set_open_menu(state, None)));
         }
-        if let Some(scripts) = header_actions::scripts_button(state, t, kit, layer) {
-            bar.push_child(scripts);
+        // A compact header has the plugins' buttons and the scripts in its menu.
+        if !compact {
+            let plugins = super::plugin_pills::header(state, chrome.window_width, t, layer);
+            bar = bar.children(plugins);
+            bar = bar.children(header_actions::scripts_button(state, t, kit, layer));
+            bar = bar.children(header_actions::open_in_editor_button(state, t, kit, layer));
         }
-        if let Some(editor) = header_actions::open_in_editor_button(state, t, kit, layer) {
-            bar.push_child(editor);
-        }
+        // Upstream has these in the Explorer as well, so its compact header leaves them out.
         if let Some(git) = header_actions::git_actions_button(state, workspace, t, kit, layer) {
             bar.push_child(git);
         }
@@ -1784,6 +1816,7 @@ fn workspace_menu(
     state: &State,
     workspace: &Workspace,
     buttons: &[super::plugin_pills::Button<'_>],
+    compact: bool,
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
@@ -1823,18 +1856,32 @@ fn workspace_menu(
     };
     let open = button_menu_open(state, ShellMenu::Workspace, buttons);
     let path = workspace.path.clone();
-    let trigger = icon_button(
+    let attention = compact && header_actions::scripts_need_attention(state);
+    let mut trigger = icon_button(
         "workspace-menu-button",
         &icons::ELLIPSIS,
-        tr(lang, "ワークスペースアクション"),
+        if attention {
+            tr(lang, "ワークスペースアクション、異常なサービスがあります")
+        } else {
+            tr(lang, "ワークスペースアクション")
+        },
         metrics::HEADER_BUTTON,
         metrics::ICON_MD,
         t.foreground_extra_muted,
         t,
-    )
-    .expanded(open)
-    .on_press(move |state: &mut State| {
+    );
+    if attention {
+        trigger.push_child(
+            el().key("workspace-menu-attention")
+                .pin(None, Some(3.0), None, Some(3.0))
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(t.status_dot_danger),
+        );
+    }
+    let trigger = trigger.expanded(open).on_press(move |state: &mut State| {
         state.history_controls.archived_workspace = None;
+        state.header_scripts_open = false;
         if open {
             close_button_menu(state);
         } else {
@@ -1849,6 +1896,21 @@ fn workspace_menu(
         .trigger(trigger)
         .open(open)
         .min_width(220.0);
+    if compact && let Some(scripts) = state.workspace_scripts() {
+        let expanded = state.header_scripts_open;
+        let items = header_actions::script_items(state, scripts, t);
+        let items = items.into_iter().map(MenuEntry::item).collect();
+        let mut scripts = MenuItem::new(tr(lang, "スクリプト"))
+            .key("workspace-menu-scripts")
+            .icon(&icons::SQUARE_TERMINAL)
+            .submenu(items, expanded);
+        if !expanded {
+            scripts = scripts.on_select(|s: &mut State| s.show_header_scripts(true));
+        }
+        menu = menu
+            .item(scripts.on_submenu(|s: &mut State, open| s.show_header_scripts(open)))
+            .separator();
+    }
     for item in button_rows(state, buttons, "workspace-menu", ShellMenu::Workspace, t) {
         menu = menu.item(item);
     }

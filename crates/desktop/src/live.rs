@@ -1208,12 +1208,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HistoryRefreshed { request_id } => {
                 sidebar_actions::reconcile_history_open(state, Some(&request_id))
             }
-            BridgeEvent::UsageReports { reports } => {
+            // The host being left still answers until the switch is done.
+            BridgeEvent::UsageReports { .. } | BridgeEvent::UsageFailed { .. }
+                if state.pending_host_switch.is_some() => {}
+            BridgeEvent::UsageReports { reports, complete } => {
                 state.usage_reports = reports;
                 state.usage_error = None;
+                state.usage_settled |= complete;
             }
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
+                state.usage_settled = true;
             }
             BridgeEvent::AgentUsageReport {
                 agent,

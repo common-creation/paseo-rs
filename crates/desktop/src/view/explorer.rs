@@ -314,18 +314,8 @@ pub(super) fn panel(
         .label("Explorer")
         .h_full();
     let panel = if let Some(available) = available {
-        let min_width = match &current {
-            ExplorerTab::Plugin {
-                plugin_id,
-                panel_id,
-                agent_id,
-            } => s
-                .plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer")
-                .and_then(|panel| panel.min_width),
-            _ => None,
-        };
         panel
-            .w(width(min_width, available))
+            .w(docked_width(s, available))
             .child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
     } else {
         panel.absolute(0., 0.).w_full().fill(t.surface0)
@@ -348,6 +338,21 @@ pub(super) fn panel(
             ))
             .child(body),
     )
+}
+
+/// How wide the Explorer is beside the workspace.
+pub(super) fn docked_width(s: &State, available: f32) -> f32 {
+    let min_width = match s.explorer_tab() {
+        ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
+            agent_id,
+        } => s
+            .plugin_panel(&plugin_id, &panel_id, agent_id.as_deref(), "explorer")
+            .and_then(|panel| panel.min_width),
+        _ => None,
+    };
+    width(min_width, available)
 }
 
 /// Upstream `resolveExplorerSidebarWidth`: a panel may ask for more than the usual width, which

@@ -779,6 +779,17 @@ fn request_history(state: &mut State) {
     }
 }
 
+impl State {
+    /// The scripts under the menu of a compact header.
+    pub(crate) fn show_header_scripts(&mut self, open: bool) {
+        if open && !self.header_scripts_open {
+            let workspace = self.selected_workspace.clone();
+            self.setup_action(crate::bridge::SetupCommand::List(workspace));
+        }
+        self.header_scripts_open = open;
+    }
+}
+
 pub(crate) fn archived_menu(state: &mut State, workspace: &str, open: bool) {
     let controls = &mut state.history_controls;
     if !open {

@@ -244,6 +244,13 @@ pub(crate) fn poll_fonts(state: &mut State, tx: &mut Tx) -> bool {
     state.applied_fonts.is_some() && apply_fonts(state, tx)
 }
 
+/// Upstream `SkeletonPulse`.
+const PULSE: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.4),
+    rune::Beat::new(1.0).opacity(0.8),
+    rune::Beat::new(2.0).opacity(0.4),
+];
+
 pub(crate) fn is_compact(width: f32) -> bool {
     width < 600.0
 }

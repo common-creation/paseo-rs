@@ -7986,7 +7986,15 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
     assert_eq!(state.active_host.as_deref(), Some("remote"));
     assert!(state.workspaces.is_empty());
     assert!(!state.directory_loaded);
+    assert!(!state.usage_settled);
 
+    // What the host being left still says of its usage is not the usage of the other.
+    events
+        .send(BridgeEvent::UsageReports {
+            reports: State::default().usage_reports,
+            complete: true,
+        })
+        .unwrap();
     events
         .send(BridgeEvent::SelectHostFinished {
             request_id,
@@ -7999,6 +8007,11 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
         crate::live::poll(state, 0.0, tx);
     });
 
+    assert!(rt.state.usage_reports.is_empty() && !rt.state.usage_settled);
+    let asked = received
+        .try_iter()
+        .any(|command| matches!(command, BridgeCommand::RefreshUsage { force: false }));
+    assert!(asked, "the connection that stays tells its usage again");
     assert_eq!(rt.state.active_host, None);
     assert_eq!(crate::state::displayed_host_id(&rt.state), "manager");
     assert!(rt.state.directory_loaded);

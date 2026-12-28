@@ -1586,6 +1586,7 @@ static EN: &[(&str, &str)] = &[
     ("ワークスペースを検索中...", "Searching workspace..."),
     ("ワークスペースを開けませんでした", "Couldn't open workspace"),
     ("ワークスペースアクション", "Workspace actions"),
+    ("ワークスペースアクション、異常なサービスがあります", "Workspace actions, a service is unhealthy"),
     ("ワークスペースパスが利用できません", "Workspace path not available"),
     ("ワークスペースパスをコピー", "Copy workspace path"),
     ("ワークスペースパネル", "Workspace panels"),

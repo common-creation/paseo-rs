@@ -659,7 +659,7 @@ async fn usage(
         };
         if !reports.usage_pending() {
             return match observed.events.pop() {
-                Some(BridgeEvent::UsageReports { reports }) => Ok(reports),
+                Some(BridgeEvent::UsageReports { reports, .. }) => Ok(reports),
                 Some(BridgeEvent::UsageFailed { message }) => Err(message),
                 _ => Err(UNEXPECTED.into()),
             };

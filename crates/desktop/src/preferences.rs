@@ -50,6 +50,7 @@ const EXTERNAL_PROTOCOLS_KEY: &str = "@paseo:external-protocols";
 const PANEL_STATE_KEY: &str = "panel-state";
 pub(crate) const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
 pub(crate) const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
+const USAGE_LINES_KEY: &str = "usage-summary-lines";
 const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
 pub(crate) const WINDOW_SIZE_KEY: &str = "@paseo:window-size";
 
@@ -634,6 +635,18 @@ impl PreferenceStore {
             17,
             json!({ "sidebarWidth": preferred_width(layout.width) }),
         );
+    }
+
+    /// How many lines the sidebar's usage had last.
+    pub(crate) fn usage_lines(&self) -> u8 {
+        match self.persisted_state(USAGE_LINES_KEY)["lines"].as_u64() {
+            Some(2) => 2,
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn set_usage_lines(&mut self, lines: u8) {
+        self.update_persisted_state(USAGE_LINES_KEY, 0, json!({ "lines": lines }));
     }
 
     pub(crate) fn set_sidebar_grouping(&mut self, grouping: Grouping) {

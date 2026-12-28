@@ -3674,6 +3674,8 @@ pub enum BridgeEvent {
     /// Every usage report read on this connection so far.
     UsageReports {
         reports: Vec<UsageReportView>,
+        /// Whether the list ended, rather than being one report after another.
+        complete: bool,
     },
     UsageFailed {
         message: String,
@@ -8452,6 +8454,7 @@ async fn run_connected(
             waker,
             BridgeEvent::UsageReports {
                 reports: Vec::new(),
+                complete: true,
             },
         );
     }

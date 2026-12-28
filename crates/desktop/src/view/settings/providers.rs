@@ -128,20 +128,17 @@ pub(super) fn providers_page(
         .child(content)
 }
 
-/// Upstream `SkeletonPulse`.
-const PULSE: &[rune::Beat] = &[
-    rune::Beat::new(0.0).opacity(0.4),
-    rune::Beat::new(1.0).opacity(0.8),
-    rune::Beat::new(2.0).opacity(0.4),
-];
-
 /// Upstream `ProviderRowsSkeleton`: rows in the list's shape until its first answer.
 fn skeleton(label: &'static str, t: &Theme) -> El {
     let shape = |width: f32, height: f32, radius: f32| {
         el().size(width, height)
             .radius(radius)
             .fill(t.surface2)
-            .sequence(rune::Sequence::new(PULSE).repeating().fps(30.0))
+            .sequence(
+                rune::Sequence::new(crate::view::PULSE)
+                    .repeating()
+                    .fps(30.0),
+            )
     };
     let rows = (0..4)
         .map(|index| {

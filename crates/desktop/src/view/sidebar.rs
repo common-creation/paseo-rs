@@ -2145,6 +2145,10 @@ fn workspace_row(
             entry = drop_target(entry.drag_payload(target.clone()), target, cx);
         }
     }
+    // Upstream opens a row as the mouse goes down, and selects on the click.
+    if !archive::selecting(state) {
+        entry = entry.press_on_down();
+    }
     let entry = entry.on_press_tx(move |state: &mut State, tx| {
         let mods = tx.mods();
         let shift =
@@ -2413,6 +2417,30 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         return None;
     }
     let sources = pinned_usage(&state.usage_reports, &state.settings.usage, lang);
+    let line = || {
+        row()
+            .key("sidebar-usage-row")
+            .role("button")
+            .focusable(true)
+            .w_full()
+            .min_h(28.0)
+            .px(8.0)
+            .py(4.0)
+            .center_y()
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .hover_fill(t.surface_sidebar_hover)
+            .on_press(toggle_usage_popover)
+    };
+    if state.usage_pending() {
+        // As many lines as the item had last, so its values land without moving the footer.
+        let lines = (0..state.usage_lines).map(|_| usage_skeleton(t));
+        return Some(
+            line()
+                .label(tr(lang, "使用状況"))
+                .child(col().key("sidebar-usage-skeleton").gap(4.0).children(lines)),
+        );
+    }
     if sources.is_empty() {
         return Some(
             nav_row(
@@ -2422,7 +2450,11 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
                 false,
                 t,
             )
-            .on_press(toggle_usage_popover),
+            .on_press(toggle_usage_popover)
+            .on_layout_tx(|state: &mut State, _, tx| {
+                state.remember_usage_lines(1);
+                tx.live_only();
+            }),
         );
     }
     let summary = sources
@@ -2435,20 +2467,12 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let mut line = row()
-        .key("sidebar-usage-row")
-        .role("button")
+    let mut line = line()
         .label(trf(lang, "使用状況: {0}", &[&summary]))
-        .focusable(true)
-        .w_full()
-        .min_h(28.0)
-        .px(8.0)
-        .py(4.0)
-        .center_y()
-        .radius(8.0)
-        .clip_rounded(8.0)
-        .hover_fill(t.surface_sidebar_hover)
-        .on_press(toggle_usage_popover);
+        .on_layout_tx(|state: &mut State, [_, _, _, height], tx| {
+            state.remember_usage_lines(if height > 36.0 { 2 } else { 1 });
+            tx.live_only();
+        });
     // The footer and row each have 8 pt horizontal padding.
     let available = rune::memo::layout_with("sidebar-footer", |r| r[2])
         .unwrap_or_else(|| state.visible_sidebar_width())
@@ -2473,6 +2497,33 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         push_usage_source(&mut line, state, index == 0, source, layout, t);
     }
     Some(line)
+}
+
+/// Upstream `UsageSummarySkeletonLine`: in place of a line, two accounts with a meter each.
+fn usage_skeleton(t: &Theme) -> El {
+    let shape = |width: f32, height: f32, radius: f32| {
+        el().size(width, height)
+            .radius(radius)
+            .fill(t.surface3)
+            .sequence(rune::Sequence::new(super::PULSE).repeating().fps(30.0))
+    };
+    let source = || {
+        row()
+            .center_y()
+            .child(shape(
+                metrics::ICON_SM,
+                metrics::ICON_SM,
+                metrics::ICON_SM / 2.0,
+            ))
+            .child(shape(36.0, 4.0, 2.0).ml(6.0))
+            .child(shape(24.0, 10.0, 4.0).ml(METER_GAP))
+    };
+    row()
+        .h(16.0)
+        .center_y()
+        .gap(12.0)
+        .child(source())
+        .child(source())
 }
 
 fn usage_pin_button(lang: Lang, key: String, pin: UsagePin, pins: &[UsagePin], t: &Theme) -> El {

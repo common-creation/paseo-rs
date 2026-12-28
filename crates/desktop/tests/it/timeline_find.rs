@@ -279,11 +279,18 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
         assert!(rt.find("timeline-find-input").is_none());
         assert!(rt.find("timeline-find-active").is_none());
 
-        // The first prompt is known only through the index. Its mark uses
+        // The first prompt is known only through the index. Its row uses
         // the same window path without retiring either the first hit or tail.
         assert!(!loaded(&rt, 1));
-        assert!(rt.find("chat-outline-tick-1").is_some());
-        rt.click("chat-outline-tick-1");
+        let (x, y) = rt
+            .find("chat-outline-range-tick-0")
+            .expect("a long outline");
+        rt.pointer_move(x, y);
+        for _ in 0..3 {
+            frame(&mut rt);
+        }
+        assert!(rt.find("chat-outline-list-row-1").is_some());
+        rt.click("chat-outline-list-row-1");
         let deadline = Instant::now() + TIMEOUT;
         loop {
             frame(&mut rt);

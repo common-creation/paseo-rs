@@ -2693,6 +2693,12 @@ pub struct State {
     pub usage_reports: Vec<UsageReportView>,
     /// Why the latest usage read failed, when it did.
     pub usage_error: Option<String>,
+    /// Whether the host answered with all of its usage, or that it could not tell.
+    pub(crate) usage_settled: bool,
+    /// How many lines the sidebar's usage had last.
+    pub(crate) usage_lines: u8,
+    /// The scripts in the menu of a compact header.
+    pub(crate) header_scripts_open: bool,
     /// The usage of each agent's account, read while its context window details are open.
     pub(crate) agent_usage: crate::agent_usage::AgentUsageStore,
     pub(crate) branch_switch: Option<BranchSwitch>,
@@ -3213,6 +3219,10 @@ impl Default for State {
             open_created_workspace: None,
             usage_reports: mock_usage_reports(),
             usage_error: None,
+            // The usage above is all there is until a host has its own.
+            usage_settled: true,
+            usage_lines: 1,
+            header_scripts_open: false,
             agent_usage: Default::default(),
             branch_switch: None,
             base_search: Default::default(),
@@ -3424,6 +3434,7 @@ impl State {
         self.open_created_workspace = None;
         self.usage_reports.clear();
         self.usage_error = None;
+        self.usage_settled = false;
         self.agent_usage.clear();
         self.git_actions.clear();
         self.branch_switch = None;
@@ -8491,6 +8502,11 @@ pub(crate) fn finish_host_switch(
         return;
     }
     let pending = state.pending_host_switch.take().unwrap();
+    // The switch dropped the usage. A connection that stays reports it only when asked; one
+    // that is new has asked already, and ignores this.
+    if let Some(commands) = &state.bridge_commands {
+        let _ = commands.send(BridgeCommand::RefreshUsage { force: false });
+    }
     if success {
         return;
     }
@@ -8579,6 +8595,9 @@ fn reset_displayed_host(state: &mut State) {
     state.sidebar_archive_request = None;
     state.history = HistoryState::NotLoaded;
     state.timeline_pages.clear();
+    state.usage_reports.clear();
+    state.usage_error = None;
+    state.usage_settled = false;
     crate::sidebar_labels::host_changed(state);
 }
 
@@ -9126,6 +9145,7 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
     state.settings = prefs.app_settings();
     apply_language(state);
     state.sidebar_layout = prefs.sidebar_layout();
+    state.usage_lines = prefs.usage_lines();
     state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.reviews.drafts = prefs.review_drafts();

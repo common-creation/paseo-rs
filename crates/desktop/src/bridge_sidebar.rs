@@ -880,7 +880,7 @@ impl SidebarRequests {
                     .or_default()
                     .insert(payload.report.id.clone());
                 self.upsert_usage((*payload.report).clone());
-                observed.events.push(self.usage_event());
+                observed.events.push(self.usage_event(false));
             }
             SessionOutboundMessage::UsageListReportsResponse { payload } if !self.legacy_usage => {
                 match self.pending.remove(&payload.request_id)? {
@@ -930,7 +930,7 @@ impl SidebarRequests {
                         });
                     }
                     if self.apply_pushed_usage(report) {
-                        observed.events.push(self.usage_event());
+                        observed.events.push(self.usage_event(false));
                     }
                 }
             }
@@ -1193,7 +1193,7 @@ impl SidebarRequests {
     /// A completed list drops reports the host no longer has (logout or account change).
     fn settle_usage(&mut self, listed: BTreeSet<String>) -> BridgeEvent {
         self.usage.retain(|report| listed.contains(&report.id));
-        self.usage_event()
+        self.usage_event(true)
     }
 
     /// Upstream `upsertReport`: a streamed report replaces its shown copy unless that copy
@@ -1235,7 +1235,7 @@ impl SidebarRequests {
         true
     }
 
-    fn usage_event(&self) -> BridgeEvent {
+    fn usage_event(&self, complete: bool) -> BridgeEvent {
         let lang = self.lang.get();
         BridgeEvent::UsageReports {
             reports: self
@@ -1243,6 +1243,7 @@ impl SidebarRequests {
                 .iter()
                 .map(|entry| usage_report_view(entry, lang))
                 .collect(),
+            complete,
         }
     }
 }
@@ -2621,7 +2622,7 @@ mod tests {
                 .unwrap(),
             };
             let observed = sidebar.observe(&response).unwrap();
-            let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+            let [BridgeEvent::UsageReports { reports, .. }] = observed.events.as_slice() else {
                 panic!("expected usage reports");
             };
             assert_eq!(reports.len(), providers.len());
@@ -2745,7 +2746,7 @@ mod tests {
         let observed = sidebar
             .observe(&fixture_for("usage_list_reports_update.json", &id))
             .expect("usage update");
-        let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+        let [BridgeEvent::UsageReports { reports, .. }] = observed.events.as_slice() else {
             panic!("expected usage reports");
         };
         assert_eq!(reports.len(), 1);
@@ -2762,7 +2763,7 @@ mod tests {
                 &id,
             ))
             .expect("second report");
-        let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+        let [BridgeEvent::UsageReports { reports, .. }] = observed.events.as_slice() else {
             panic!("expected usage reports");
         };
         assert_eq!(reports.len(), 2);
@@ -2778,7 +2779,7 @@ mod tests {
             .expect("usage response");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.len() == 2
+            [BridgeEvent::UsageReports { reports, .. }] if reports.len() == 2
         ));
         assert!(!sidebar.usage_pending());
 
@@ -2788,7 +2789,7 @@ mod tests {
             .expect("usage push");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.len() == 2
+            [BridgeEvent::UsageReports { reports, .. }] if reports.len() == 2
         ));
 
         let request = sidebar.usage_request(false);
@@ -2809,7 +2810,7 @@ mod tests {
             .expect("usage response");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.len() == 1
+            [BridgeEvent::UsageReports { reports, .. }] if reports.len() == 1
         ));
         let request = sidebar.usage_request(false);
         let observed = sidebar
@@ -2820,7 +2821,7 @@ mod tests {
             .expect("empty usage response");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.is_empty()
+            [BridgeEvent::UsageReports { reports, .. }] if reports.is_empty()
         ));
 
         // A push for a report the last list no longer had (a logout) does not bring it back.

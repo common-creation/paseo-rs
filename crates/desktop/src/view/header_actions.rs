@@ -639,7 +639,7 @@ fn script_link(script: &WorkspaceScript, endpoint: Option<&str>) -> Option<Strin
     ))
 }
 
-fn service_url_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+pub(super) fn service_url_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = state.settings.lang();
     if let Some(prompt) = &state.service_url_prompt {
         use crate::preferences::ServiceUrlBehavior;
@@ -713,14 +713,9 @@ pub(super) fn scripts_button(
 ) -> Option<El> {
     let lang = state.settings.lang();
     use crate::bridge::SetupCommand;
-    service_url_dialog(state, t, kit, layer);
     let scripts = state.workspace_scripts()?;
     let open = state.open_menu == Some(ShellMenu::Scripts);
     let (running, tone) = scripts_summary(scripts);
-    let endpoint = match &state.connection {
-        crate::state::ConnectionStatus::Connected { endpoint } => Some(endpoint.as_str()),
-        _ => None,
-    };
     let mut trigger = split_frame("workspace-scripts", t)
         .role("button")
         .label(tr(lang, "スクリプト"))
@@ -750,6 +745,29 @@ pub(super) fn scripts_button(
         .trigger(trigger)
         .open(open)
         .min_width(208.0);
+    for item in script_items(state, scripts, t) {
+        menu = menu.item(item);
+    }
+    Some(
+        menu.on_close(|s: &mut State| set_open_menu(s, None))
+            .build(kit, layer),
+    )
+}
+
+/// Upstream `needsAttention` of the compact menu: a service does not answer.
+pub(super) fn scripts_need_attention(state: &State) -> bool {
+    let scripts = state.workspace_scripts();
+    scripts.is_some_and(|scripts| matches!(scripts_summary(scripts).1, ScriptTone::Unhealthy))
+}
+
+pub(super) fn script_items(state: &State, scripts: &[WorkspaceScript], t: &Theme) -> Vec<MenuItem> {
+    use crate::bridge::SetupCommand;
+    let lang = state.settings.lang();
+    let endpoint = match &state.connection {
+        crate::state::ConnectionStatus::Connected { endpoint } => Some(endpoint.as_str()),
+        _ => None,
+    };
+    let mut items = Vec::new();
     for script in scripts {
         let name = script.script_name.clone();
         let running = script.lifecycle == Running;
@@ -766,7 +784,7 @@ pub(super) fn scripts_button(
             &icons::SQUARE_TERMINAL
         };
         let color = tone.color(t);
-        menu = menu.item(
+        items.push(
             MenuItem::new(format!("{name}    {action}"))
                 .key(format!("workspace-script-{name}"))
                 .lead(
@@ -787,7 +805,7 @@ pub(super) fn scripts_button(
                 }),
         );
         if let Some(url) = script_link(script, endpoint) {
-            menu = menu.item(
+            items.push(
                 MenuItem::new(url.trim_start_matches("http://").to_owned())
                     .key(format!("workspace-service-open-{}", script.script_name))
                     .lead(icon(&icons::EXTERNAL_LINK, metrics::ICON_MD).color(t.foreground_muted))
@@ -798,10 +816,7 @@ pub(super) fn scripts_button(
             );
         }
     }
-    Some(
-        menu.on_close(|s: &mut State| set_open_menu(s, None))
-            .build(kit, layer),
-    )
+    items
 }
 
 #[cfg(test)]
