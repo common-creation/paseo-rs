@@ -3,7 +3,7 @@
 mod gitea;
 mod gitlab;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -17,7 +17,7 @@ use super::forge::{ForgeAuthState, GhCli};
 use crate::router::unix_time_ms;
 use crate::services::change_requests::{
     Activity, ActivityKind, BoxFuture, ChangeRequestFetcher, ChangeRequestSnapshotData,
-    ChangeRequestStatus, Check, CheckState, RequestState, ResolvedChangeRequest,
+    ChangeRequestStatus, Check, CheckState, KnownActivity, RequestState, ResolvedChangeRequest,
 };
 use crate::services::process::run_bounded;
 use crate::services::workspace::iso8601_to_unix_ms;
@@ -60,6 +60,13 @@ impl PullRequest {
         })
     }
 
+    fn url(&self) -> String {
+        format!(
+            "https://{}/{}/{}/pull/{}",
+            self.host, self.owner, self.repo, self.number
+        )
+    }
+
     fn selection(&self, fields: &str) -> String {
         format!(
             "repository(owner: \"{}\", name: \"{}\") {{ pullRequest(number: {}) {{ {fields} }} }}",
@@ -75,11 +82,7 @@ pub(crate) fn canonical_url(input: &str) -> Result<String, String> {
 }
 
 fn github_url(input: &str) -> Result<String, String> {
-    let pr = PullRequest::parse(input).ok_or(INVALID_PR)?;
-    Ok(format!(
-        "https://{}/{}/{}/pull/{}",
-        pr.host, pr.owner, pr.repo, pr.number
-    ))
+    Ok(PullRequest::parse(input).ok_or(INVALID_PR)?.url())
 }
 
 type Probe = Mutex<Option<(Instant, Result<(), &'static str>)>>;
@@ -312,11 +315,12 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
     fn fetch_known(
         &self,
         cr: &ResolvedChangeRequest,
-        seen: Option<Arc<HashSet<String>>>,
+        known: Option<Arc<KnownActivity>>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         let url = cr.url.clone();
+        let seen = known.as_ref().map(|known| known.ids.clone());
         match cr.forge.as_str() {
-            "github" => self.github.fetch_known(url, seen.unwrap_or_default()),
+            "github" => self.github.fetch_known(url, known.unwrap_or_default()),
             "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url, seen).await }),
             "gitea" | "forgejo" | "codeberg" => {
                 Box::pin(async move {
@@ -347,7 +351,7 @@ impl GithubChangeRequests {
     fn fetch_known(
         &self,
         url: String,
-        seen: Arc<HashSet<String>>,
+        known: Arc<KnownActivity>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         Box::pin(async move {
             let pr = PullRequest::parse(&url).ok_or(INVALID_PR)?;
@@ -367,8 +371,8 @@ impl GithubChangeRequests {
                     cwd: Path::new("."),
                     host: &pr.host,
                 };
-                read_pages(&pr, &seen, |query| pauses.graphql(&gh, query)).map_err(|error| {
-                    match error {
+                read_pages(&pr, &known.revisions, |query| pauses.graphql(&gh, query)).map_err(
+                    |error| match error {
                         ReadError::NoOutput if pauses.until(gh.host).is_some() => {
                             format!("GitHub rate limit reached for {}.", gh.host)
                         }
@@ -379,8 +383,8 @@ impl GithubChangeRequests {
                         },
                         ReadError::Graphql(message) => format!("{failure} {message}"),
                         _ => failure,
-                    }
-                })
+                    },
+                )
             })
             .await
             .unwrap_or(Err(fallback))
@@ -392,11 +396,40 @@ fn check_state(status: &str) -> CheckState {
     match status {
         "SUCCESS" => CheckState::Passed,
         "EXPECTED" | "PENDING" => CheckState::Pending,
-        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
+        // GitHub counts a cancelled run as failing, and GitHub Actions reports a job that exceeded
+        // its timeout as cancelled.
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "CANCELLED" => {
             CheckState::Failed
         }
         _ => CheckState::Neutral,
     }
+}
+
+/// GitHub's rollup state also counts runs that a newer run of the same check replaced, so the
+/// overall state comes from the latest runs only.
+fn overall_state(runs: &[(Check, i64)]) -> CheckState {
+    let any = |state| runs.iter().any(|(check, _)| check.state == state);
+    if runs.is_empty() {
+        CheckState::Neutral
+    } else if any(CheckState::Failed) {
+        CheckState::Failed
+    } else if any(CheckState::Pending) {
+        CheckState::Pending
+    } else {
+        CheckState::Passed
+    }
+}
+
+/// Orders runs of one check name; the newest run is the one GitHub requires to pass.
+fn recency(node: &Value) -> i64 {
+    if let Some(id) = node["checkSuite"]["workflowRun"]["databaseId"].as_i64() {
+        return id;
+    }
+    ["completedAt", "startedAt", "createdAt"]
+        .iter()
+        .find_map(|field| node[field].as_str())
+        .and_then(iso8601_to_unix_ms)
+        .unwrap_or_default()
 }
 
 fn check(node: &Value) -> Option<Check> {
@@ -460,16 +493,16 @@ impl Connection {
                     .map(|s| format!(", before: {}", Value::from(s)))
                     .unwrap_or_default();
                 format!(
-                    "comments(last: 100{before}) {{ pageInfo {{ hasNextPage: hasPreviousPage endCursor: startCursor }} nodes {{ id url }} }}"
+                    "comments(last: 100, orderBy: {{ field: UPDATED_AT, direction: ASC }}{before}) {{ pageInfo {{ hasNextPage: hasPreviousPage endCursor: startCursor }} nodes {{ id url createdAt updatedAt lastEditedAt }} }}"
                 )
             }
-            Self::Reviews => page("reviews", 100, "id url submittedAt"),
+            Self::Reviews => page("reviews", 100, "id url submittedAt lastEditedAt"),
             Self::Threads => page(
                 "reviewThreads",
                 20,
-                "id comments(first: 10) { pageInfo { hasNextPage endCursor } nodes { id url publishedAt } }",
+                "id comments(first: 10) { pageInfo { hasNextPage endCursor } nodes { id url publishedAt lastEditedAt } }",
             ),
-            Self::Inline(_) => page("comments", 100, "id url publishedAt"),
+            Self::Inline(_) => page("comments", 100, "id url publishedAt lastEditedAt"),
         }
     }
 
@@ -488,16 +521,47 @@ impl Connection {
     }
 }
 
+/// Merge queue checks run on a queue branch, so their failures never reach the head commit's
+/// rollup. A removal is the only signal; a poll never sees more than a few new ones.
+const MERGE_QUEUE_REMOVALS: &str = "timelineItems(last: 10, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { id reason } } }";
+
+fn merge_queue_removals(pr: &Value, url: &str) -> Option<Vec<Activity>> {
+    let mut activity = Vec::new();
+    for node in pr["timelineItems"]["nodes"].as_array()? {
+        let reason = node["reason"].as_str();
+        // The queue also records a removal when it merges the PR; the state change reports that.
+        if reason == Some("merged") {
+            continue;
+        }
+        let reason = reason
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        activity.push(Activity {
+            id: node["id"].as_str()?.into(),
+            kind: ActivityKind::MergeQueueRemoval,
+            url: url.into(),
+            updated_at: None,
+            message: Some(format!("Removed from the merge queue{reason}.")),
+        });
+    }
+    Some(activity)
+}
+
 struct Pages<'a> {
     data: ChangeRequestSnapshotData,
-    seen: &'a HashSet<String>,
+    /// The latest run of each check name.
+    runs: Vec<(Check, i64)>,
+    revisions: &'a BTreeMap<String, String>,
+    /// GitHub's update time of the newest comment whose committed revision is still current.
+    committed_update: Option<String>,
     rollup: String,
     pending: VecDeque<(Connection, String)>,
     cursors: HashSet<(Connection, String)>,
 }
 
 impl<'a> Pages<'a> {
-    fn initial(pr: &Value, seen: &'a HashSet<String>) -> Option<Self> {
+    fn initial(pr: &Value, url: &str, revisions: &'a BTreeMap<String, String>) -> Option<Self> {
         let state = match pr["state"].as_str()? {
             "OPEN" => RequestState::Open,
             "MERGED" => RequestState::Merged,
@@ -513,7 +577,7 @@ impl<'a> Pages<'a> {
         let snapshot = ChangeRequestStatus {
             state,
             head_sha: pr["headRefOid"].as_str()?.into(),
-            checks_state: check_state(rollup),
+            checks_state: CheckState::Neutral,
             checks: Vec::new(),
             review_decision: match pr.get("reviewDecision")? {
                 Value::Null => None,
@@ -523,9 +587,11 @@ impl<'a> Pages<'a> {
         let mut pages = Self {
             data: ChangeRequestSnapshotData {
                 snapshot,
-                activity: Vec::new(),
+                activity: merge_queue_removals(pr, url)?,
             },
-            seen,
+            runs: Vec::new(),
+            revisions,
+            committed_update: None,
             rollup: rollup.to_owned(),
             pending: VecDeque::new(),
             cursors: HashSet::new(),
@@ -559,47 +625,55 @@ impl<'a> Pages<'a> {
             Connection::Reviews => &source["reviews"],
             Connection::Threads => &source["reviewThreads"],
         };
-        let mut reached_baseline = false;
         for node in page["nodes"].as_array()? {
             let id = node["id"].as_str()?;
             let kind = match &connection {
                 Connection::Checks => {
-                    self.data.snapshot.checks.push(check(node)?);
+                    let run = (check(node)?, recency(node));
+                    match self.runs.iter_mut().find(|(c, _)| c.name == run.0.name) {
+                        Some(latest) if run.1 > latest.1 => *latest = run,
+                        Some(_) => {}
+                        None => self.runs.push(run),
+                    }
                     continue;
                 }
                 Connection::Threads => {
                     self.consume(Connection::Inline(id.to_owned()), node)?;
                     continue;
                 }
-                Connection::Comments if self.seen.contains(id) => {
-                    reached_baseline = true;
-                    continue;
-                }
                 Connection::Comments => ActivityKind::Comment,
                 Connection::Reviews => ActivityKind::Review,
                 Connection::Inline(_) => ActivityKind::InlineComment,
             };
-            let timestamp = match kind {
-                ActivityKind::Review => Some("submittedAt"),
-                ActivityKind::InlineComment => Some("publishedAt"),
-                _ => None,
-            };
-            if let Some(field) = timestamp
-                && node.get(field)?.as_str().is_none_or(str::is_empty)
-            {
+            let posted = node.get(match kind {
+                ActivityKind::Review => "submittedAt",
+                ActivityKind::InlineComment => "publishedAt",
+                _ => "createdAt",
+            })?;
+            let edited = node.get("lastEditedAt")?;
+            let Some(posted) = posted.as_str().filter(|at| !at.is_empty()) else {
                 continue;
-            }
+            };
             let url = node["url"].as_str()?;
             parse_http_url(url).ok()?;
             self.data.activity.push(Activity {
                 id: id.into(),
                 url: url.into(),
                 kind,
+                updated_at: Some(edited.as_str().unwrap_or(posted).into()),
                 message: None,
             });
         }
+        match connection {
+            Connection::Checks => {
+                self.data.snapshot.checks = self.runs.iter().map(|(c, _)| c.clone()).collect();
+                self.data.snapshot.checks_state = overall_state(&self.runs);
+            }
+            Connection::Comments if self.reached_baseline(page)? => return Some(()),
+            _ => {}
+        }
         let page_info = &page["pageInfo"];
-        if page_info["hasNextPage"].as_bool()? && !reached_baseline {
+        if page_info["hasNextPage"].as_bool()? {
             let cursor = page_info["endCursor"].as_str()?;
             let next = (connection, cursor.to_owned());
             if cursor.is_empty() || !self.cursors.insert(next.clone()) {
@@ -608,6 +682,26 @@ impl<'a> Pages<'a> {
             self.pending.push_back(next);
         }
         Some(())
+    }
+
+    /// Comments are read from the newest update to the oldest. Stop only below one whose committed
+    /// revision still matches GitHub's `updatedAt`, so an update that is not an edit never cuts off
+    /// older edits ahead of it. Comments sharing that time are all read, even across pages.
+    fn reached_baseline(&mut self, page: &Value) -> Option<bool> {
+        for node in page["nodes"].as_array()?.iter().rev() {
+            let updated = node["updatedAt"].as_str()?;
+            match &self.committed_update {
+                Some(committed) if updated < committed.as_str() => return Some(true),
+                Some(_) => {}
+                None => {
+                    let known = self.revisions.get(node["id"].as_str()?);
+                    if known.is_some_and(|known| known == updated) {
+                        self.committed_update = Some(updated.to_owned());
+                    }
+                }
+            }
+        }
+        Some(false)
     }
 }
 
@@ -620,7 +714,7 @@ enum ReadError {
 
 fn read_pages(
     pr: &PullRequest,
-    seen: &HashSet<String>,
+    revisions: &BTreeMap<String, String>,
     mut graphql: impl FnMut(&str) -> Option<Value>,
 ) -> Result<ChangeRequestSnapshotData, ReadError> {
     let mut read = |selections: &str| {
@@ -644,15 +738,15 @@ fn read_pages(
             .ok_or(ReadError::Invalid)
     };
     let initial = pr.selection(&format!(
-        "state headRefOid reviewDecision statusCheckRollup {{ state {} }} {} {} {}",
+        "state headRefOid reviewDecision statusCheckRollup {{ state {} }} {} {} {} {MERGE_QUEUE_REMOVALS}",
         Connection::Checks.fields(None),
         Connection::Comments.fields(None),
         Connection::Reviews.fields(None),
         Connection::Threads.fields(None),
     ));
     let data = read(&format!("request0: {initial}"))?;
-    let mut pages =
-        Pages::initial(&data["request0"]["pullRequest"], seen).ok_or(ReadError::Invalid)?;
+    let mut pages = Pages::initial(&data["request0"]["pullRequest"], &pr.url(), revisions)
+        .ok_or(ReadError::Invalid)?;
     while !pages.pending.is_empty() {
         let batch: Vec<_> = pages
             .pending
@@ -845,30 +939,79 @@ esac
                 {"__typename":"CheckRun","id":"run","name":"Build","status":"COMPLETED","conclusion":"TIMED_OUT","detailsUrl":"https://ci/run"},
                 {"__typename":"CheckRun","id":"test","name":"Test","status":"IN_PROGRESS","conclusion":"SUCCESS","detailsUrl":"file:///invalid"}
             ]),Some("ctx"))},
-            "comments":page(json!([{"id":"issue","url":URL}]),Some("older")),
-            "reviews":page(json!([{"id":"draft","url":URL,"submittedAt":null},
-                                   {"id":"review","url":URL,"submittedAt":"today"}]),Some("reviews")),
+            "comments":page(json!([{"id":"issue","url":URL,"createdAt":"2026-01-02","updatedAt":"2026-01-04","lastEditedAt":"2026-01-03"}]),Some("older")),
+            "reviews":page(json!([{"id":"draft","url":URL,"submittedAt":null,"lastEditedAt":null},
+                                   {"id":"review","url":URL,"submittedAt":"today","lastEditedAt":null}]),Some("reviews")),
             "reviewThreads":page(json!([{"id":"t","comments":page(json!([
-                {"id":"hidden","url":URL,"publishedAt":null}, {"id":"line","url":URL,"publishedAt":"today"}
-            ]),Some("inline"))}]),Some("threads"))
+                {"id":"hidden","url":URL,"publishedAt":null,"lastEditedAt":null}, {"id":"line","url":URL,"publishedAt":"today","lastEditedAt":"tomorrow"}
+            ]),Some("inline"))}]),Some("threads")),
+            "timelineItems":{"nodes":[{"id":"merged","reason":"merged"},{"id":"removed","reason":"failed checks"},{"id":"bare","reason":null}]}
         }}}})
+    }
+
+    fn node_mut(response: &mut Value) -> &mut Value {
+        &mut response["data"]["request0"]["pullRequest"]
+    }
+
+    #[test]
+    fn only_the_latest_run_of_each_check_counts() {
+        let pr = PullRequest::parse(URL).unwrap();
+        let read = |runs: Value| {
+            let mut data = response();
+            let node = node_mut(&mut data);
+            node["statusCheckRollup"]["contexts"] = page(runs, None);
+            for connection in ["comments", "reviews", "reviewThreads"] {
+                node[connection] = page(json!([]), None);
+            }
+            let snapshot = read_pages(&pr, &BTreeMap::new(), |_| Some(data.clone()))
+                .unwrap()
+                .snapshot;
+            let ids: Vec<_> = snapshot.checks.into_iter().map(|c| c.id).collect();
+            (snapshot.checks_state, ids)
+        };
+        let run = |id: &str, conclusion: &str, completed: &str, workflow: Option<u64>| {
+            json!({"__typename":"CheckRun","id":id,"name":"Build","status":"COMPLETED",
+                "conclusion":conclusion,"startedAt":null,"completedAt":completed,
+                "checkSuite":{"workflowRun":workflow.map(|id| json!({"databaseId":id}))}})
+        };
+        let (early, late) = ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+        let lint = json!({"__typename":"StatusContext","id":"lint","context":"lint","state":"SUCCESS","createdAt":early});
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        // The newest workflow run counts, even when the replaced one finished later.
+        assert_eq!(
+            read(json!([
+                run("old", "CANCELLED", late, Some(1)),
+                lint,
+                run("new", "SUCCESS", early, Some(2))
+            ])),
+            (CheckState::Passed, ids(&["new", "lint"]))
+        );
+        assert_eq!(
+            read(json!([
+                run("new", "CANCELLED", late, None),
+                run("old", "SUCCESS", early, None)
+            ])),
+            (CheckState::Failed, ids(&["new"]))
+        );
+        assert_eq!(read(json!([])), (CheckState::Neutral, ids(&[])));
     }
 
     #[test]
     fn reads_all_connections_in_page_order_and_filters_drafts() {
         let pr = PullRequest::parse(URL).unwrap();
         let mut calls = 0;
-        let data = read_pages(&pr, &HashSet::new(), |query| {
+        let data = read_pages(&pr, &BTreeMap::new(), |query| {
             calls += 1;
             if calls == 1 {
                 assert!(query.contains("request0: repository(owner: \"org\", name: \"app\")"));
                 assert!(query.contains("pullRequest(number: 9)"));
                 assert!(query.contains("hasNextPage: hasPreviousPage endCursor: startCursor"));
+                assert!(query.contains("itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]"));
                 return Some(response());
             }
             assert_eq!(calls, 2);
             assert!(query.contains("contexts(first: 100, after: \"ctx\")"));
-            assert!(query.contains("comments(last: 100, before: \"older\")"));
+            assert!(query.contains("comments(last: 100, orderBy: { field: UPDATED_AT, direction: ASC }, before: \"older\")"));
             assert!(query.contains("reviews(first: 100, after: \"reviews\")"));
             assert!(query.contains("request3: node(id: \"t\")"));
             assert!(query.contains("comments(first: 100, after: \"inline\")"));
@@ -876,9 +1019,9 @@ esac
             Some(json!({"data":{
                 "request0":{"pullRequest":{"headRefOid":"abc","statusCheckRollup":{"state":"FAILURE",
                     "contexts":page(json!([{"__typename":"StatusContext","id":"c","context":"lint","state":"SUCCESS","targetUrl":"http://build/"}]),None)}}},
-                "request1":{"pullRequest":{"comments":page(json!([{"id":"older","url":URL}]),None)}},
+                "request1":{"pullRequest":{"comments":page(json!([{"id":"older","url":URL,"createdAt":"2026-01-01","updatedAt":"2026-01-01","lastEditedAt":null}]),None)}},
                 "request2":{"pullRequest":{"reviews":page(json!([]),None)}},
-                "request3":{"comments":page(json!([{"id":"later","url":URL,"publishedAt":"today"}]),None)},
+                "request3":{"comments":page(json!([{"id":"later","url":URL,"publishedAt":"today","lastEditedAt":null}]),None)},
                 "request4":{"pullRequest":{"reviewThreads":page(json!([]),None)}}
             }}))
         }).unwrap();
@@ -901,6 +1044,8 @@ esac
                 .map(|a| (a.id.as_str(), a.kind))
                 .collect::<Vec<_>>(),
             [
+                ("removed", ActivityKind::MergeQueueRemoval),
+                ("bare", ActivityKind::MergeQueueRemoval),
                 ("issue", ActivityKind::Comment),
                 ("review", ActivityKind::Review),
                 ("line", ActivityKind::InlineComment),
@@ -908,22 +1053,51 @@ esac
                 ("later", ActivityKind::InlineComment)
             ]
         );
+        assert_eq!(
+            data.activity
+                .iter()
+                .map(|a| a.message.as_deref().or(a.updated_at.as_deref()).unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "Removed from the merge queue (failed checks).",
+                "Removed from the merge queue.",
+                "2026-01-03",
+                "today",
+                "tomorrow",
+                "2026-01-01",
+                "today"
+            ]
+        );
+        assert_eq!(data.activity[0].url, URL);
     }
 
     #[test]
     fn known_issue_comment_stops_paging_and_errors_discard_partial_results() {
         let pr = PullRequest::parse(URL).unwrap();
         let mut data = response();
-        let node = &mut data["data"]["request0"]["pullRequest"];
+        let node = node_mut(&mut data);
         node["statusCheckRollup"] = Value::Null;
         node["reviews"] = page(json!([]), None);
         node["reviewThreads"] = page(json!([]), None);
-        let seen = HashSet::from(["issue".to_owned()]);
-        let mut replies = [data.clone()].into_iter();
+        let seen = BTreeMap::from([("issue".to_owned(), "2026-01-03".to_owned())]);
+        // The comment changed after its committed edit, so older edits may be ahead of it.
+        assert!(read_pages(&pr, &seen, |_| Some(data.clone())).is_err());
+        let comments = &mut node_mut(&mut data)["comments"]["nodes"];
+        comments[0]["updatedAt"] = json!("2026-01-03");
+        // Comments sharing the committed time are all read, even across pages.
+        let mut replies = [
+            data.clone(),
+            json!({"data":{"request0":{"pullRequest":{"comments":page(json!([
+                {"id":"before","url":URL,"createdAt":"2026-01-01","updatedAt":"2026-01-02","lastEditedAt":null},
+                {"id":"same","url":URL,"createdAt":"2026-01-01","updatedAt":"2026-01-03","lastEditedAt":null}
+            ]),Some("oldest"))}}}}),
+        ]
+        .into_iter();
         let result = read_pages(&pr, &seen, |_| replies.next()).unwrap();
         assert_eq!(result.snapshot.checks_state, CheckState::Neutral);
-        assert!(result.activity.is_empty());
-        assert!(read_pages(&pr, &HashSet::new(), |_| Some(data.clone())).is_err()); // repeated cursor
+        assert_eq!(replies.len(), 0);
+        assert_eq!(result.activity.len(), 5);
+        assert!(read_pages(&pr, &BTreeMap::new(), |_| Some(data.clone())).is_err()); // repeated cursor
         data["errors"] = json!([{"message":"query failed"}]);
         assert_eq!(
             read_pages(&pr, &seen, |_| Some(data.clone())).unwrap_err(),
@@ -995,7 +1169,7 @@ esac
         std::fs::write(&program, r#"#!/bin/sh
 echo "$GH_HOST $2" >> "$0.calls"
 case "$GH_HOST $2" in
-    "github.com graphql") echo '{"data":{"rateLimit":{"remaining":0,"resetAt":"2099-01-01T00:00:00Z"},"request0":{"pullRequest":{"state":"OPEN","headRefOid":"abc","statusCheckRollup":null,"reviewDecision":null,"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}' ;;
+    "github.com graphql") echo '{"data":{"rateLimit":{"remaining":0,"resetAt":"2099-01-01T00:00:00Z"},"request0":{"pullRequest":{"state":"OPEN","headRefOid":"abc","statusCheckRollup":null,"reviewDecision":null,"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}},"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false}},"timelineItems":{"nodes":[]}}}}}' ;;
     "git.corp graphql") echo 'gh: API rate limit exceeded' >&2; exit 1 ;;
     "git.corp rate_limit") echo '{"resources":{"graphql":{"reset":4070908800}}}' ;;
 esac

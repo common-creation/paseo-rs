@@ -65,14 +65,22 @@ pub(crate) trait ChangeRequestFetcher: Send + Sync + 'static {
         cr: &ResolvedChangeRequest,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>>;
 
-    /// Sources reading newest-first can stop paging at a committed activity id.
+    /// Sources reading newest-first can stop paging at committed activity.
     fn fetch_known(
         &self,
         cr: &ResolvedChangeRequest,
-        _seen: Option<Arc<HashSet<String>>>,
+        _known: Option<Arc<KnownActivity>>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         self.fetch(cr)
     }
+}
+
+/// Activity the daemon has committed to its baseline.
+#[derive(Default)]
+pub(crate) struct KnownActivity {
+    pub(crate) ids: Arc<HashSet<String>>,
+    /// The last edit committed for each id, where the forge reports edits.
+    pub(crate) revisions: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +136,8 @@ pub(crate) struct Activity {
     pub(crate) id: String,
     pub(crate) kind: ActivityKind,
     pub(crate) url: String,
+    /// When the forge reports edits, the time of the last one, or of the post itself.
+    pub(crate) updated_at: Option<String>,
     pub(crate) message: Option<String>,
 }
 
@@ -138,6 +148,7 @@ pub(crate) enum ActivityKind {
     Review,
     // GitHub reports approvals as reviews. Other forges can supply a separate event.
     Approval,
+    MergeQueueRemoval,
 }
 
 impl ActivityKind {
@@ -147,6 +158,7 @@ impl ActivityKind {
             Self::InlineComment => "inline comment",
             Self::Review => "review",
             Self::Approval => "approval",
+            Self::MergeQueueRemoval => "merge queue removal",
         }
     }
 }
@@ -543,7 +555,7 @@ impl ChangeRequestWatches {
             let group = state.groups.get(&cr.url);
             let registering = !state.workers[&cr.url].registrations.is_empty();
             let active = group.filter(|g| !g.watchers.is_empty());
-            let seen = active.map(|g| Arc::new(g.seen_activity.iter().cloned().collect()));
+            let known = active.map(|g| Arc::new(g.known_activity()));
             let delay = if initial || registering {
                 this.timing.initial_delay
             } else if cr.forge == "github" {
@@ -566,7 +578,7 @@ impl ChangeRequestWatches {
             // Keep the same in-flight read across a digest deadline. A closed
             // request can have a final window without another scheduled read.
             let read = async {
-                if seen.is_none() && !registering {
+                if known.is_none() && !registering {
                     return std::future::pending().await;
                 }
                 sleep(delay).await;
@@ -587,7 +599,7 @@ impl ChangeRequestWatches {
                     }
                     let result = POLL_SLOT
                         .scope(Arc::new(permit), async {
-                            fetcher.fetch_known(&cr, seen.clone()).await
+                            fetcher.fetch_known(&cr, known.clone()).await
                         })
                         .await;
                     // Admission can race another poll receiving a 429. Retry no

@@ -43,7 +43,11 @@ fn publish(f: &Fixture, state: &str, failed: bool) {
     let page = |nodes: Value| json!({"pageInfo":{"hasNextPage":false},"nodes":nodes});
     let status = if failed { "FAILURE" } else { "PENDING" };
     let comments = if failed {
-        json!([{"id":"comment","url":format!("{URL}#comment")}])
+        json!([{
+            "id":"comment", "url":format!("{URL}#comment"),
+            "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z",
+            "lastEditedAt":null
+        }])
     } else {
         json!([])
     };
@@ -52,7 +56,8 @@ fn publish(f: &Fixture, state: &str, failed: bool) {
         "statusCheckRollup":{"state":status,"contexts":page(json!([{
             "__typename":"StatusContext", "id":"build", "context":"build 🌏", "state":status
         }]))},
-        "comments":page(comments), "reviews":page(json!([])), "reviewThreads":page(json!([]))
+        "comments":page(comments), "reviews":page(json!([])), "reviewThreads":page(json!([])),
+        "timelineItems":{"nodes":[]}
     }}}});
     let temp = f.home.path().join("next.json");
     fs::write(&temp, data.to_string()).unwrap();
