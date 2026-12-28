@@ -294,6 +294,36 @@ async fn stopping_ends_terminals_unless_told_otherwise() {
 }
 
 #[tokio::test]
+async fn stopping_ends_a_host_without_a_socket_but_not_a_stranger_with_its_pid() {
+    let home = Home::new();
+    let dir = tempfile::tempdir().unwrap();
+    home.daemon(&["start"]);
+    let mut client = home.connect().await;
+    let terminal = client.open_terminal(dir.path()).await;
+    let detached = client.detach(&terminal, dir.path()).await;
+    home.daemon(&["stop", "--keep-terminals"]);
+    let path = home.home.path().join("terminal-hosts");
+    let path = path.join(format!("{terminal}.json"));
+    let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let host = record["pid"].to_string();
+    std::fs::remove_file(record["socket"].as_str().unwrap()).unwrap();
+    assert!(runs(&host));
+
+    let mut stranger = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut reused = record.clone();
+    reused["pid"] = json!(stranger.id());
+    std::fs::write(path.with_file_name("reused.json"), reused.to_string()).unwrap();
+
+    home.daemon(&["stop"]);
+    assert_eq!(home.hosts(), Vec::<PathBuf>::new());
+    assert!(!runs(&host) && !runs(&detached));
+    let alive = stranger.try_wait().unwrap().is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(alive, "another process has the pid of an ended host");
+}
+
+#[tokio::test]
 async fn a_terminal_that_does_not_end_is_reported_and_ended_later() {
     let home = Home::new();
     let dir = tempfile::tempdir().unwrap();

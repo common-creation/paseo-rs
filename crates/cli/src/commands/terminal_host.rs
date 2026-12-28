@@ -1,4 +1,4 @@
-//! `terminal-host <protocol> <directory>`: the process one terminal of a daemon lives in. The
+//! `terminal-host <protocol> <directory> <terminal>`: the process one terminal of a daemon lives in. The
 //! daemon starts it; it is no command for people.
 
 use std::path::PathBuf;
@@ -15,6 +15,8 @@ pub fn command() -> Command {
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
         )
+        // Not read: it tells this process from another one that took its pid.
+        .arg(Arg::new("terminal"))
 }
 
 pub fn run(matches: &ArgMatches) -> ExitCode {

@@ -801,6 +801,14 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             tokio::task::spawn_blocking(move || paseo_daemon::close_leftover_terminals(&home))
                 .await
                 .unwrap_or_default();
+        let (unconfirmed, retired): (Vec<_>, Vec<_>) =
+            unconfirmed.into_iter().partition(|terminal| terminal.kept);
+        for terminal in retired {
+            eprintln!(
+                "Warning: pid {} may be a terminal that still runs: {}",
+                terminal.pid, terminal.detail
+            );
+        }
         confirm_terminal_cleanup(Some(&json!(unconfirmed)), global)?;
     }
     let action = if lock.is_some() {

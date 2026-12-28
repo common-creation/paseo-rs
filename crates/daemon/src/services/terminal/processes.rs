@@ -9,16 +9,18 @@ use std::time::{Duration, Instant};
 
 use paseo_core::process::{process_exists, signal_process};
 
+use serde::{Deserialize, Serialize};
+
 use super::host::UnconfirmedTerminal;
 
 /// How long a program may take to end when asked.
 const GRACE: Duration = Duration::from_secs(2);
 /// How long a program that was killed may take to go away.
-const CONFIRM: Duration = Duration::from_secs(3);
+pub(super) const CONFIRM: Duration = Duration::from_secs(3);
 /// The width of a date such as `Thu Dec 24 01:02:03 2026`.
 const DATE: usize = 24;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Program {
     pid: u32,
     parent: u32,
@@ -74,6 +76,26 @@ fn table() -> io::Result<Vec<Program>> {
     }
 }
 
+/// The command line of a process, or `None` once it ended.
+pub(super) fn command_line(pid: u32) -> io::Result<Option<String>> {
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "stat=", "-o", "args=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim();
+    if text.is_empty() {
+        return match process_exists(pid) {
+            true => Err(io::Error::other("ps did not list the process")),
+            false => Ok(None),
+        };
+    }
+    let (state, command) = text.split_once(' ').unwrap_or((text, ""));
+    Ok((!state.starts_with('Z')).then(|| command.trim_start().to_owned()))
+}
+
 /// The programs that `roots` started, directly or not, and on Linux also the members of their
 /// sessions. This process is none of them, even when it runs in such a terminal.
 fn below(table: &[Program], roots: &[u32]) -> Vec<Program> {
@@ -96,6 +118,7 @@ fn below(table: &[Program], roots: &[u32]) -> Vec<Program> {
 
 /// The programs of terminals that are about to end. They have to be found before, since a program
 /// loses its parent with its shell.
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Programs(Vec<Program>);
 
 impl Programs {
@@ -112,6 +135,11 @@ impl Programs {
         Self::find(|table| below(table, &[host]))
     }
 
+    /// As [`Self::below`], for a caller that must not end the host without knowing them.
+    pub(super) fn try_below(host: u32) -> io::Result<Self> {
+        Ok(Self(below(&table()?, &[host])))
+    }
+
     fn find(select: impl Fn(&[Program]) -> Vec<Program>) -> Self {
         match table() {
             Ok(table) => Self(select(&table)),
@@ -122,10 +150,47 @@ impl Programs {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        for program in other.0 {
+            if !self.0.contains(&program) {
+                self.0.push(program);
+            }
+        }
+    }
+
+    /// Those that still run, or may.
+    pub(super) fn running(mut self) -> Self {
+        self.keep_running();
+        self
+    }
+
+    /// Those that still run, and what they started since. Fails with the programs unchanged when
+    /// nothing tells what they started: ending them would hide it.
+    pub(super) fn with_descendants(mut self) -> Result<Self, Self> {
+        // The same listing has to tell both: a pid may mean another program in the next one.
+        let mut listed = Vec::new();
+        let verified = self.keep_listed(|| {
+            listed = table()?;
+            Ok(listed.clone())
+        });
+        if !verified {
+            return Err(self);
+        }
+        let pids: Vec<u32> = self.0.iter().map(|program| program.pid).collect();
+        self.extend(Self(below(&listed, &pids)));
+        Ok(self)
+    }
+
     /// Ends what the terminals left running, and returns what may still run.
-    pub(super) fn finish(mut self) -> Vec<UnconfirmedTerminal> {
+    pub(super) fn finish(mut self) -> Self {
         for (force, wait) in [(false, GRACE), (true, CONFIRM)] {
-            self.keep_running();
+            if !self.keep_running() {
+                return self;
+            }
             for program in &self.0 {
                 let _ = signal_process(program.pid, force);
             }
@@ -135,30 +200,41 @@ impl Programs {
                 self.0.retain(|program| process_exists(program.pid));
             }
         }
-        self.keep_running();
-        self.0
-            .into_iter()
-            .map(|program| UnconfirmedTerminal {
-                pid: program.pid,
-                role: "terminal program",
-                reason: "still running",
-                detail: "it did not end when killed".to_owned(),
-            })
-            .collect()
+        self.running()
     }
 
-    fn keep_running(&mut self) {
+    pub(super) fn unconfirmed(&self) -> impl Iterator<Item = UnconfirmedTerminal> {
+        self.0.iter().map(|program| UnconfirmedTerminal {
+            role: "terminal program",
+            ..UnconfirmedTerminal::new(program.pid, "its end could not be confirmed".to_owned())
+        })
+    }
+
+    /// Without the table nothing tells whether a pid still means the same program. All are kept
+    /// then, and none may be signaled.
+    fn keep_running(&mut self) -> bool {
+        self.keep_listed(table)
+    }
+
+    fn keep_listed(&mut self, table: impl FnOnce() -> io::Result<Vec<Program>>) -> bool {
         self.0.retain(|program| process_exists(program.pid));
         if self.0.is_empty() {
-            return;
+            return true;
         }
-        // Without the table nothing tells whether a pid still means the same program.
-        let table = table().unwrap_or_default();
-        self.0.retain(|program| {
-            table
-                .iter()
-                .any(|now| now.pid == program.pid && now.started == program.started)
-        });
+        match table() {
+            Ok(table) => {
+                self.0.retain(|program| {
+                    table
+                        .iter()
+                        .any(|now| now.pid == program.pid && now.started == program.started)
+                });
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Cannot tell whether the programs of a terminal ended");
+                false
+            }
+        }
     }
 }
 
@@ -193,6 +269,22 @@ mod tests {
         };
         assert_eq!(pids(&[10]), [11, 12, 13, 14]);
         assert_eq!(pids(&[20, 11]), [12]);
+    }
+
+    #[test]
+    fn programs_are_kept_while_nothing_tells_them_apart() {
+        let own = program(std::process::id(), 1, None);
+        let mut programs = Programs(vec![own.clone()]);
+        assert!(!programs.keep_listed(|| Err(io::Error::other("no ps"))));
+        assert_eq!(programs.0.len(), 1);
+        assert!(programs.keep_listed(|| Ok(vec![own.clone()])));
+        assert_eq!(programs.0.len(), 1);
+        let later = Program {
+            started: "later".into(),
+            ..own
+        };
+        assert!(programs.keep_listed(|| Ok(vec![later])));
+        assert!(programs.is_empty());
     }
 
     #[test]
