@@ -708,7 +708,26 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
         panel.push_child(button("project-reload", "再読み込み", !busy, read_config));
     }
     if d.config.is_some() {
-        panel.push_child(heading(tr(lang, "ワークツリーのライフサイクルフック")));
+        let docs = tr(lang, "ドキュメント");
+        let link = docs_link(
+            "worktree-docs",
+            docs,
+            docs,
+            "https://paseo.sh/docs/worktrees",
+            t,
+        );
+        let title = heading(tr(lang, "ワークツリーのライフサイクルフック"));
+        panel.push_child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(title.shrink().min_w(0.0))
+                .child(link.help(tr(
+                    lang,
+                    "これらのコマンドで使用可能な詳細と環境変数についてはドキュメントを参照してください",
+                ))),
+        );
         for (i, label) in ["セットアップ", "テアダウン"].into_iter().enumerate() {
             panel.push_child(field(
                 format!("project-{}", HOOKS[i]),

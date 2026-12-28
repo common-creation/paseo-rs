@@ -481,6 +481,49 @@ pub(crate) fn section(key: impl Into<String>, title: impl Into<String>, t: &Them
     )
 }
 
+/// [`section`] with a page outside the app at the end of its header.
+fn linked_section(key: &str, title: &str, link: El, t: &Theme) -> El {
+    col().key(key).w_full().mb(24.0).child(
+        row()
+            .w_full()
+            .mb(12.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(title.to_owned())
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted),
+            )
+            .child(rune::spacer())
+            .child(link),
+    )
+}
+
+/// Upstream `ExternalLink`: opens the page at `url` in the browser. `name` says to assistive
+/// technology what the short `label` leaves out.
+fn docs_link(key: &str, label: &str, name: &str, url: &'static str, t: &Theme) -> El {
+    row()
+        .key(key)
+        .role("link")
+        .label(name.to_owned())
+        .focusable(true)
+        .hover_group()
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(label.to_owned())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .group_color(t.foreground),
+        )
+        .child(
+            icon(&icons::ARROW_UP_RIGHT, 12.0)
+                .color(t.foreground_muted)
+                .group_color(t.foreground),
+        )
+        .on_press(move |state: &mut State| crate::sidebar_actions::open_help_link(state, url))
+}
+
 /// Upstream `SettingsCard`: rows on `surface1` with a 1 pt border and rules between rows.
 pub(super) fn card(key: impl Into<String>, rows: Vec<El>, t: &Theme) -> El {
     col()

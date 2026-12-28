@@ -1,5 +1,5 @@
 //! The Devices page of a host with accounts (upstream `devices/access`).
-use super::devices::{client_row, copy_row, password_rows, qr_tile, ways_to_connect};
+use super::devices::{client_row, copy_row, password_rows, qr_tile, ways_section};
 use super::*;
 use crate::accounts::AVATAR_POINTS;
 use crate::agent_usage::ago;
@@ -163,7 +163,7 @@ pub(super) fn accounts_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec
     }
     let connectivity = access
         .may(DaemonPermission::DaemonManage)
-        .then(|| section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)));
+        .then(|| ways_section(state, t));
     let yours = screen.yours.as_ref().map(|account| {
         section("devices-your-account", tr(lang, "あなたのアカウント"), t).child(card(
             "devices-your-account-card",

@@ -537,7 +537,12 @@ fn onboarding_scene(state: &mut State, step: crate::state::Onboarding) {
     state.remote_settings = remote_settings;
     state.projects.clear();
     let features = &mut state.server_info.get_or_insert_default().features;
-    for feature in ["projectAdd", "projectSuggestions", "stableProjectIdentity", "skillManagement"] {
+    for feature in [
+        "projectAdd",
+        "projectSuggestions",
+        "stableProjectIdentity",
+        "skillManagement",
+    ] {
         features.insert(feature.into());
     }
     let suggest = |name: &str, last_activity: &str, preselected| Suggestion {
@@ -2534,8 +2539,7 @@ fn workspace_card_scene(s: &mut State) {
         additions: 128,
         deletions: 14,
     });
-    s.turn_overlay
-        .open_stats(&format!("workspace-{id}-card"));
+    s.turn_overlay.open_stats(&format!("workspace-{id}-card"));
 }
 
 pub(crate) static SCENES: SceneTable = &[
@@ -2714,6 +2718,19 @@ pub(crate) static SCENES: SceneTable = &[
         default_scene(state);
         crate::state::file_tab::open_dirty_file(state, "src/main.rs");
         crate::tab_menu::request_quit(state);
+    }),
+    ("changelog", |state| {
+        default_scene(state);
+        crate::changelog::open(state);
+        crate::changelog::load(
+            state,
+            Some(
+                "## 0.2.0 - 2026-12-02\n\n- **Highlights first:** The rest is one click away.\n\n\
+                 ### Fixed\n\n- Hidden\n\n\
+                 ## 0.1.0 - 2026-12-01\n\n### Added\n\n- `paseo run` ([#1](https://e.com/1))\n\n\
+                 ### Fixed\n\n- One thing",
+            ),
+        );
     }),
     ("update-ready", |state| {
         default_scene(state);

@@ -453,7 +453,14 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
             error,
         ));
     }
-    section("settings-host-actions", tr(lang, "ホスト"), t).child(card(
+    let link = docs_link(
+        "settings-host-docs",
+        tr(lang, "詳細設定"),
+        tr(lang, "高度なデーモン設定を開く"),
+        "https://paseo.sh/docs/configuration",
+        t,
+    );
+    linked_section("settings-host-actions", tr(lang, "ホスト"), link, t).child(card(
         "settings-host-actions-card",
         rows,
         t,

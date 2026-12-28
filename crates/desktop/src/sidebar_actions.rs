@@ -2023,8 +2023,7 @@ pub(crate) fn poll_editor_launches(state: &mut State) -> bool {
     true
 }
 
-// Upstream changelog/internal/changelog-source.ts fetches main/CHANGELOG.md.
-// Use the rendered public page linked by changelog-sheet.tsx for browser viewing.
+/// Upstream `changelog-sheet.tsx` `WEBSITE_CHANGELOG_URL`.
 pub(crate) const CHANGELOG_URL: &str = "https://paseo.sh/changelog";
 /// Upstream `sidebar-help-menu.tsx` `DISCORD_URL`.
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/jz8T2uahpH";

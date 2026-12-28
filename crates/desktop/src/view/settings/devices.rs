@@ -49,7 +49,7 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                 t,
             ))
         }))
-        .child(section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)))
+        .child(ways_section(state, t))
         .child(
             section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(card(
                 "devices-pair-card",
@@ -85,8 +85,20 @@ pub(in crate::view) fn connect_phone(state: &State, shows_pairing: bool, t: &The
     let pair = card("devices-pair-card", vec![pair], t);
     col()
         .w_full()
-        .child(section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)))
+        .child(ways_section(state, t))
         .child(section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(pair))
+}
+
+pub(super) fn ways_section(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let link = docs_link(
+        "devices-ways-docs",
+        tr(lang, "ドキュメント"),
+        tr(lang, "接続のドキュメントを開く"),
+        "https://paseo.sh/docs/connectivity",
+        t,
+    );
+    linked_section("devices-ways", tr(lang, "接続方法"), link, t).child(ways_to_connect(state, t))
 }
 
 pub(super) fn local_credential(state: &State) -> bool {

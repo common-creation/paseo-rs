@@ -495,6 +495,12 @@ pub static EXTERNAL_LINK: Icon = lucide(
     r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>"#,
 );
 
+/// Lucide `arrow-up-right`.
+pub static ARROW_UP_RIGHT: Icon = lucide(
+    "lucide-arrow-up-right",
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></g>"#,
+);
+
 /// Lucide `folder-open`.
 pub static FOLDER_OPEN: Icon = lucide(
     "lucide-folder-open",

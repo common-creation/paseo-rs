@@ -26,6 +26,7 @@ pub(crate) mod browser_automation;
 pub mod browser_proxy;
 mod browser_tabs;
 pub mod browser_webview;
+mod changelog;
 mod code_comments;
 mod code_keys;
 mod command_center;

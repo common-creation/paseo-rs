@@ -2144,12 +2144,16 @@ fn help_button_opens_the_help_menu_and_its_links() {
 
     rt.click("sidebar-help");
     rt.click("sidebar-help-changelog");
+    assert_eq!(rt.state.open_menu, None);
     assert_eq!(
-        rt.state.outgoing_actions.last(),
-        Some(&MockOutgoingAction::ExternalUrlRequested {
-            url: sidebar_actions::CHANGELOG_URL.to_owned(),
-        })
+        rt.state.support.dialog,
+        Some(crate::diagnostics::Dialog::Changelog)
     );
+    rt.frame(1.);
+    rt.click("changelog-close");
+    rt.frame(1.);
+    rt.frame(1.);
+    assert!(rt.find("changelog-dialog-dialog").is_none());
 
     // A second press on the trigger closes the menu again.
     rt.click("sidebar-help");

@@ -8,6 +8,7 @@
 
 mod accounts;
 pub(crate) mod add_project;
+mod changelog;
 mod command_center;
 pub(crate) mod composer;
 mod diagnostics;
@@ -377,6 +378,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
     crate::sidebar_labels::manager_overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
+    changelog::overlay(state, cx.window_size().1, t, &kit, &mut layer);
     if let Some((workspace_id, _)) = &state.merge_toast {
         let id = workspace_id.clone();
         let lang = state.settings.lang();
@@ -444,7 +446,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     settings::mcp_server::approval_prompt(state, t, &kit, &mut layer);
     crate::tab_menu::quit_dialog(state, t, &kit, &mut layer);
     state.browser_overlay_visible.set(!layer.is_empty());
-    rune_kit::root(root, layer)
+    rune_kit::root(root, changelog::fade_dialogs(layer))
         .on_wheel(|state: &mut State, _, _| {
             state.attention.activity();
             false

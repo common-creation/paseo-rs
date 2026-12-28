@@ -3110,9 +3110,8 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     footer.child(icons_line)
 }
 
-/// Upstream `SidebarHelpMenu`: the 問題を報告 links (Discord, GitHub issue) and the app's name
-/// and version. Upstream's ヘルプ section (keyboard shortcuts, 新着情報, 診断を実行) and the hosts'
-/// daemon versions are not offered (see issues #172–#178).
+/// Upstream `SidebarHelpMenu`: the ヘルプ dialogs, the 問題を報告 links and the versions of the app
+/// and of the hosts' daemons.
 fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::Help);
@@ -3163,9 +3162,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new(tr(lang, "新着情報"))
                 .key("sidebar-help-changelog")
                 .icon(&icons::GIFT)
-                .on_select(|state: &mut State| {
-                    sidebar_actions::open_help_link(state, sidebar_actions::CHANGELOG_URL);
-                }),
+                .on_select(crate::changelog::open),
         )
         .item(
             MenuItem::new(tr(lang, "診断を実行"))

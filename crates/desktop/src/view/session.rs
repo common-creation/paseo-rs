@@ -495,7 +495,7 @@ fn sync_status(session: &SessionPane<'_>, label: &'static str, t: &Theme) -> El 
         )
 }
 
-fn spinner(key: String, label: &'static str, size: f32, t: &Theme) -> El {
+pub(super) fn spinner(key: String, label: &'static str, size: f32, t: &Theme) -> El {
     let ring = size / 8.0;
     el().key(key)
         .role("progressbar")

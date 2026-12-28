@@ -83,11 +83,11 @@ fn metadata_card(state: &State, t: &Theme) -> El {
         tr(lang, "Paseoが利用可能な高速モデルを選びます")
     };
     let mut rows = vec![
-        setting_row(
-            tr(lang, "メタデータ生成"),
-            Some(description.into()),
-            None,
-            t,
+        message_row(
+            "metadata-description".into(),
+            description.into(),
+            t.foreground_muted,
+            false,
         ),
         col()
             .w_full()
@@ -100,7 +100,19 @@ fn metadata_card(state: &State, t: &Theme) -> El {
     if state.settings_supports("metadataGenerationInstructions") {
         rows.push(instructions(state, t));
     }
-    card("metadata-generation", rows, t)
+    let docs = tr(lang, "ドキュメント");
+    let link = docs_link(
+        "metadata-docs",
+        docs,
+        docs,
+        "https://paseo.sh/docs/metadata-generation",
+        t,
+    );
+    linked_section("metadata-section", tr(lang, "メタデータ生成"), link, t).child(card(
+        "metadata-generation",
+        rows,
+        t,
+    ))
 }
 
 fn pick(state: &mut State, provider: &str, model: &str) {

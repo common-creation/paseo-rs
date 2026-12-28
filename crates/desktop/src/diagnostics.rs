@@ -14,11 +14,13 @@ use crate::state::{ConnectionStatus, ServerInfoView, State};
 pub(crate) enum Dialog {
     Shortcuts,
     Diagnostics,
+    Changelog,
 }
 
 #[derive(Default)]
 pub(crate) struct Support {
     pub(crate) dialog: Option<Dialog>,
+    pub(crate) changelog: crate::changelog::Changelog,
     pub(crate) home: PathBuf,
     hosts: BTreeMap<String, Host>,
     sequence: u64,
@@ -92,6 +94,7 @@ impl Support {
 
 pub(crate) fn close(state: &mut State) {
     state.support.dialog = None;
+    state.support.changelog.closed();
     for host in state.support.hosts.values_mut() {
         host.probe = None;
     }

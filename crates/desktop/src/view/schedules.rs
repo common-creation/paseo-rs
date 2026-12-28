@@ -209,7 +209,7 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
                 .fill(t.status_warning_tint)
         }))
         .child(body)
-        .children(layer)
+        .children(super::changelog::fade_dialogs(layer))
 }
 
 fn delete_label(lang: Lang, target: &ScheduleTarget) -> &'static str {
