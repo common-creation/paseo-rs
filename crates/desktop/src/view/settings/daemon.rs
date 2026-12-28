@@ -656,6 +656,7 @@ mod tests {
                         | BridgeCommand::RunHostPlugins(_)
                         | BridgeCommand::ListCommands(_)
                         | BridgeCommand::MeasureLatency { .. }
+                        | BridgeCommand::HostProjectConfigRead { .. }
                 )
             })
         };

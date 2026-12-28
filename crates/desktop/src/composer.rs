@@ -8,6 +8,7 @@
 //! message creates the agent with them.
 
 pub(crate) mod auto_attach;
+pub(crate) mod form_host;
 pub(crate) mod plugin;
 mod profiles;
 pub(crate) mod provider_switch;
@@ -103,6 +104,18 @@ pub struct ForkProject {
     pub checkout: String,
     pub is_git: bool,
     pub branch: Option<String>,
+}
+
+impl From<crate::sidebar_model::ProjectInfo> for ForkProject {
+    fn from(project: crate::sidebar_model::ProjectInfo) -> Self {
+        Self {
+            id: project.id,
+            name: project.name,
+            checkout: project.root_path,
+            is_git: false,
+            branch: None,
+        }
+    }
 }
 
 impl From<&ProjectPlacement> for ForkProject {
@@ -1009,10 +1022,33 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     } else {
         state.projects.iter().find(|p| p.id == id)
     };
-    let Some(project) = project else {
+    let Some(project) = project.cloned() else {
         return;
     };
-    let is_git = !project.non_git && project_is_git(state, id);
+    let unplaced = form_host::is_unplaced(state, key);
+    let Some(form) = workspace_form_mut(state, key) else {
+        return;
+    };
+    let chosen = if id.is_empty() {
+        form.has_no_project()
+    } else {
+        form.project.id == id
+    };
+    if chosen && !unplaced || state.compose.creating.contains_key(key) {
+        return;
+    }
+    if unplaced {
+        state.compose.unplaced = None;
+    }
+    set_form_project(state, key, &project);
+}
+
+fn set_form_project(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    project: &crate::sidebar_model::ProjectInfo,
+) {
+    let is_git = !project.non_git && project_is_git(state, &project.id);
     let Some(setup) = state
         .compose
         .drafts
@@ -1024,14 +1060,6 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     let Some(form) = setup.new_workspace.as_mut() else {
         return;
     };
-    let chosen = if id.is_empty() {
-        form.has_no_project()
-    } else {
-        form.project.id == id
-    };
-    if chosen || state.compose.creating.contains_key(key) {
-        return;
-    }
     setup.cwd.clone_from(&project.root_path);
     form.project = ForkProject {
         id: project.id.clone(),
@@ -1645,6 +1673,7 @@ pub struct ComposerStore {
     /// The profiles of every host whose config was read.
     pub(crate) host_profiles: BTreeMap<String, Vec<paseo_core::config::AgentProfile>>,
     pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
+    pub(crate) unplaced: Option<form_host::Unplaced>,
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
     catalogs: Vec<ProviderCatalog>,
@@ -1725,6 +1754,7 @@ impl Default for ComposerStore {
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
             branches: BTreeMap::new(),
+            unplaced: None,
             overlays: BTreeMap::new(),
             catalogs: Vec::new(),
             catalog_key: None,
@@ -4806,7 +4836,10 @@ pub(crate) fn can_send(state: &State) -> bool {
     let Some(key) = state.selected_composer_key() else {
         return false;
     };
-    if !state.is_connected() || state.compose.creating.contains_key(&key) {
+    if !state.is_connected()
+        || state.compose.creating.contains_key(&key)
+        || form_host::is_unplaced(state, &key)
+    {
         return false;
     }
     if key.is_remote() {

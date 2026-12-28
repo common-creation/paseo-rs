@@ -20,7 +20,7 @@ pub(super) mod host;
 mod host_appearance;
 pub(super) mod mcp_server;
 mod notifications;
-mod projects;
+pub(crate) mod projects;
 mod providers;
 pub(crate) mod shortcuts;
 pub(crate) mod terminals;

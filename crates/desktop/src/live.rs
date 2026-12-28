@@ -743,6 +743,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 repo_root,
                 result,
             } => {
+                if let Ok((config, _)) = &result {
+                    crate::worktree_callout::config_received(state, &server_id, &repo_root, config);
+                }
                 state.apply_project_config(&server_id, &repo_root, result);
             }
             BridgeEvent::RemoteSettings {
@@ -1093,6 +1096,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.projects = projects;
                 // The bridge emits Projects only after the initial workspace listing.
                 state.projects_loaded = true;
+                composer::form_host::place(state);
                 state.decide_onboarding();
             }
             BridgeEvent::WorkspacePinFinished {
@@ -1846,6 +1850,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.sync_chats();
     state.sync_host_plugins();
+    crate::worktree_callout::sync(state);
     changed |= crate::completion::poll(state, tx);
     changed |= composer::auto_attach::poll(state, tx);
     changed |= poll_editors(state, tx);

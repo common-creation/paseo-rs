@@ -3095,7 +3095,8 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         let rows = col().key(key).w_full().px(8.0).py(6.0).mb(1.0).gap(4.0);
         rows.children(children)
     };
-    if let Some(callout) = super::update::callout(state, t) {
+    let callout = super::update::callout(state, t);
+    if let Some(callout) = callout.or_else(|| crate::worktree_callout::view(state, t)) {
         footer.push_child(callout);
     }
     if !item_rows.is_empty() {
@@ -3214,7 +3215,6 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
 
 fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     use super::settings::host;
-    use paseo_protocol::HostStatus;
 
     let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::Hosts);
@@ -3234,30 +3234,8 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             .build(kit)
             .key("sidebar-host-search")
             .w_full();
-        let status = match state.connection {
-            ConnectionStatus::Connected { .. } => HostStatus::Online,
-            ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
-            ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
-        };
         let query = state.sidebar_host_search.text.trim().to_lowercase();
-        let options = std::iter::once(None)
-            .chain(
-                state
-                    .connected_hosts
-                    .iter()
-                    .filter(|h| !h.server_id.is_null())
-                    .map(Some),
-            )
-            .filter_map(|h| {
-                host::option(
-                    state,
-                    h,
-                    status,
-                    t,
-                    &query,
-                    sidebar_actions::open_host_settings,
-                )
-            });
+        let options = host::options(state, t, &query, None, sidebar_actions::open_host_settings);
         picker = picker.child(search).child(
             col()
                 .w_full()

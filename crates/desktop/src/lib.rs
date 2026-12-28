@@ -121,6 +121,7 @@ mod view;
 mod vim;
 mod window_size;
 mod workspace_switcher;
+mod worktree_callout;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -417,6 +418,13 @@ fn run_fallback(id: &str, state: &mut State, tx: &mut Tx) -> bool {
             tx.focus(&key, false);
         }
         INTERRUPT => state::interrupt_selected_agent(state),
+        // The form in use keeps its draft: the user chooses another project for it.
+        NEW_WORKSPACE if composer::form_host::shown(state) => {
+            let creating = |key| state.compose.creating.contains_key(&key);
+            if !state.workspace_composer_key().is_some_and(creating) {
+                state::set_open_menu(state, Some(state::ShellMenu::WorkspaceProject));
+            }
+        }
         NEW_WORKSPACE => sidebar_actions::new_workspace(state),
         SIDEBAR => state::toggle_sidebar(state),
         COMMAND_CENTER => sidebar_actions::toggle_command_center(state),

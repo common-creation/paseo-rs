@@ -12,7 +12,7 @@ use crate::agent_chat::Place;
 use crate::browser_element::{self, Annotation, ElementPick};
 use crate::composer;
 use rune::{Color, El, Icon, Key, KeyEvent, PointerPress, Tx, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextArea, TextInput};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, TextArea, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
 use super::{
@@ -1168,7 +1168,13 @@ fn workspace_source(
                 .font(type_scale::sm_medium())
                 .color(t.foreground_muted),
         )
-        .child(project_picker(state, form, key, locked, t, layer));
+        .child(project_picker(state, form, key, locked, t, layer))
+        .child(
+            text(tr(lang, "ホスト"))
+                .font(type_scale::sm_medium())
+                .color(t.foreground_muted),
+        )
+        .child(host_picker(state, key, locked, t, layer));
     if !project.is_git {
         return with_plugin_fields(fields, state, locked, t, layer);
     }
@@ -1341,9 +1347,12 @@ fn project_picker(
     let project = &form.project;
     let open = state.open_menu == Some(ShellMenu::WorkspaceProject);
     let no_project = tr(lang, "プロジェクトなし");
+    let unplaced = composer::form_host::is_unplaced(state, key);
     let trigger = picker_trigger(
         "new-workspace-project",
-        if form.has_no_project() {
+        if unplaced {
+            tr(lang, "プロジェクトを選択").to_owned()
+        } else if form.has_no_project() {
             no_project.to_owned()
         } else {
             format!("{}  {}", project.name, project.checkout)
@@ -1365,7 +1374,7 @@ fn project_picker(
         menu = menu.item(
             MenuItem::new(no_project)
                 .key("new-workspace-no-project")
-                .checked(form.has_no_project())
+                .checked(form.has_no_project() && !unplaced)
                 .on_select(move |s: &mut State| {
                     composer::choose_project(s, &key, "");
                     set_open_menu(s, None);
@@ -1386,7 +1395,84 @@ fn project_picker(
                 }),
         );
     }
-    menu.on_close(|s: &mut State| set_open_menu(s, None))
+    let add = MenuItem::new(tr(lang, "プロジェクトを追加"))
+        .key("new-workspace-project-add")
+        .icon(&icons::PLUS)
+        .on_select(crate::sidebar_actions::add_project);
+    menu.separator()
+        .item(add)
+        .on_close(|s: &mut State| set_open_menu(s, None))
+        .build(&crate::theme::kit(t.dark), layer)
+}
+
+/// Shown for a single host too, so that the menu's last row leads to more of them.
+fn host_picker(
+    state: &State,
+    key: &ComposerDraftKey,
+    locked: bool,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    use super::settings::host;
+    use paseo_protocol::HostStatus;
+
+    let lang = state.settings.lang();
+    let open = state.open_menu == Some(ShellMenu::WorkspaceHost);
+    let server_id = crate::state::displayed_host_id(state);
+    let status = if state.is_connected() {
+        HostStatus::Online
+    } else {
+        HostStatus::Offline
+    };
+    let trigger = picker_trigger(
+        "new-workspace-host",
+        crate::state::displayed_host_label(state),
+        host::dot(state, Some(&server_id), status, t),
+        Some(open),
+        locked,
+        t,
+    )
+    .on_press(|state: &mut State| {
+        toggle_menu(state, ShellMenu::WorkspaceHost);
+        if state.open_menu == Some(ShellMenu::WorkspaceHost) {
+            crate::host_route::measure(state);
+        }
+    });
+    let mut picker = Popover::new("new-workspace-host-menu")
+        .label(tr(lang, "ホスト"))
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomStart)
+        .width(320.)
+        .padding(6.);
+    if open {
+        let key = key.clone();
+        let options = host::options(state, t, "", Some(&server_id), move |state, id| {
+            set_open_menu(state, None);
+            let id = id.or_else(|| crate::state::host_id(state).map(str::to_owned));
+            composer::form_host::choose_host(state, &key, &id.unwrap_or_default());
+        });
+        picker = picker.child(
+            col()
+                .w_full()
+                .max_h(288.)
+                .scroll(rune::ScrollSpec::default())
+                .children(options)
+                .with_scroll_bar(t),
+        );
+        if state.manager_supports("connectedHosts") {
+            let label = tr(lang, "ホストを追加");
+            picker = picker.child(
+                host::picker_row(t)
+                    .key("new-workspace-host-add")
+                    .label(label)
+                    .child(text(label).font(type_scale::base()).color(t.foreground))
+                    .on_press(crate::sidebar_actions::add_host),
+            );
+        }
+    }
+    picker
+        .on_close(|state: &mut State| set_open_menu(state, None))
         .build(&crate::theme::kit(t.dark), layer)
 }
 

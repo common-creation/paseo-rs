@@ -2073,6 +2073,19 @@ fn new_workspace_form(state: &mut State) {
     composer::choose_workspace_isolation(state, &key, composer::WorkspaceIsolation::Worktree);
 }
 
+/// The hosts to create the workspace on, and the notice about its project's worktrees.
+fn new_workspace_form_hosts(state: &mut State) {
+    let projects = state.projects.clone();
+    let workspaces = state.workspaces.clone();
+    host_picker_scene(state);
+    state.host_management.picker_open = false;
+    state.projects = projects;
+    state.replace_live_workspaces(workspaces);
+    crate::worktree_callout::scene(state);
+    crate::sidebar_actions::new_workspace(state);
+    state.open_menu = Some(ShellMenu::WorkspaceHost);
+}
+
 /// Plugins' items as fields of the screen and on the toolbar, with the list of one open.
 fn new_workspace_form_plugin_items(state: &mut State) {
     use paseo_plugin_ui::ComposerSurface;
@@ -2642,6 +2655,15 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("settings-remote-projects", |s| {
         remote_settings_scene(s, SettingsSection::Projects);
+        s.remote_settings.project = crate::state::ProjectEditor {
+            id: "remote-web".into(),
+            root: "/srv/projects/dashboard".into(),
+            name: rune::TextEdit::new("Web dashboard"),
+            original_name: "Web dashboard".into(),
+            hooks: ["npm ci", ""].map(rune::TextEdit::new),
+            config: Some(json!({})),
+            ..Default::default()
+        };
     }),
     ("settings-remote-plugins", |s| {
         remote_settings_scene(s, SettingsSection::Plugins);
@@ -2721,6 +2743,7 @@ pub(crate) static SCENES: SceneTable = &[
         "new-workspace-form-plugin-items",
         new_workspace_form_plugin_items,
     ),
+    ("new-workspace-form-hosts", new_workspace_form_hosts),
     (
         "new-workspace-form-ref-picker",
         new_workspace_form_ref_picker,

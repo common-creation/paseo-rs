@@ -48,7 +48,12 @@ fn dot_color(status: HostStatus, t: &Theme) -> Color {
 }
 
 /// The host's icon with its status dot.
-fn dot(state: &State, server_id: Option<&str>, status: HostStatus, t: &Theme) -> El {
+pub(in crate::view) fn dot(
+    state: &State,
+    server_id: Option<&str>,
+    status: HostStatus,
+    t: &Theme,
+) -> El {
     let color = dot_color(status, t);
     crate::host_appearance::status_icon(state, server_id.unwrap_or_default(), color, t)
         .role("status")
@@ -95,13 +100,41 @@ fn route_line(route: Route, lang: Lang, t: &Theme) -> El {
         }))
 }
 
-pub(in crate::view) fn option(
+/// The hosts whose name has `query`. `current` is the one in use, if any stands out; `select`
+/// gets no id for the manager.
+pub(in crate::view) fn options(
+    state: &State,
+    t: &Theme,
+    query: &str,
+    current: Option<&str>,
+    select: impl Fn(&mut State, Option<String>) + Clone + 'static,
+) -> Vec<El> {
+    let status = match state.connection {
+        ConnectionStatus::Connected { .. } => HostStatus::Online,
+        ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
+        ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
+    };
+    let others = state.connected_hosts.iter();
+    let others = others.filter(|host| !host.server_id.is_null()).map(Some);
+    std::iter::once(None)
+        .chain(others)
+        .filter_map(|host| {
+            let id = host.and_then(|host| host.server_id.0.as_deref());
+            let id = id.or_else(|| crate::state::host_id(state));
+            let selected = current.is_some() && id == current;
+            option(state, host, status, t, query, selected, select.clone())
+        })
+        .collect()
+}
+
+fn option(
     state: &State,
     host: Option<&ConnectedHost>,
     local_status: HostStatus,
     t: &Theme,
     query: &str,
-    select: fn(&mut State, Option<String>),
+    selected: bool,
+    select: impl Fn(&mut State, Option<String>) + 'static,
 ) -> Option<El> {
     let lang = state.settings.lang();
     let id = host.and_then(|h| h.server_id.0.clone());
@@ -176,7 +209,7 @@ pub(in crate::view) fn option(
                 )
                 .children(route.map(|route| route_line(route, lang, t))),
         );
-    if state.page == crate::state::Page::Settings && state.managed_host == id {
+    if selected {
         item = item.fill(t.interaction_highlight);
     }
     if let Some(latency) = latency {
@@ -290,30 +323,13 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
             .w_full()
             .max_h(288.)
             .scroll(ScrollSpec::default())
-            .children(option(
+            .children(options(
                 state,
-                None,
-                local_status,
                 t,
                 "",
+                state.settings_target_server_id(),
                 State::select_settings_host,
-            ))
-            .children(
-                state
-                    .connected_hosts
-                    .iter()
-                    .filter(|h| !h.server_id.is_null())
-                    .filter_map(|h| {
-                        option(
-                            state,
-                            Some(h),
-                            local_status,
-                            t,
-                            "",
-                            State::select_settings_host,
-                        )
-                    }),
-            );
+            ));
         picker = picker.child(hosts.with_scroll_bar(t)).child(
             picker_row(t)
                 .key("settings-add-host")

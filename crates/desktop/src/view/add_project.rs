@@ -187,7 +187,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     if let Some(project) = registered {
         close(state);
         state.expanded_groups.insert(project.id.clone());
-        crate::sidebar_actions::new_workspace_in(state, project);
+        crate::composer::form_host::project_added(state, project);
         return true;
     }
     if waiting {

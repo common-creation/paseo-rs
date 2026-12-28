@@ -551,6 +551,7 @@ pub enum ActiveTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellMenu {
     WorkspaceProject,
+    WorkspaceHost,
     WorkspaceRef,
     SidebarDisplay,
     /// The header's "…" workspace menu.
@@ -2784,6 +2785,7 @@ pub struct State {
     pub(crate) editor_detection: Option<Receiver<Vec<EditorTarget>>>,
     pub(crate) loaded_editor_icons: usize,
     pub(crate) update: crate::updates::flow::AppUpdate,
+    pub(crate) worktree_callout: crate::worktree_callout::WorktreeCallout,
     pub(crate) xcode_root: Option<String>,
     pub(crate) xcode_probe: Option<Receiver<bool>>,
     pub(crate) xcode_available: bool,
@@ -3305,6 +3307,7 @@ impl Default for State {
             editor_detection: None,
             loaded_editor_icons: 0,
             update: Default::default(),
+            worktree_callout: Default::default(),
             xcode_root: None,
             xcode_probe: None,
             xcode_available: false,
@@ -8819,9 +8822,11 @@ pub(crate) fn finish_host_switch(
             .iter()
             .any(|workspace| workspace.id == pending.previous_selected_workspace)
         && state.selected_workspace != pending.previous_selected_workspace
+        && !state.standalone_form()
     {
         select_workspace(state, &pending.previous_selected_workspace);
     }
+    composer::form_host::place(state);
 }
 
 /// Drops the displayed host's directory and selection; the next host's directory replaces them.

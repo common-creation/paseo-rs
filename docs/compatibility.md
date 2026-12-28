@@ -126,6 +126,8 @@ Git, pinning, project and usage operations are covered by `crates/daemon/tests/i
 
 In Settings → ホスト, the picker includes offline hosts. The managing daemon’s デーモン page lets you add, enable, disable and remove connected hosts. プロバイダー shows provider status and supports refresh, enable/disable, custom models, model visibility (`providerShownModels`) and removal of eligible custom providers (`providerRemoval`).
 
+The New workspace form chooses its host as well. The form, its prompt and its attachments move to that host, and the project with the same key there is chosen, else its first one. The window shows one host at a time, so the choice also switches the window; unlike upstream it is refused while a file has unsaved changes.
+
 The desktop reads and saves host settings with `get_daemon_config_request` and `set_daemon_config_request`. The デバイス page lists connected clients with `daemon.clients.list.request` and changes the Tailscale listener with `daemon.tailscale.set.request`. The desktop checks daemon status with `daemon.get_status.request`. Restarting the daemon sends `restart_server_request` with `killTerminals`. The desktop displays the URL returned by `daemon.get_pairing_offer.request` as a QR code. The Rust protocol defines the pairing messages, but the Rust daemon does not serve the request.
 
 For a selected remote host, the desktop shows projects, usage reports and installed plugins. It routes provider settings, daemon restart and update requests and the global `pluginsEnabled` switch. The desktop can install registry plugins on the remote host and update or uninstall installed plugins. The Rust daemon does not support self-update.

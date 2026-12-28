@@ -30,7 +30,7 @@ mod sidebar;
 pub(crate) mod terminal;
 mod theme_picker;
 mod tracks;
-mod update;
+pub(crate) mod update;
 mod workspace;
 mod workspace_card;
 pub(crate) mod zoom_geometry;
