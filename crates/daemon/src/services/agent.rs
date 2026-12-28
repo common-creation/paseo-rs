@@ -7558,9 +7558,7 @@ async fn launch_non_claude(
             ProviderKind::GenericAcp
             | ProviderKind::Antigravity
             | ProviderKind::MistralVibe
-            | ProviderKind::Muse => {
-                resume_session_id.map(paseo_agent::providers::bare_session_id)
-            }
+            | ProviderKind::Muse => resume_session_id.map(paseo_agent::providers::bare_session_id),
             _ => resume_session_id,
         },
         native_handle,
@@ -8766,7 +8764,12 @@ async fn monitor_session(
         if let Some(receiver) = session.take_account_usage() {
             account_usage = Some(receiver);
         }
-        if let Some(receiver) = session.take_child_history() {
+        if let Some(mut receiver) = session.take_child_history() {
+            // What is already read goes before the events of the resumed session: a subagent
+            // they report first would count as known, without what it did before.
+            if let Ok(history) = receiver.try_recv() {
+                provider_work::restore_children(&inner, &agent_id, history).await;
+            }
             child_history = Some(receiver);
             if !provider_work::holds_child_history(&inner, &agent_id).await {
                 session.read_child_history();

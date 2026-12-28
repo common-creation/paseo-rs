@@ -683,6 +683,14 @@ export default function contribute(server) {
         const item = (item) => emit({ type: "timeline.item", sessionId, item });
         item({ type: "user_message", id: turn.id, text: turn.text, clientMessageId,
           revertToken: { turn: turn.id } });
+        if (turn.text === "spawn") {
+          const child = "child-" + turn.id;
+          emit({ type: "session.opened", sessionId: child, parentSessionId: sessionId,
+            title: "Explore", cwd: root, capabilities: [], restoration: "parent" });
+          emit({ type: "timeline.item", sessionId: child,
+            item: { type: "assistant_message", id: "found", text: "Found" } });
+          emit({ type: "session.turn", sessionId: child, turnId: "c", state: "completed" });
+        }
         item({ type: "assistant_message", id: turn.id + "-reply", text: "You said " + turn.text });
       };
       return {
@@ -777,6 +785,61 @@ async fn say(client: &mut Client, id: &Value, text: &str) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no answer to {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_session_brings_back_its_subagents_once() {
+    let f = Fixture::new(true);
+    let root = f.home.path().canonicalize().unwrap();
+    let source = REVERTIBLE.replace("__ROOT__", root.to_str().unwrap());
+    fs::write(root.join("acp-example/index.server.ts"), source).unwrap();
+    let mut daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let created = client
+        .request(
+            json!({"type": "create_agent_request",
+                "config": {"provider": "example-acp", "cwd": f.cwd}}),
+            "status",
+        )
+        .await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let id = &created["agentId"];
+    let children = json!({"type": "agent.provider_subagents.list.request", "parentAgentId": id});
+    let listed = "agent.provider_subagents.list.response";
+    let mut known = Value::Null;
+    for text in ["spawn", "two", "three"] {
+        say(&mut client, id, text).await;
+        let list = client.request(children.clone(), listed).await;
+        let [child] = &list["subagents"].as_array().unwrap()[..] else {
+            panic!("{list}");
+        };
+        assert_eq!(child["title"], "Explore");
+        assert_eq!(child["status"], "completed");
+        let timeline = client
+            .request(
+                json!({"type": "agent.provider_subagents.timeline.get.request",
+                    "parentAgentId": id, "subagentId": child["id"]}),
+                "agent.provider_subagents.timeline.get.response",
+            )
+            .await;
+        let rows = timeline["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{timeline}");
+        assert_eq!(rows[0]["item"]["text"], "Found");
+        if known.is_null() {
+            known = child["id"].clone();
+        }
+        assert_eq!(child["id"], known);
+
+        // The next message opens the session again.
+        drop(client);
+        daemon.shutdown().await.unwrap();
+        daemon = start(f.home.path()).await;
+        client = Client::connect(&daemon, None).await;
+        wait_for_plugin(&mut client).await;
+    }
+    drop(client);
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

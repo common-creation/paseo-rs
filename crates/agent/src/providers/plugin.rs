@@ -649,6 +649,7 @@ pub struct PluginAgentSession {
     events_rx: mpsc::UnboundedReceiver<AgentStreamEvent>,
     event_buf: VecDeque<AgentStreamEvent>,
     command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
+    child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
 }
 
 impl PluginAgentSession {
@@ -664,8 +665,15 @@ impl PluginAgentSession {
                 .capabilities
                 .iter()
                 .any(|capability| capability.starts_with("session.revert."));
-        let session = Self::open(spec, connection, replay, true).await?;
-        session.shared().replay = None;
+        let mut session = Self::open(spec, connection, replay, true).await?;
+        // The daemon holds the conversation, but not what the subagents did before it restarted.
+        let replay = session.shared().replay.take();
+        let children = replay.map(|replay| replay.children).unwrap_or_default();
+        if !children.is_empty() {
+            let (history, child_history) = mpsc::unbounded_channel();
+            let _ = history.send(children);
+            session.child_history = Some(child_history);
+        }
         Ok(session)
     }
 
@@ -793,6 +801,7 @@ impl PluginAgentSession {
             events_rx,
             event_buf: VecDeque::new(),
             command_updates: Some(command_updates),
+            child_history: None,
         }
     }
 
@@ -1289,6 +1298,13 @@ impl PluginAgentSession {
         &mut self,
     ) -> Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>> {
         self.command_updates.take()
+    }
+
+    /// What the subagents of a resumed session did before.
+    pub fn take_child_history(
+        &mut self,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
+        self.child_history.take()
     }
 
     pub fn can_stop_runtime(&self) -> bool {

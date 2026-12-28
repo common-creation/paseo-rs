@@ -386,6 +386,15 @@ async fn files_go_back_without_a_saved_session_but_the_conversation_does_not() {
 
 /// Answers the opening of a session that can go back, replaying `messages`.
 async fn reopen(provider: &mut Provider, messages: &[&str]) -> (Value, Value) {
+    reopen_with(provider, messages, None).await
+}
+
+/// Like [`reopen`], also replaying a finished subagent.
+async fn reopen_with(
+    provider: &mut Provider,
+    messages: &[&str],
+    child: Option<&Value>,
+) -> (Value, Value) {
     let opening = provider.next().await;
     assert_eq!(opening["type"], "session.open", "{opening}");
     let session = opening["sessionId"].clone();
@@ -402,6 +411,17 @@ async fn reopen(provider: &mut Provider, messages: &[&str]) -> (Value, Value) {
             json!({"type": "timeline.item", "item": {"type": "user_message", "id": id,
                 "text": id, "revertToken": {"before": id}}}),
         );
+    }
+    if let Some(child) = child {
+        for event in [
+            json!({"type": "session.opened", "parentSessionId": session, "title": "Explore",
+                "capabilities": [], "restoration": "parent"}),
+            json!({"type": "timeline.item", "item": {"type": "assistant_message", "id": "c1",
+                "text": "Found"}}),
+            json!({"type": "session.turn", "turnId": "c", "state": "completed"}),
+        ] {
+            provider.emit(child, event);
+        }
     }
     provider.emit(
         &session,
@@ -465,10 +485,26 @@ async fn a_rewind_cuts_the_conversation_and_opens_its_session_again() {
         ..spec()
     };
     let start = tokio::spawn(PluginAgentSession::start(spec, connection));
-    let (session, opening) = reopen(&mut provider, &["m1"]).await;
+    // What a subagent did before comes with the replayed conversation.
+    let earlier = json!("earlier");
+    let (session, opening) = reopen_with(&mut provider, &["m1"], Some(&earlier)).await;
     assert_eq!(opening["history"], "replay");
     let mut agent = start.await.unwrap().unwrap();
     assert_eq!(agent.received_event_count(), 0);
+    let mut history = agent.take_child_history().unwrap();
+    let children = history.recv().await.unwrap();
+    assert!(
+        matches!(
+            children.iter().map(|entry| &entry.event).collect::<Vec<_>>()[..],
+            [
+                AgentStreamEvent::ProviderSubagentUpserted { .. },
+                AgentStreamEvent::ProviderSubagentTimeline { .. },
+                AgentStreamEvent::ProviderSubagentUpserted { subagent, .. },
+            ] if subagent.id == "earlier" && subagent.status == ProviderSubagentStatus::Completed
+        ),
+        "{children:?}"
+    );
+    assert!(agent.take_child_history().is_none());
 
     let turn = json!({"type": "turn", "turnId": "t2"});
     let (turn_id, input) = prompt(&mut agent, &mut provider, &session, "two", turn).await;

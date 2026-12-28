@@ -649,6 +649,7 @@ impl ProviderSession {
             Self::Omp(s) => s.take_child_history(),
             Self::OpenCode(s) => s.take_child_history(),
             Self::OpenCode2(s) => s.take_child_history(),
+            Self::Plugin(s) => s.take_child_history(),
             _ => None,
         }
     }
