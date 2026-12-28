@@ -74,13 +74,12 @@ fn is_path_within_root(candidate: &str, root: &str) -> bool {
 /// Upstream `resolveFilePreviewReadTarget`: the `(cwd, path)` a file tab reads its path from.
 /// Workspace-relative paths read from the workspace root; `~` paths from the home root; absolute
 /// paths inside the workspace from the workspace root and other absolute paths from their
-/// filesystem root.
+/// filesystem root. Whitespace around the path belongs to the file's name.
 pub(crate) fn resolve_file_preview_read_target(
-    path: &str,
+    preview_path: &str,
     workspace_root: &str,
 ) -> Option<(String, String)> {
-    let preview_path = path.trim();
-    if preview_path.is_empty() {
+    if preview_path.trim().is_empty() {
         return None;
     }
     if is_home_relative_path(preview_path) {
@@ -2719,6 +2718,17 @@ mod tests {
         assert!(file.conflict.is_none());
         assert!(!file.dirty());
         assert_eq!(file.edit.text, "");
+    }
+
+    #[test]
+    fn preview_paths_keep_whitespace_in_file_names() {
+        for path in [" notes.txt", "notes.txt ", "/repo/notes.txt "] {
+            assert_eq!(
+                resolve_file_preview_read_target(path, "/repo"),
+                Some(("/repo".into(), path.into()))
+            );
+        }
+        assert_eq!(resolve_file_preview_read_target(" ", "/repo"), None);
     }
 
     #[test]

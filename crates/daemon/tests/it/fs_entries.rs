@@ -141,6 +141,45 @@ async fn create_duplicate_rename_and_delete() {
     daemon.shutdown().await.unwrap();
 }
 
+// Windows drops trailing spaces from file names.
+#[cfg(unix)]
+#[tokio::test]
+async fn whitespace_in_existing_names_stays_distinct() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    for (name, text) in [
+        ("notes.txt", "original"),
+        (" notes.txt", "draft"),
+        ("notes.txt ", "copy"),
+    ] {
+        fs::write(cwd.join(name), text).unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let read = json!({"type":"file_explorer_request","mode":"file","cwd":cwd,
+        "path":" notes.txt"});
+    let result = client.request(read, "file_explorer_response").await;
+    assert_eq!(result["file"]["path"], " notes.txt", "{result}");
+    assert_eq!(result["file"]["content"], "draft");
+    let rename = json!({"path":" notes.txt","name":" renamed.txt "});
+    let renamed = entry(&mut client, cwd, "rename", rename, true).await;
+    assert_eq!(renamed["renamedPath"], "renamed.txt");
+    assert_eq!(fs::read(cwd.join("renamed.txt")).unwrap(), b"draft");
+    entry(
+        &mut client,
+        cwd,
+        "delete",
+        json!({"path":"notes.txt "}),
+        true,
+    )
+    .await;
+    assert!(!cwd.join("notes.txt ").exists());
+    assert_eq!(fs::read(cwd.join("notes.txt")).unwrap(), b"original");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn reject_invalid_names_existing_destinations_and_out_of_scope_paths() {
     let sandbox = tempfile::tempdir().unwrap();

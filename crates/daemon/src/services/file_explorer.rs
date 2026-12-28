@@ -80,9 +80,10 @@ pub(crate) async fn handle(
     Some(response)
 }
 
-// Normalize before resolving symlinks, as Node's path.resolve does.
+// Normalize before resolving symlinks, as Node's path.resolve does. A directory listing can
+// supply an exact filename, including leading or trailing whitespace.
 fn resolve(base: &Path, input: &str) -> io::Result<PathBuf> {
-    let input = Path::new(input.trim());
+    let input = Path::new(input);
     let path = if let Ok(rest) = input.strip_prefix("~") {
         std::env::home_dir()
             .ok_or_else(|| io::Error::other(OUTSIDE))?
@@ -169,7 +170,8 @@ impl Workspace {
 }
 
 fn workspace_root(cwd: &str) -> io::Result<PathBuf> {
-    if cwd.trim().is_empty() {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
         return Err(io::Error::other("cwd is required"));
     }
     resolve(&std::env::current_dir()?, cwd)
