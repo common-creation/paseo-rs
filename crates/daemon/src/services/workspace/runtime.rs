@@ -7,23 +7,26 @@
 //! `handleProjectListRequest`, `reconcileWorkspaceGitObservers` and
 //! `WorkspaceGitService` observers.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use paseo_core::registry::WorkspaceKind as RecordWorkspaceKind;
+use paseo_core::registry::{WorkspaceKind as RecordWorkspaceKind, WorkspaceRecord};
 use paseo_protocol::workspace::WorkspaceDescriptor;
 use paseo_protocol::{
     DirectorySyncRequest, ProjectListResponsePayload, RequiredNullable, SessionOutboundMessage,
-    WorkspacePinSetResponsePayload,
+    WorkspacePinSetResponsePayload, WorkspaceStatus,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use super::describe::apply_git_snapshot;
-use super::{WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor};
+use super::{
+    WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor, status_priority,
+};
 use crate::router::{SessionContext, iso8601_utc_now};
 use crate::services::git::watch::{CheckoutWatch, OBSERVER_DEBOUNCE};
 use crate::services::git::{GIT_SNAPSHOT_TTL, GitRuntimeService};
@@ -286,7 +289,7 @@ async fn observe_once(
     full: bool,
 ) {
     let cwds = active_git_cwds(inner).await;
-    watches.retain(|cwd, _| cwds.binary_search(cwd).is_ok());
+    watches.retain(|cwd, _| cwds.contains(cwd));
     let emit_status = inner.git.has_checkout_subscribers();
     let mut tasks = JoinSet::new();
     for cwd in cwds {
@@ -333,7 +336,7 @@ async fn observe_once(
     }
 }
 
-/// Checkout directories of active, non-directory workspaces.
+/// Checkout directories of active, non-directory workspaces, the ones to read first in front.
 async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
     let registries = Arc::clone(inner);
     tokio::task::spawn_blocking(move || {
@@ -345,26 +348,54 @@ async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
             .filter(|project| project.archived_at.as_option().is_some())
             .map(|project| project.project_id)
             .collect();
-        registries
-            .workspaces
-            .list_active()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|workspace| {
-                workspace.archived_at.as_option().is_none()
-                    && workspace.kind != RecordWorkspaceKind::Directory
-                    && workspace
-                        .project_id
-                        .as_ref()
-                        .is_none_or(|id| !archived_projects.contains(id))
-            })
-            .map(|workspace| workspace.cwd)
-            .collect::<BTreeSet<String>>()
-            .into_iter()
-            .collect()
+        let mut workspaces = registries.workspaces.list_active().unwrap_or_default();
+        workspaces.retain(|workspace| {
+            workspace.archived_at.as_option().is_none()
+                && workspace.kind != RecordWorkspaceKind::Directory
+                && workspace
+                    .project_id
+                    .as_ref()
+                    .is_none_or(|id| !archived_projects.contains(id))
+        });
+        let activity =
+            super::WorkspaceActivity::load(&registries.agents, &registries.terminals, &workspaces)
+                .unwrap_or_default();
+        observation_order(workspaces, &activity)
     })
     .await
     .unwrap_or_default()
+}
+
+/// Upstream `compareWorkspaceObservationPriority`: the sidebar's visible rows before the background
+/// ones, then pinned, then what its agents need, then the most recently used. Workspaces that share
+/// a checkout read it once.
+fn observation_order(
+    mut workspaces: Vec<WorkspaceRecord>,
+    activity: &super::WorkspaceActivity,
+) -> Vec<String> {
+    workspaces.sort_by_cached_key(|workspace| {
+        let id = &workspace.workspace_id;
+        let status = activity.statuses.get(id);
+        // The daemon writes every timestamp in one format, which sorts as text.
+        let used = [
+            Some(&workspace.updated_at),
+            Some(&workspace.created_at),
+            status.map(|(_, entered_at)| entered_at),
+            activity.messages.get(id),
+        ];
+        (
+            workspace.background,
+            workspace.pinned_at.as_deref().is_none_or(str::is_empty),
+            status_priority(status.map_or(WorkspaceStatus::Done, |(status, _)| *status)),
+            Reverse(used.into_iter().flatten().max().cloned()),
+        )
+    });
+    let mut seen = BTreeSet::new();
+    workspaces.retain(|workspace| seen.insert(workspace.cwd.clone()));
+    workspaces
+        .into_iter()
+        .map(|workspace| workspace.cwd)
+        .collect()
 }
 
 /// Startup and one-shot listings share the same bounded background reads.
@@ -456,4 +487,68 @@ async fn publish_cwd(inner: &Arc<WorkspaceServiceInner>, cwd: &str) -> bool {
         fan_out_upsert(inner, &descriptor, None).await;
     }
     published
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(cwd: &str, used: &str, pinned: bool, background: bool) -> WorkspaceRecord {
+        serde_json::from_value(serde_json::json!({
+            "workspaceId": format!("{cwd}-{used}"),
+            "projectId": null,
+            "cwd": cwd,
+            "kind": "worktree",
+            "displayName": cwd,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": used,
+            "archivedAt": null,
+            "pinnedAt": pinned.then_some("2026-01-01T00:00:00.000Z"),
+            "background": background,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn checkouts_are_read_in_the_order_the_sidebar_needs_them() {
+        let old = "2026-01-02T00:00:00.000Z";
+        let mut activity = super::super::WorkspaceActivity::default();
+        for (id, status) in [
+            ("/e-running", WorkspaceStatus::Running),
+            ("/f-asking", WorkspaceStatus::NeedsInput),
+        ] {
+            activity
+                .statuses
+                .insert(format!("{id}-{old}"), (status, old.into()));
+        }
+        activity.messages.insert(
+            format!("/g-prompted-{old}"),
+            "2026-01-07T00:00:00.000Z".into(),
+        );
+        let cwds = observation_order(
+            vec![
+                record("/a-background", "2026-01-09T00:00:00.000Z", true, true),
+                record("/b-old", old, false, false),
+                record("/c-pinned", old, true, false),
+                record("/d-recent", "2026-01-08T00:00:00.000Z", false, false),
+                record("/b-old", "2026-01-03T00:00:00.000Z", false, true),
+                record("/e-running", old, false, false),
+                record("/f-asking", old, false, false),
+                record("/g-prompted", old, false, false),
+            ],
+            &activity,
+        );
+        assert_eq!(
+            cwds,
+            [
+                "/c-pinned",
+                "/f-asking",
+                "/e-running",
+                "/d-recent",
+                "/g-prompted",
+                "/b-old",
+                "/a-background"
+            ]
+        );
+    }
 }

@@ -227,21 +227,102 @@ pub(super) fn panel(state: &State, pull_request: &PullRequestHint, t: &Theme) ->
         .min_h(0.0)
         .w_full()
         .child(toolbar)
-        .child(
+        .child(split(
+            state,
             col()
-                .key("pr-pane")
-                .grow(1.0)
-                .min_h(0.0)
+                .key(OVERVIEW_CONTENT)
                 .w_full()
-                .scroll(ScrollSpec::default())
                 .child(header)
                 .child(match &details.pipeline {
                     Some(summary) => pipeline(state, summary, t),
                     None => checks(state, &details.checks, t),
-                })
-                .children(activity(state, pull_request.number, t))
-                .with_scroll_bar(t),
+                }),
+            activity(state, pull_request.number, t),
+            t,
+        ))
+}
+
+const SPLIT: &str = "pr-pane";
+const OVERVIEW: &str = "pr-pane-overview";
+const OVERVIEW_CONTENT: &str = "pr-pane-overview-content";
+
+/// The overview and the activity below it, each scrolling on its own (upstream
+/// `PullRequestPaneSplit`). A separator between them moves the share of the overview; a folded
+/// activity leaves its line at the bottom and the rest to the overview.
+fn split(state: &State, overview: El, activity: Option<Activity>, t: &Theme) -> El {
+    let height = |key: &str| rune::memo::layout_with(key, |rect| rect[3]).unwrap_or(0.0);
+    let scroll = |key: &str| {
+        col()
+            .key(key)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+    };
+    let open = activity.as_ref().is_some_and(|a| a.timeline.is_some());
+    let split = state
+        .pull_request_pane()
+        .map_or_else(Default::default, |pane| pane.split);
+    let total = height(SPLIT);
+    let mut overview = scroll(OVERVIEW).child(overview);
+    overview = if open {
+        overview.shrink().max_h((split.drawn() * total).max(1.0))
+    } else {
+        overview.grow(1.0)
+    };
+    let mut pane = col()
+        .key(SPLIT)
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(overview.with_scroll_bar(t));
+    let Some(Activity { header, timeline }) = activity else {
+        return pane;
+    };
+    pane.push_child(if open {
+        separator(
+            state.settings.lang(),
+            [total, height(OVERVIEW), height(OVERVIEW_CONTENT)],
+            t,
         )
+    } else {
+        el().key("pr-pane-divider").w_full().h(1.0).fill(t.border)
+    });
+    pane.child(header).children(timeline.map(|timeline| {
+        scroll("pr-pane-activity")
+            .grow(1.0)
+            .child(timeline)
+            .with_scroll_bar(t)
+    }))
+}
+
+/// `total` is the height of the pane, `drawn` that of the overview and `content` of all in it.
+fn separator(lang: Lang, [total, drawn, content]: [f32; 3], t: &Theme) -> El {
+    el().key("pr-pane-split-handle")
+        .role("separator")
+        .label(tr(lang, "ペインのサイズを変更"))
+        .w_full()
+        .h(5.0)
+        .center()
+        .hit()
+        .cursor(rune::Cursor::ResizeNs)
+        .hover_fill(t.interaction_highlight)
+        .child(el().h(1.0).w_full().fill(t.border))
+        .claims_drag_axis(false)
+        .on_drag(move |s: &mut State, drag, _| {
+            if total <= 0.0 {
+                return;
+            }
+            let split = s.pull_request_split();
+            let share = (drag.data + drag.dy / total).clamp(0.05, 0.95);
+            match drag.phase {
+                // The overview ends with its content, so the drag starts at the separator and
+                // not at the share the overview may grow to.
+                rune::Phase::Down => drag.data = drawn / total,
+                rune::Phase::Move => split.drag(share),
+                rune::Phase::Up if drag.cancelled() || drag.dy == 0.0 => split.cancel(),
+                rune::Phase::Up => split.drop(share, content / total),
+            }
+        })
 }
 
 /// The ring's segments as start and end lengths along its middle line, clockwise from twelve.
@@ -590,7 +671,7 @@ fn check_row(
         .on_press(move |s: &mut State| sidebar_actions::open_pr_link(s, &url))
 }
 
-fn check_look(kind: CheckKind, t: &Theme) -> (&'static Icon, Color, &'static str) {
+pub(super) fn check_look(kind: CheckKind, t: &Theme) -> (&'static Icon, Color, &'static str) {
     match kind {
         CheckKind::ActionRequired => (&icons::CIRCLE_ALERT, t.status_warning, "要対応 {0} 件"),
         CheckKind::Warning => (&icons::CIRCLE_X, t.status_warning, "警告 {0} 件"),
@@ -622,14 +703,16 @@ fn chat_button(key: String, label: &'static str, t: &Theme) -> El {
         .child(muted(label, t))
 }
 
+struct Activity {
+    header: El,
+    /// `None` while folded.
+    timeline: Option<El>,
+}
+
 /// Upstream's activity section: reviews and comments, oldest first.
-fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
+fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<Activity> {
     let lang = state.settings.lang();
     let pane = state.pull_request_pane()?;
-    let section = col()
-        .key("pr-pane-activity")
-        .w_full()
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
     let (message, items) = match &pane.timeline {
         None if pane.loading() => (Some(tr(lang, "読み込み中...")), &[][..]),
         None => return None,
@@ -682,9 +765,11 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
             header.push_child(count_pill(key, count, glyph, color, t));
         }
     }
-    let section = section.child(header);
     if !is_open(state, Section::Activity) {
-        return Some(section);
+        return Some(Activity {
+            header,
+            timeline: None,
+        });
     }
     let add_all = (attach && !entries.is_empty()).then(|| {
         row().w_full().justify_end().child(
@@ -732,7 +817,10 @@ fn activity(state: &State, number: Option<u64>, t: &Theme) -> Option<El> {
             }
         });
     }
-    Some(section.child(body))
+    Some(Activity {
+        header,
+        timeline: Some(body),
+    })
 }
 
 fn reviewed(item: &Item, state: ReviewState) -> bool {

@@ -1477,6 +1477,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "split-panes",
             "explorer-files",
             "explorer-pull-request",
+            "workspace-card",
             "explorer-changes",
             "working-diff",
             "explorer-search",
@@ -1724,7 +1725,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(
             rt.find("explorer").is_some(),
             name.starts_with("explorer-")
-                || matches!(name, "file-tab" | "file-markdown" | "working-diff")
+                || matches!(
+                    name,
+                    "workspace-card" | "file-tab" | "file-markdown" | "working-diff"
+                )
         );
         assert_eq!(
             rt.find("explorer-draft").is_some(),

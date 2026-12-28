@@ -1562,7 +1562,7 @@ fn user_message(
 /// A digest of a reply's text for its memo. The whole text is hashed: a projection can replace
 /// a folded row's middle with other text of the same length, and hashing is cheap next to the
 /// Markdown parse a stale version would skip.
-fn body_digest(body: &str) -> u64 {
+pub(super) fn body_digest(body: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut hasher);
     hasher.finish()
@@ -3029,7 +3029,7 @@ pub(crate) struct CopyFeedback {
 }
 
 impl CopyFeedback {
-    fn copied(&self, slot: u64) -> Option<u64> {
+    pub(super) fn copied(&self, slot: u64) -> Option<u64> {
         self.slots.get(&slot).map(|&(id, _)| id)
     }
 
@@ -3047,7 +3047,7 @@ impl CopyFeedback {
     }
 }
 
-fn copy_with_feedback(tx: &mut Tx, slot: u64, id: u64, value: String) {
+pub(super) fn copy_with_feedback(tx: &mut Tx, slot: u64, id: u64, value: String) {
     tx.copy_then(value, move |state: &mut State, result, tx| {
         if result.is_ok() {
             let due = state.timeline_copy.record(slot, id, tx.clock());

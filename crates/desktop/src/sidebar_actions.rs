@@ -177,6 +177,8 @@ pub(crate) fn open_row_menu(state: &mut State, workspace_id: &str, point: Option
     }
     crate::sidebar_labels::close(state);
     state.open_menu = None;
+    // The menu takes the place of the row's card.
+    state.turn_overlay.dismiss();
     state.row_menu = Some(RowMenu {
         workspace_id: workspace_id.to_owned(),
         point,

@@ -2500,6 +2500,33 @@ fn pull_request_scene(s: &mut State) {
     s.select_explorer_tab(crate::explorer::ExplorerTab::PullRequest);
 }
 
+/// The card of the open workspace's row, over a pull request whose activity has its own part of
+/// the pane.
+fn workspace_card_scene(s: &mut State) {
+    pull_request_scene(s);
+    let later = 4_102_444_800_000_u64; // An age of "just now" for a long time.
+    let mut timeline: paseo_protocol::PullRequestTimelineResponse =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    timeline.items = serde_json::from_value(serde_json::json!([
+        {"id": "R1", "kind": "review", "author": "ann", "body": "Please add a test.",
+         "reviewState": "changes_requested", "createdAt": later, "url": "https://example.org/r1"},
+        {"id": "C1", "kind": "comment", "author": "bo", "body": "Looks **good** otherwise.",
+         "createdAt": later, "url": "https://example.org/c1"},
+    ]))
+    .unwrap();
+    s.explorer_model_mut().pull_request.timeline = Some(Ok(timeline));
+    let id = s.selected_workspace.clone();
+    let workspace = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+    workspace.path = "/Users/me/src/bookmarks".into();
+    workspace.branch = Some("feature".into());
+    workspace.diff_stat = Some(crate::sidebar_model::DiffStat {
+        additions: 128,
+        deletions: 14,
+    });
+    s.turn_overlay
+        .open_stats(&format!("workspace-{id}-card"));
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("external-link-prompt", |state| {
@@ -2508,6 +2535,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
     ("explorer-pull-request", pull_request_scene),
+    ("workspace-card", workspace_card_scene),
     ("explorer-changes", |s| {
         explorer_files(s);
         s.select_explorer_tab(crate::explorer::ExplorerTab::Changes);

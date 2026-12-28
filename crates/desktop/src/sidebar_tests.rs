@@ -88,6 +88,15 @@ fn type_text(rt: &mut Runtime<State>, value: &str) {
     }
 }
 
+/// Clicks the composer and waits for the card of the row the pointer left to close.
+fn click_composer(rt: &mut Runtime<State>) {
+    rt.click(view::COMPOSER_INPUT_KEY);
+    assert!(rt.state.composer.focused);
+    rt.update(|state, _| {
+        state.turn_overlay.expire(f64::MAX);
+    });
+}
+
 fn press(rt: &mut Runtime<State>, key: Key) {
     rt.key(KeyEvent::from(key));
     rt.frame(1.0 / 60.0);
@@ -2377,8 +2386,7 @@ fn row_selection_owns_clicks_and_escape_before_interrupt() {
     rt.click("workspace-ws-plugins");
     assert!(!crate::sidebar_archive::selected(&rt.state, "ws-plugins"));
     assert_eq!(rt.state.selected_workspace, "ws-paseo");
-    rt.click(view::COMPOSER_INPUT_KEY);
-    assert!(rt.state.composer.focused);
+    click_composer(&mut rt);
     press(&mut rt, Key::Escape);
     assert!(!crate::sidebar_archive::selecting(&rt.state));
     assert!(rt.state.outgoing_actions.is_empty());
@@ -2508,8 +2516,7 @@ fn archive_preflight_escape_cancels_single_and_bulk_before_interrupt() {
             "workspace-ws-paseo-archive"
         });
         let old = next_id();
-        rt.click(view::COMPOSER_INPUT_KEY);
-        assert!(rt.state.composer.focused);
+        click_composer(&mut rt);
         press(&mut rt, Key::Escape);
         assert!(rx.try_recv().is_err());
         assert_eq!(archive::selecting(&rt.state), bulk);

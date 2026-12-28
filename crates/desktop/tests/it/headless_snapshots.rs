@@ -21,12 +21,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 110] = [
+const SCENES: [&str; 111] = [
     "default",
     "external-link-prompt",
     "split-panes",
     "explorer-files",
     "explorer-pull-request",
+    "workspace-card",
     "explorer-changes",
     "working-diff",
     "explorer-search",

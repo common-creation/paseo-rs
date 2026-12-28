@@ -443,6 +443,7 @@ fn workspace_from_descriptor(
         project_id: workspace.project_id.or_empty().to_owned(),
         project_root_path: workspace.project_root_path.or_empty().to_owned(),
         path: workspace.workspace_directory.clone(),
+        worktree_slug: workspace.worktree_slug.clone(),
         title: facts.title,
         branch: facts.branch,
         kind: facts.kind,

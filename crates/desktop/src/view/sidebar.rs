@@ -8,6 +8,7 @@ use rune::{
 };
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, context_menu};
 
+use super::workspace_card::with_card;
 use super::{Chrome, ScrollBarExt, icon_button};
 use crate::command_center::{self, CommandTab};
 use crate::i18n::{Lang, tr, tr_en, trf};
@@ -1946,7 +1947,8 @@ fn workspace_row(
     let rename = current
         .then(|| sidebar_rows::rename_field(state, workspace, t, kit))
         .flatten();
-    let actions = current && !selecting && !busy && rename.is_none();
+    let renaming = rename.is_some();
+    let actions = current && !selecting && !busy && !renaming;
     let menu_open = current
         && state
             .row_menu
@@ -2113,7 +2115,7 @@ fn workspace_row(
         .child(if busy { slot.opacity(0.5) } else { slot })
         .child(if busy { content.opacity(0.5) } else { content });
     if busy {
-        return entry.child(
+        let entry = entry.child(
             el().key(format!("{row_key}-archiving"))
                 .label(tr(lang, "アーカイブ中..."))
                 .pin(None, Some(8.0), Some(8.0), None)
@@ -2122,6 +2124,7 @@ fn workspace_row(
                 .fill(backdrop)
                 .child(rune_kit::Loader::new().size(14.0).build(kit)),
         );
+        return with_card(state, workspace, host, &row_key, entry, true, t, kit, layer);
     }
     if actions {
         if shortcut.is_none() {
@@ -2149,7 +2152,7 @@ fn workspace_row(
     if !archive::selecting(state) {
         entry = entry.press_on_down();
     }
-    let entry = entry.on_press_tx(move |state: &mut State, tx| {
+    let mut entry = entry.on_press_tx(move |state: &mut State, tx| {
         let mods = tx.mods();
         let shift =
             mods.shift && (archive::selecting(state) || !(mods.ctrl || mods.cmd || mods.logo));
@@ -2162,14 +2165,16 @@ fn workspace_row(
         }
     });
     if current {
-        entry.on_secondary_press(
+        entry = entry.on_secondary_press(
             move |state: &mut State, point: PointerPress, _tx: &mut Tx| {
                 open_row_menu(state, &secondary_id, Some(point));
             },
-        )
-    } else {
-        entry
+        );
     }
+    let no_card = selecting || renaming || menu_open || state.sidebar_drop.is_some();
+    with_card(
+        state, workspace, host, &row_key, entry, no_card, t, kit, layer,
+    )
 }
 
 /// The row's "…" (upstream kebab): over the trailing slot while the row is hovered.

@@ -1574,6 +1574,7 @@ static EN: &[(&str, &str)] = &[
     ("ワークスペースの固定を解除", "Unpin workspace"),
     ("ワークスペースの復元要求に対する応答が不正です", "Unexpected workspace restore response"),
     ("ワークスペースの確認要求に対する応答が不正です", "Unexpected workspace inspection response"),
+    ("ワークスペースの詳細", "Workspace details"),
     ("ワークスペースをアーカイブ", "Archive workspace"),
     ("ワークスペースをアーカイブしました", "Workspace archived"),
     ("ワークスペースを上部に固定", "Pin workspace to top"),

@@ -290,6 +290,7 @@ pub(crate) fn press(state: &mut State, id: &str, shift: bool) -> bool {
         return true;
     }
     state.row_menu = None;
+    state.turn_overlay.dismiss();
     let order = shift.then(|| visible_order(state));
     let selection = state
         .archive

@@ -471,3 +471,73 @@ fn beside_several_chats_the_last_one_used_gets_the_comment() {
     );
     assert_eq!(state.pull_request_chat(), chat);
 }
+
+#[test]
+fn a_dragged_separator_shares_the_pane_up_to_the_end_of_the_overview() {
+    let mut split = Split::default();
+    split.drag(0.2);
+    assert_eq!(split.drawn(), 0.2);
+    split.cancel();
+    assert_eq!(split.drawn(), 0.5);
+    // Released above the end of the content, the pointer decides.
+    split.drop(0.2, 0.8);
+    assert_eq!(split.drawn(), 0.2);
+    // Released below it, the content does, unless the share was larger already.
+    split.drop(0.7, 0.4);
+    assert_eq!(split.drawn(), 0.4);
+    split.drop(0.9, 0.3);
+    assert_eq!(split.drawn(), 0.4);
+}
+
+#[test]
+fn the_overview_and_the_activity_scroll_on_their_own() {
+    let (mut state, received) = fixture();
+    let id = state.selected_workspace.clone();
+    let workspace = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+    let checks = &mut workspace.pull_request.as_mut().unwrap().details.checks;
+    let check = checks[0].clone();
+    checks.extend((0..60).map(|index| PrCheck {
+        name: format!("job {index}"),
+        ..check.clone()
+    }));
+    state.sync_changes();
+    let (_, request) = reads(&received).remove(0);
+    answer(&mut state, request, Ok(timeline()));
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let settle = |rt: &mut rune::Runtime<State>| (0..60).for_each(|_| _ = rt.frame(1. / 60.));
+    settle(&mut rt);
+    let height = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap().0[3];
+    let pane = height(&rt, "pr-pane");
+    assert!((height(&rt, "pr-pane-overview") - pane / 2.).abs() < 1.);
+    assert!(height(&rt, "pr-pane-activity") > 100.);
+
+    let [x, y, w, h] = rt.presented("pr-pane-split-handle").unwrap().0;
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - pane / 8.);
+    settle(&mut rt);
+    rt.pointer_move(x, y - pane / 4.);
+    rt.pointer_up(x, y - pane / 4.);
+    settle(&mut rt);
+    assert!((height(&rt, "pr-pane-overview") - pane / 4.).abs() < 2.);
+
+    // Folded, the activity leaves its line at the bottom.
+    rt.click("pr-pane-section-Activity");
+    settle(&mut rt);
+    assert!(rt.find("pr-pane-activity").is_none());
+    assert!(rt.find("pr-pane-split-handle").is_none());
+    let end = |rt: &rune::Runtime<State>, key: &str| {
+        let [_, y, _, h] = rt.presented(key).unwrap().0;
+        y + h
+    };
+    assert!((end(&rt, "pr-pane-section-Activity") - end(&rt, "pr-pane")).abs() < 1.);
+
+    // A short overview takes no more than it needs.
+    rt.click("pr-pane-section-Activity");
+    rt.click("pr-pane-section-Checks");
+    rt.update(|state, _| state.pull_request_split().drop(0.9, 1.));
+    settle(&mut rt);
+    let content = height(&rt, "pr-pane-overview-content");
+    assert!(content < pane * 0.5, "{content} of {pane}");
+    assert!((height(&rt, "pr-pane-overview") - content).abs() < 1.);
+}

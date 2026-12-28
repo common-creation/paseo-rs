@@ -31,10 +31,54 @@ pub(crate) struct Pane {
     pub(crate) folded_checks: Vec<CheckKind>,
     /// Whole sections the user folded.
     pub(crate) folded_sections: BTreeSet<Section>,
+    /// How the overview and the activity share the height.
+    pub(crate) split: Split,
     /// The jobs of the GitLab pipeline last shown.
     jobs: Option<Jobs>,
     /// Failed checks on their way to a chat, by request.
     checks: BTreeMap<u64, PendingCheck>,
+}
+
+/// The part of the pane the overview may take (upstream `PullRequestPaneSplit`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Split {
+    share: f32,
+    /// Where the pointer is while it drags the separator.
+    dragged: Option<f32>,
+}
+
+impl Default for Split {
+    fn default() -> Self {
+        Self {
+            share: 0.5,
+            dragged: None,
+        }
+    }
+}
+
+impl Split {
+    pub(crate) fn drawn(&self) -> f32 {
+        self.dragged.unwrap_or(self.share)
+    }
+
+    pub(crate) fn drag(&mut self, share: f32) {
+        self.dragged = Some(share);
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.dragged = None;
+    }
+
+    /// Upstream `resolveDraggedShare`. Short content stops the separator at its bottom, so a drag
+    /// that ends there or below keeps any larger share the overview already had.
+    pub(crate) fn drop(&mut self, share: f32, content: f32) {
+        self.dragged = None;
+        self.share = if share < content {
+            share
+        } else {
+            self.share.max(content)
+        };
+    }
 }
 
 /// How often the jobs of a running pipeline are read again.
@@ -704,6 +748,10 @@ impl State {
         if !folded.remove(&section) {
             folded.insert(section);
         }
+    }
+
+    pub(crate) fn pull_request_split(&mut self) -> &mut Split {
+        &mut self.pull_request_pane_mut().split
     }
 
     pub(crate) fn toggle_check_group(&mut self, kind: CheckKind) {

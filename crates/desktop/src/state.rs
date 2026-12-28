@@ -285,6 +285,8 @@ pub struct Workspace {
     pub forge: Option<String>,
     pub forge_web: Option<paseo_protocol::ForgeWeb>,
     pub path: String,
+    /// The name of a worktree Paseo made, which says more than its path.
+    pub worktree_slug: Option<String>,
     /// The descriptor's `title` (an agent-written summary); the sidebar prefers it to `name`.
     pub title: Option<String>,
     /// The checkout's current branch (`gitRuntime.currentBranch`; a detached `HEAD` is none).

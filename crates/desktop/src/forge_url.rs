@@ -23,6 +23,8 @@ struct Forge {
     references: &'static [(char, &'static str)],
     /// The path of a change request.
     change_requests: &'static str,
+    /// What follows the address of a change request in that of its checks.
+    checks: Option<&'static str>,
 }
 
 const fn gitea(id: &'static str, label: &'static str, hosts: &'static [&'static str]) -> Forge {
@@ -35,6 +37,7 @@ const fn gitea(id: &'static str, label: &'static str, hosts: &'static [&'static 
         line_end: "-L",
         references: &[('!', "/pulls/"), ('#', "/issues/")],
         change_requests: "/pulls/",
+        checks: None,
     }
 }
 
@@ -49,6 +52,7 @@ const FORGES: &[Forge] = &[
         // GitHub sends the number of a pull request on to it.
         references: &[('#', "/issues/")],
         change_requests: "/pull/",
+        checks: Some("/checks"),
     },
     Forge {
         id: "gitlab",
@@ -59,6 +63,7 @@ const FORGES: &[Forge] = &[
         line_end: "-",
         references: &[('!', "/-/merge_requests/"), ('#', "/-/issues/")],
         change_requests: "/-/merge_requests/",
+        checks: Some("/pipelines"),
     },
     gitea("gitea", "Gitea", &["gitea.com"]),
     gitea("forgejo", "Forgejo", &[]),
@@ -123,6 +128,26 @@ fn locate(checkout: &Remote<'_>) -> Option<(&'static Forge, String, String)> {
         format!("{scheme}://{host}{port}"),
         remote.path.clone(),
     ))
+}
+
+/// The address of a change request's checks (upstream `buildForgeChecksUrl`), on a forge that has
+/// one. Without a `forge` the address itself tells.
+pub(crate) fn checks(forge: Option<&str>, change_request: &str) -> Option<String> {
+    let suffix = match forge.filter(|id| !id.is_empty()) {
+        Some(id) => FORGES.iter().find(|forge| forge.id == id),
+        None => FORGES
+            .iter()
+            .find(|forge| change_request.contains(forge.change_requests)),
+    }?
+    .checks?;
+    let mut url = url::Url::parse(change_request).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let path = url.path();
+    let path = format!("{}{suffix}", path.strip_suffix('/').unwrap_or(path));
+    url.set_path(&path);
+    Some(url.into())
 }
 
 /// The forge's id and name, and the address of the branch, or of `file` (relative to the
@@ -364,6 +389,40 @@ mod tests {
             url: remote_url,
         };
         target(&checkout, "feat/a#b", file).map(|(_, _, url)| url)
+    }
+
+    #[test]
+    fn checks_have_an_address_where_the_forge_gives_them_one() {
+        for (forge, url, expected) in [
+            (
+                Some("github"),
+                "https://github.com/acme/repo/pull/12/",
+                Some("https://github.com/acme/repo/pull/12/checks"),
+            ),
+            (
+                None,
+                "https://github.com/acme/repo/pull/12?w=1",
+                Some("https://github.com/acme/repo/pull/12/checks?w=1"),
+            ),
+            (
+                Some("gitlab"),
+                "https://gitlab.com/acme/repo/-/merge_requests/12",
+                Some("https://gitlab.com/acme/repo/-/merge_requests/12/pipelines"),
+            ),
+            (
+                Some("codeberg"),
+                "https://codeberg.org/acme/repo/pulls/12",
+                None,
+            ),
+            (
+                Some("bitbucket"),
+                "https://bitbucket.org/acme/repo/pull-requests/12",
+                None,
+            ),
+            (Some("gitlab"), "not a url", None),
+        ] {
+            assert_eq!(checks(forge, url).as_deref(), expected, "{url}");
+        }
     }
 
     #[test]
