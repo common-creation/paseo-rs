@@ -160,7 +160,7 @@ impl Sweep {
             };
             if handle
                 .commands
-                .try_send(SessionCommand::Retire(Some(Box::new(request))))
+                .try_send(SessionCommand::Retire(Box::new(request)))
                 .is_err()
             {
                 return false;
@@ -462,7 +462,7 @@ mod tests {
     }
 
     async fn request(actor: &mut FakeSession) -> Box<Request> {
-        let Some(SessionCommand::Retire(Some(request))) = actor.commands.recv().await else {
+        let Some(SessionCommand::Retire(request)) = actor.commands.recv().await else {
             panic!("expected conditional retirement");
         };
         request

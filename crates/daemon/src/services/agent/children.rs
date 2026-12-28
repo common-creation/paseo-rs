@@ -178,6 +178,11 @@ impl ChildStore {
     ) -> Vec<SessionOutboundMessage> {
         let children = self.parents.entry(parent.to_owned()).or_default();
         let previous = children.get(&state.id);
+        let known =
+            |new: Option<String>, field: fn(&ProviderSubagentDescriptor) -> &Option<String>| {
+                new.or_else(|| field(previous?).clone())
+                    .filter(|text| !text.is_empty())
+            };
         let descriptor = ProviderSubagentDescriptor {
             id: state.id,
             parent_agent_id: parent.to_owned(),
@@ -185,16 +190,12 @@ impl ChildStore {
             status: state.status,
             created_at: previous.map_or_else(|| now.clone(), |d| d.created_at.clone()),
             updated_at: now,
-            parent_subagent_id: state
-                .parent_subagent_id
-                .or_else(|| previous?.parent_subagent_id.clone()),
-            title: state.title.or_else(|| previous?.title.clone()),
-            description: state.description.or_else(|| previous?.description.clone()),
-            tool_call_id: state
-                .tool_call_id
-                .or_else(|| previous?.tool_call_id.clone()),
-            cwd: state.cwd.or_else(|| previous?.cwd.clone()),
-            subtitle: state.subtitle.or_else(|| previous?.subtitle.clone()),
+            parent_subagent_id: known(state.parent_subagent_id, |d| &d.parent_subagent_id),
+            title: known(state.title, |d| &d.title),
+            description: known(state.description, |d| &d.description),
+            tool_call_id: known(state.tool_call_id, |d| &d.tool_call_id),
+            cwd: known(state.cwd, |d| &d.cwd),
+            subtitle: known(state.subtitle, |d| &d.subtitle),
         };
         children.insert(descriptor.id.clone(), descriptor.clone());
         vec![update(ProviderSubagentUpdatePayload::Upsert {
@@ -583,6 +584,36 @@ mod tests {
         let after = page(Direction::After, cursor(3));
         assert_eq!(after.rows, before.rows);
         assert!(!after.has_newer);
+    }
+
+    #[test]
+    fn an_empty_text_removes_what_is_known_of_a_child() {
+        let mut children = ChildStore::default();
+        let mut told = |parent: Option<&str>, title: Option<&str>| {
+            children.upsert(
+                "root",
+                "example".into(),
+                ProviderSubagentState {
+                    id: "child".into(),
+                    parent_subagent_id: parent.map(str::to_owned),
+                    title: title.map(str::to_owned),
+                    description: None,
+                    status: ProviderSubagentStatus::Running,
+                    tool_call_id: None,
+                    subtitle: None,
+                    cwd: None,
+                },
+            );
+            let child = &children.parents["root"]["child"];
+            (child.parent_subagent_id.clone(), child.title.clone())
+        };
+        let known = (Some("other".to_owned()), Some("First".to_owned()));
+        assert_eq!(told(Some("other"), Some("First")), known);
+        assert_eq!(told(None, None), known);
+        assert_eq!(
+            told(Some(""), Some("Second")),
+            (None, Some("Second".into()))
+        );
     }
 
     #[test]

@@ -303,3 +303,30 @@ fn process_host_reports_capabilities_and_round_trips_calls() {
     send(PluginHostCommand::Shutdown { request_id: 5 });
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn a_tool_can_send_notifications() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { z } from "zod";
+        export default server => {
+          const tool = { name: "tell", title: "Tell", description: "Tell", input: z.object({}),
+            async execute(_, { notifications }) {
+              return { text: String(notifications === server.notifications
+                && typeof notifications.send === "function") };
+            } };
+          server.addHook("agent.open.before", ({request}) => ({...request, tools:[tool]}));
+          return () => {};
+        };
+        "#,
+    ))
+    .unwrap();
+    runtime
+        .open_agent_tools(request("a", "test"), WAIT)
+        .unwrap();
+    let result = runtime
+        .call_agent_tool(json!({"name":"tell","agent":{"id":"a"},"input":{}}), WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, json!({"text":"true"}));
+}

@@ -508,7 +508,12 @@ enum SessionCommand {
         stop_token: String,
         respond: oneshot::Sender<Result<(), String>>,
     },
-    Retire(Option<Box<idle_runtime_cleanup::Request>>),
+    /// Close the session for good.
+    Close {
+        respond: oneshot::Sender<Result<(), String>>,
+    },
+    /// Close the session if it is still idle.
+    Retire(Box<idle_runtime_cleanup::Request>),
     SendPrompt {
         prompt: Box<prompt::AgentPrompt>,
         delivery: DirectDelivery,
@@ -3175,11 +3180,14 @@ impl AgentService {
             return Err("Plugin timeline item data exceeds 65536 bytes".into());
         }
 
-        if !self.has_live_agent(agent_id).await {
-            return Err(format!("Unknown agent '{agent_id}'"));
+        let unknown = || format!("Unknown agent '{agent_id}'");
+        let live = self.has_live_agent(agent_id).await;
+        let record = lookup_agent_record(&self.inner, agent_id).await?;
+        let record = record.ok_or_else(unknown)?;
+        // One that is not loaded, as after a restart, is written to its stored history.
+        if !live && (record.archived_at.as_option().is_some() || record.internal == Some(true)) {
+            return Err(unknown());
         }
-        let record = load_agent_record(&self.inner, agent_id).await?;
-        check_visible_agent(agent_id, Some(&record), None)?;
         let provider = record.provider;
         let item = AgentTimelineItem::Plugin {
             id,
@@ -8806,7 +8814,7 @@ async fn monitor_session(
             SessionIo::Command(Some(command)) => {
                 if matches!(
                     command,
-                    SessionCommand::Retire(None) | SessionCommand::Refresh { .. }
+                    SessionCommand::Close { .. } | SessionCommand::Refresh { .. }
                 ) {
                     // The process that asked goes away, but what it did before still counts.
                     gate.release();
@@ -8836,7 +8844,10 @@ async fn monitor_session(
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                let retiring = matches!(command, SessionCommand::Retire(_));
+                let retiring = matches!(
+                    command,
+                    SessionCommand::Close { .. } | SessionCommand::Retire(_)
+                );
                 let flush =
                     handle_session_command(inner, &agent_id, &mut session, command, &mut commands)
                         .await;
@@ -8990,20 +9001,32 @@ async fn handle_session_command(
             let _ = respond.send(result);
             None
         }
-        SessionCommand::Retire(request) => {
-            if let Some(request) = request {
-                if session.confirm_can_stop_runtime().await
-                    && request
-                        .try_close(&inner, agent_id, commands, || session.can_stop_runtime())
-                        .await
-                {
-                    config::retire_provider(inner.clone(), agent_id, session).await;
-                    idle_runtime_cleanup::publish_closed(inner.clone(), agent_id).await;
-                    plugin_events::closed(&inner, agent_id).await;
-                }
-            } else {
-                config::retire_provider(inner, agent_id, session).await;
+        SessionCommand::Close { respond } => {
+            // A session that did not close may still run, so the agent keeps it.
+            let closed = config::retire_provider(inner, agent_id, session).await;
+            if closed.is_ok() {
                 commands.close();
+            }
+            let _ = respond.send(closed.map(|_| ()));
+            None
+        }
+        SessionCommand::Retire(request) => {
+            if session.confirm_can_stop_runtime().await
+                && request
+                    .try_close(&inner, agent_id, commands, || session.can_stop_runtime())
+                    .await
+            {
+                // The actor takes no commands any more, so this is the last chance to retry.
+                if config::retire_provider(inner.clone(), agent_id, session)
+                    .await
+                    .is_err()
+                    && let Err(error) =
+                        config::retire_provider(inner.clone(), agent_id, session).await
+                {
+                    tracing::warn!(%error, agent_id = %agent_id, "An idle session is dropped unclosed");
+                }
+                idle_runtime_cleanup::publish_closed(inner.clone(), agent_id).await;
+                plugin_events::closed(&inner, agent_id).await;
             }
             None
         }

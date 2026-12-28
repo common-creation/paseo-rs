@@ -2059,6 +2059,7 @@ pub struct ProviderSwitchContext {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSubagentState {
+    // `None` keeps what is known of the subagent, and an empty text removes it.
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_subagent_id: Option<String>,

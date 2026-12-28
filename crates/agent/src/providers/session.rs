@@ -798,6 +798,14 @@ impl ProviderSession {
         }
     }
 
+    /// Why the last attempt to close the session failed, when it stays to be closed again.
+    pub fn close_failure(&self) -> Option<String> {
+        match self {
+            Self::Plugin(s) => s.close_failure(),
+            _ => None,
+        }
+    }
+
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
         match self {
             Self::Claude { inner, .. } => inner.close().await,

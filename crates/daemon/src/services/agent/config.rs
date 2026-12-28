@@ -850,9 +850,11 @@ pub(super) async fn relaunch_if_needed(
     agent_id: &str,
     session: &mut ProviderSession,
 ) -> Result<(), String> {
-    if matches!(session.process_state(), ClaudeProcessState::InTurn { .. })
-        || !(restart_needed(&inner, agent_id).await
-            || plugins_need_restart(&inner, agent_id, session).await)
+    // One that could not be closed takes no prompt, whatever it still does.
+    if session.close_failure().is_none()
+        && (matches!(session.process_state(), ClaudeProcessState::InTurn { .. })
+            || !(restart_needed(&inner, agent_id).await
+                || plugins_need_restart(&inner, agent_id, session).await))
     {
         return Ok(());
     }
@@ -878,7 +880,7 @@ pub(super) async fn relaunch(
                 .session_id()
                 .or_else(|| stored_provider_handle(&record).map(|h| h.session_id.clone()))
         };
-        let _ = retire_provider(inner.clone(), agent_id, session).await;
+        retire_provider(inner.clone(), agent_id, session).await?;
         let relaunched = resume_non_claude(&inner, &record, resume_id, "refresh").await?;
         *session = relaunched;
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
@@ -902,7 +904,7 @@ pub(super) async fn relaunch(
         .await
         .map_err(|(_, error)| error)?;
     // A missing result can also be buffered when refresh starts retiring the child.
-    let (spec, settings, version) = if retire_provider(inner.clone(), agent_id, session).await {
+    let (spec, settings, version) = if retire_provider(inner.clone(), agent_id, session).await? {
         claude_launch_for_record(inner.clone(), &record, ClaudeSessionSelection::New)
             .await
             .map_err(|(_, error)| error)?
@@ -936,16 +938,22 @@ pub(super) async fn relaunch(
 
 /// Drain the retiring process before starting its replacement, even when that launch
 /// will fail. No terminal event here may dispatch a queued successor on this process.
+/// Returns whether its conversation turned out to be missing. A session that did not close goes
+/// on, and the next prompt retries.
 pub(super) async fn retire_provider(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ProviderSession,
-) -> bool {
+) -> Result<bool, String> {
     let provider_id = session.provider_id().to_owned();
     let mut unsettled = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     // The turn that would have recorded them does not end any more.
     super::rewind::record_message_ids(&inner, agent_id, session).await;
     let _ = session.close().await;
+    if let Some(error) = session.close_failure() {
+        mark_restart_needed(&inner, agent_id).await;
+        return Err(format!("Failed to close the provider session: {error}"));
+    }
     while let Some(event) = session.try_next_event() {
         if is_terminal_turn_event(&event) {
             unsettled = false;
@@ -954,7 +962,7 @@ pub(super) async fn retire_provider(
             super::invalidate_missing_resumed_conversation(inner.clone(), agent_id, &event).await;
         handle_session_event(inner.clone(), agent_id, event, false).await;
         if missing {
-            return true;
+            return Ok(true);
         }
     }
     if unsettled {
@@ -971,7 +979,7 @@ pub(super) async fn retire_provider(
         )
         .await;
     }
-    false
+    Ok(false)
 }
 
 /// Which request a config change answers.

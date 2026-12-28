@@ -424,3 +424,55 @@ async fn password_exemption_requires_a_bound_plugin_socket() {
     assert!(result["seq"].is_u64(), "{result}");
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_stored_agent_takes_an_item_unless_it_is_archived() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_claude::find().expect("required fake Claude");
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({"agents":{"providers":{"claude":{"command":[fake]}}}}).to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let agent = create(&mut client, dir.path()).await;
+    let id = agent["id"].as_str().unwrap();
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    // Nothing has opened the agent since the daemon came back.
+    let daemon = start(home.path()).await;
+    let mut writer = plugin(&daemon, "build", Some(json!(["workspace.write"]))).await;
+    let added = writer
+        .request(append(id, json!({"state":"done"})), RESPONSE)
+        .await;
+    assert!(added["seq"].is_u64(), "{added}");
+    let (mut reader, _) = Client::connect_with_capabilities(
+        &daemon,
+        None,
+        Some(json!({"plugin_timeline_items":true})),
+    )
+    .await;
+    let page = history(&mut reader, id).await;
+    let rows = page["entries"].as_array().unwrap();
+    assert_eq!(
+        rows.last().unwrap()["item"]["data"],
+        json!({"state":"done"})
+    );
+
+    let archived = reader
+        .request(
+            json!({"type":"archive_agent_request","agentId":id}),
+            "agent_archived",
+        )
+        .await;
+    assert_eq!(archived["agentId"], id, "{archived}");
+    let refused = writer.request(append(id, Value::Null), "rpc_error").await;
+    assert!(
+        refused["error"].as_str().unwrap().contains("Unknown agent"),
+        "{refused}"
+    );
+    daemon.shutdown().await.unwrap();
+}

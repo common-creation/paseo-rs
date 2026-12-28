@@ -96,6 +96,11 @@ type Texts = HashMap<String, (String, String)>;
 /// A session the provider opened under the agent's own.
 #[derive(Default)]
 struct Child {
+    /// In which order the children were opened.
+    order: usize,
+    /// Whether it is closed on its own, not along with its parent.
+    own: bool,
+    closed: bool,
     texts: Texts,
     /// How its latest turn ended, so that closing it does not report it as completed.
     outcome: Option<ProviderSubagentStatus>,
@@ -127,12 +132,15 @@ struct Shared {
     /// The options the provider reported last.
     reported_options: BTreeMap<String, Value>,
     children: HashMap<String, Child>,
+    /// What arrived for children whose parent has not been opened yet, by the child's id.
+    early_children: Vec<(String, Value)>,
     /// Set while the conversation of an imported session is read.
     replay: Option<Replay>,
     active_turns: BTreeSet<String>,
     current_turn: Option<String>,
     requests: HashMap<String, Settled>,
-    close_request: Option<String>,
+    /// The requests to close a session, by its id.
+    close_requests: HashMap<String, String>,
     prompts: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     /// Messages Paseo sent and already recorded, which the provider echoes.
     sent_messages: HashSet<String>,
@@ -144,13 +152,19 @@ struct Shared {
     echoed_messages: Vec<(String, String)>,
     /// Set while a rewound session is closed to be opened again.
     reopening: bool,
+    /// The events that arrive while the session closes. They count only if that fails.
+    held: Option<Vec<AgentStreamEvent>>,
+    /// Whether the provider closed the session itself while a child of it is still open.
+    released: bool,
+    /// Why the last attempt to close the session failed. It may still run.
+    close_failure: Option<String>,
     texts: Texts,
     permission_responses: HashMap<String, AgentPermissionResponse>,
     pending_permissions: BTreeSet<String>,
 }
 
 impl Shared {
-    fn emit(&self, event: AgentStreamEvent) {
+    fn emit(&mut self, event: AgentStreamEvent) {
         // The timeline already holds what a session replays while it opens.
         if self.replay.is_some()
             && !matches!(
@@ -162,7 +176,9 @@ impl Shared {
         {
             return;
         }
-        if let Some(events) = &self.events {
+        if let Some(held) = &mut self.held {
+            held.push(event);
+        } else if let Some(events) = &self.events {
             let _ = events.send(event);
         }
     }
@@ -190,6 +206,13 @@ impl Shared {
                 }
                 _ => return,
             }
+        }
+        if kind == "session.closed"
+            && let Some(id) = event["sessionId"].as_str()
+            && let Some(request) = self.close_requests.remove(id)
+            && let Some(request) = self.requests.remove(&request)
+        {
+            let _ = request.send(Ok(Value::Null));
         }
         if event["sessionId"].as_str() != Some(self.session_id.as_str()) {
             self.accept_child(kind, &event);
@@ -331,14 +354,11 @@ impl Shared {
             }
             "session.runtime_failed" => self.end(Some(&event["error"])),
             "session.closed" => {
-                if let Some(request) = self
-                    .close_request
-                    .take()
-                    .and_then(|id| self.requests.remove(&id))
-                {
-                    let _ = request.send(Ok(Value::Null));
-                }
                 if self.reopening {
+                    return;
+                }
+                if self.held.is_some() {
+                    self.released = true;
                     return;
                 }
                 self.end(event.get("error").filter(|error| !error.is_null()));
@@ -377,7 +397,7 @@ impl Shared {
         );
     }
 
-    fn emit_item(&self, item: AgentTimelineItem) {
+    fn emit_item(&mut self, item: AgentTimelineItem) {
         self.emit(AgentStreamEvent::Timeline {
             provider: self.provider.clone(),
             item: Box::new(item),
@@ -468,29 +488,59 @@ impl Shared {
             subtitle: None,
             cwd: None,
         };
+        if self.early_children.iter().any(|(early, _)| early == id) {
+            self.early_children.push((id.to_owned(), event.clone()));
+            return;
+        }
         if kind == "session.opened" {
             let Some(parent) = event["parentSessionId"].as_str() else {
                 return;
             };
-            let nested = self.children.contains_key(parent);
-            if self.children.contains_key(id) || !(nested || parent == self.session_id) {
+            // One that closed may come back under its id, to run again.
+            if self.children.get(id).is_some_and(|child| !child.closed) {
                 return;
             }
-            self.children.insert(id.to_owned(), Child::default());
+            let nested = match self.children.get(parent) {
+                _ if parent == self.session_id => false,
+                Some(parent) if !parent.closed => true,
+                // Its parent, or the next run of it, is still to come.
+                _ => {
+                    self.early_children.push((id.to_owned(), event.clone()));
+                    return;
+                }
+            };
+            let child = Child {
+                order: self
+                    .children
+                    .values()
+                    .map(|child| child.order + 1)
+                    .max()
+                    .unwrap_or(0),
+                own: event["restoration"] == "core",
+                ..Child::default()
+            };
+            // What was told of an earlier run does not hold for this one.
+            let again = self.children.insert(id.to_owned(), child).is_some();
+            let told = |value: Option<String>| value.or_else(|| again.then(String::new));
             let opened = ProviderSubagentState {
-                parent_subagent_id: nested.then(|| parent.to_owned()),
-                title: text(&event["title"]),
-                description: text(&event["description"]),
-                tool_call_id: text(&event["toolCallId"]),
+                parent_subagent_id: told(nested.then(|| parent.to_owned())),
+                title: told(text(&event["title"])),
+                description: told(text(&event["description"])),
+                tool_call_id: told(text(&event["toolCallId"])),
                 cwd: text(&event["cwd"]),
                 ..state(ProviderSubagentStatus::Running)
             };
             self.emit_child(opened, event);
+            for (_, event) in std::mem::take(&mut self.early_children) {
+                let kind = event["type"].as_str().unwrap_or_default().to_owned();
+                self.accept_child(&kind, &event);
+            }
             return;
         }
-        let Some(child) = self.children.get_mut(id) else {
+        let Some(child) = self.children.get_mut(id).filter(|child| !child.closed) else {
             return;
         };
+        child.closed = kind == "session.closed";
         let status = match kind {
             "timeline.item" => {
                 match timeline_item(&mut child.texts, &event["item"]) {
@@ -567,6 +617,8 @@ impl Shared {
                 signal: None,
             },
         });
+        self.held = None;
+        self.close_failure = None;
         self.active_turns.clear();
         self.current_turn = None;
         for (_, request) in self.requests.drain() {
@@ -706,17 +758,21 @@ impl PluginAgentSession {
             known_options: options,
             reported_options: BTreeMap::new(),
             children: HashMap::new(),
+            early_children: Vec::new(),
             replay: None,
             active_turns: BTreeSet::new(),
             current_turn: None,
             requests: HashMap::new(),
-            close_request: None,
+            close_requests: HashMap::new(),
             prompts: HashMap::new(),
             sent_messages: HashSet::new(),
             revert_tokens: HashMap::new(),
             recorded_messages: HashMap::new(),
             echoed_messages: Vec::new(),
             reopening: false,
+            held: None,
+            released: false,
+            close_failure: None,
             texts: Texts::new(),
             permission_responses: HashMap::new(),
             pending_permissions: BTreeSet::new(),
@@ -762,9 +818,12 @@ impl PluginAgentSession {
         let (settled, response) = oneshot::channel();
         {
             let mut shared = self.shared();
-            self.live(&shared)?;
-            if input["type"] == "session.close" {
-                shared.close_request = Some(request_id.clone());
+            if input["type"] != "session.close" {
+                self.live(&shared)?;
+            } else if let Some(id) = input["sessionId"].as_str() {
+                shared
+                    .close_requests
+                    .insert(id.to_owned(), request_id.clone());
             }
             shared.requests.insert(request_id.clone(), settled);
         }
@@ -778,6 +837,12 @@ impl PluginAgentSession {
     }
 
     fn live(&self, shared: &Shared) -> Result<(), String> {
+        if let Some(error) = &shared.close_failure {
+            return Err(format!(
+                "Provider '{}' did not close the session: {error}",
+                self.provider_id
+            ));
+        }
         match &shared.ended {
             None => Ok(()),
             Some(ClaudeProcessState::ProtocolFailed { error }) => Err(error.clone()),
@@ -906,7 +971,7 @@ impl PluginAgentSession {
         }
         // The provider answered a command without a turn.
         let turn_id = format!("command-{message_id}");
-        let shared = self.shared();
+        let mut shared = self.shared();
         shared.emit(turn_started(&self.provider_id, Some(turn_id.clone())));
         shared.emit(turn_completed(&self.provider_id, Some(turn_id.clone())));
         Ok(turn_id)
@@ -981,7 +1046,7 @@ impl PluginAgentSession {
             None => return Unknown("Plugin rewind removed session persistence".to_owned()),
         };
         // The conversation is cut now. A session that does not open again ends, and the next
-        // prompt opens a new one from the same handle.
+        // prompt opens a new one from the same handle, after closing one that did not close.
         if mode != AgentRewindMode::Files
             && let Err(error) = self.reopen(&session_id).await
         {
@@ -989,7 +1054,10 @@ impl PluginAgentSession {
                 "Provider '{}' did not reopen its session after a rewind: {error}",
                 self.provider_id
             );
-            self.shared().end(Some(&json!({ "message": error })));
+            let mut shared = self.shared();
+            if shared.close_failure.is_none() {
+                shared.end(Some(&json!({ "message": error })));
+            }
         }
         Applied {
             cut: ClaudeRewindCut::AtTarget,
@@ -1022,13 +1090,34 @@ impl PluginAgentSession {
                 resolution,
             });
         }
-        self.shared().reopening = true;
-        let closed = self.request_close().await;
+        {
+            // What the closing tells of the children would bring back those the rewind removes.
+            let mut shared = self.shared();
+            shared.reopening = true;
+            shared.held = Some(Vec::new());
+        }
+        let closed = match self.close_children().await {
+            Ok(()) => self.request_close(&self.session_id).await,
+            Err(error) => Err(error),
+        };
+        {
+            let mut shared = self.shared();
+            shared.reopening = false;
+            let held = shared.held.take().unwrap_or_default();
+            if let Err(error) = closed {
+                for event in held {
+                    shared.emit(event);
+                }
+                if shared.ended.is_none() {
+                    shared.close_failure = Some(error.clone());
+                }
+                return Err(error);
+            }
+        }
         self.session_id = new_id();
         {
             // Borrows only this field, so the config can change along with it.
             let mut shared = lock(&self.shared);
-            shared.reopening = false;
             // What the provider reported last replaces what the session was opened with, also
             // where it went back to its default.
             if shared.config.is_object()
@@ -1045,6 +1134,7 @@ impl PluginAgentSession {
             self.config["providerOptions"] = json!(shared.known_options);
             shared.session_id.clone_from(&self.session_id);
             shared.children.clear();
+            shared.early_children.clear();
             shared.texts.clear();
             shared.sent_messages.clear();
             shared.revert_tokens.clear();
@@ -1054,16 +1144,38 @@ impl PluginAgentSession {
             shared.active_turns.clear();
             shared.current_turn = None;
         }
-        closed?;
         self.request_open(Some(persistence), true).await?;
         self.shared().replay = None;
         Ok(())
     }
 
-    async fn request_close(&self) -> Result<(), String> {
+    /// Closes what the provider opened under the session and does not close along with it. A
+    /// child leaves only once it closed, so that a failure can be retried with the others.
+    async fn close_children(&self) -> Result<(), String> {
+        let mut open: Vec<_> = {
+            let shared = self.shared();
+            let children = shared.children.iter();
+            let open = children.filter(|(_, child)| child.own && !child.closed);
+            open.map(|(id, child)| (child.order, id.clone())).collect()
+        };
+        open.sort_unstable();
+        for (_, id) in open {
+            // It may have closed by itself while another one did.
+            if self.shared().children[&id].closed {
+                continue;
+            }
+            self.request_close(&id).await?;
+            if let Some(child) = self.shared().children.get_mut(&id) {
+                child.closed = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn request_close(&self, session_id: &str) -> Result<(), String> {
         let request = self.request(json!({
             "type": "session.close",
-            "sessionId": self.session_id,
+            "sessionId": session_id,
         }));
         match tokio::time::timeout(CLOSE_TIMEOUT, request).await {
             Ok(closed) => closed.map(|_| ()),
@@ -1206,15 +1318,49 @@ impl PluginAgentSession {
         )
     }
 
+    /// The session stays until the provider confirms that it closed, so that a failure can be
+    /// retried. What arrives meanwhile is noise when it closes, and history when it does not.
     pub async fn close(&mut self) -> Result<(), ClaudeError> {
-        if self.shared().ended.is_none()
-            && let Err(error) = self.request_close().await
-        {
-            eprintln!("Provider '{}' failed to close: {error}", self.provider_id);
+        if self.shared().ended.is_none() {
+            let released = {
+                let mut shared = self.shared();
+                shared.held = Some(Vec::new());
+                shared.close_failure = None;
+                shared.released
+            };
+            let closed = if released {
+                Ok(())
+            } else {
+                self.request_close(&self.session_id).await
+            };
+            let closed = match closed {
+                Ok(()) => {
+                    self.shared().released = true;
+                    self.close_children().await
+                }
+                Err(error) => Err(error),
+            };
+            let mut shared = self.shared();
+            let held = shared.held.take().unwrap_or_default();
+            // A provider that is gone has nothing left to close.
+            if let Err(error) = closed
+                && shared.ended.is_none()
+            {
+                for event in held {
+                    shared.emit(event);
+                }
+                shared.close_failure = Some(error.clone());
+                return Err(unsupported("close", error));
+            }
         }
         self.inputs = None;
         self.shared().end(None);
         Ok(())
+    }
+
+    /// Why the session could not be closed, while it may still run.
+    pub fn close_failure(&self) -> Option<String> {
+        self.shared().close_failure.clone()
     }
 }
 

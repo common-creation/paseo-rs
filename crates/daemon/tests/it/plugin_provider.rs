@@ -1104,3 +1104,49 @@ async fn workspaces_share_the_models_of_their_catalog_key() {
     drop(client);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_is_not_archived_while_its_session_cannot_close() {
+    let f = Fixture::new(true);
+    let root = f.home.path().canonicalize().unwrap();
+    let closed = r#"emit({ type: "session.closed", sessionId });"#;
+    assert_eq!(REVERTIBLE.matches(closed).count(), 1);
+    let source = REVERTIBLE
+        .replace(
+            closed,
+            r#"if (existsSync(root + "/stuck")) emit({ type: "request.failed", requestId,
+                error: { message: "still busy" } });
+            else emit({ type: "session.closed", sessionId });"#,
+        )
+        .replace("__ROOT__", root.to_str().unwrap());
+    fs::write(root.join("acp-example/index.server.ts"), source).unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let created = client
+        .request(
+            json!({"type": "create_agent_request", "config": {
+                "provider": "example-acp", "cwd": f.cwd}}),
+            "status",
+        )
+        .await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let id = &created["agentId"];
+    say(&mut client, id, "one").await;
+
+    let archive = json!({"type": "archive_agent_request", "agentId": id});
+    fs::write(root.join("stuck"), "").unwrap();
+    let refused = client.request(archive.clone(), "rpc_error").await;
+    assert!(
+        refused["error"].as_str().unwrap().contains("still busy"),
+        "{refused}"
+    );
+    assert!(agent(&mut client, id).await["archivedAt"].is_null());
+
+    fs::remove_file(root.join("stuck")).unwrap();
+    let archived = client.request(archive, "agent_archived").await;
+    assert_eq!(&archived["agentId"], id, "{archived}");
+    assert!(agent(&mut client, id).await["archivedAt"].is_string());
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

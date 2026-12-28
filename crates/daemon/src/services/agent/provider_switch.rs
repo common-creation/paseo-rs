@@ -757,8 +757,13 @@ async fn commit(
             return Err(error);
         }
     };
-    if let Some(session) = current.as_deref_mut() {
-        config::retire_provider(inner.clone(), agent_id, session).await;
+    if let Some(session) = current.as_deref_mut()
+        && let Err(error) = config::retire_provider(inner.clone(), agent_id, session).await
+    {
+        let _ = target.session.close().await;
+        let _ = set_intent(inner, agent_id, None).await;
+        restore_tools(inner, source).await;
+        return Err(error);
     }
     let marker = match mark(inner, agent_id, &intent).await {
         Ok(marker) => marker,

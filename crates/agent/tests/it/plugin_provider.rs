@@ -511,6 +511,13 @@ async fn a_rewind_cuts_the_conversation_and_opens_its_session_again() {
     for _ in 0..3 {
         agent.next_event().await.unwrap();
     }
+    let child = json!("m2-child");
+    provider.emit(
+        &child,
+        json!({"type": "session.opened", "parentSessionId": session, "cwd": "/tmp",
+            "capabilities": [], "restoration": "core"}),
+    );
+    assert!(agent.next_event().await.is_some());
     let answers = async {
         let revert = provider.next().await;
         assert_eq!(revert["type"], "session.revert");
@@ -521,9 +528,12 @@ async fn a_rewind_cuts_the_conversation_and_opens_its_session_again() {
         let denied = provider.next().await;
         assert_eq!(denied["permissionId"], "p1", "{denied}");
         assert_eq!(denied["response"]["behavior"], "deny");
-        let closing = provider.next().await;
-        assert_eq!(closing["type"], "session.close");
-        provider.emit(&session, json!({"type": "session.closed"}));
+        for id in [&child, &session] {
+            let closing = provider.next().await;
+            assert_eq!(closing["type"], "session.close");
+            assert_eq!(&closing["sessionId"], id);
+            provider.emit(id, json!({"type": "session.closed"}));
+        }
         reopen(&mut provider, &["m1"]).await
     };
     let (outcome, (reopened, opening)) =
@@ -546,6 +556,32 @@ async fn a_rewind_cuts_the_conversation_and_opens_its_session_again() {
     assert_eq!(agent.received_event_count(), 0);
     let turn = json!({"type": "turn", "turnId": "t3"});
     prompt(&mut agent, &mut provider, &reopened, "again", turn).await;
+
+    // One that does not close is kept, to close it again before its conversation goes on.
+    provider.emit(
+        &json!("child"),
+        json!({"type": "session.opened", "parentSessionId": reopened, "cwd": "/tmp",
+            "capabilities": [], "restoration": "core"}),
+    );
+    assert!(agent.next_event().await.is_some());
+    let answers = async {
+        let revert = provider.next().await;
+        assert_eq!(revert["type"], "session.revert");
+        let completed = json!({"type": "request.completed", "requestId": revert["requestId"]});
+        provider.events.send(completed).unwrap();
+        assert_eq!(provider.next().await["sessionId"], "child");
+        provider.emit(&json!("child"), json!({"type": "session.closed"}));
+        answer_close(&mut provider, &reopened, Some("busy")).await;
+    };
+    let (outcome, ()) = tokio::join!(agent.rewind("m1", AgentRewindMode::Conversation), answers);
+    assert!(matches!(outcome, ClaudeRewindOutcome::Applied { .. }));
+    assert_eq!(agent.close_failure().as_deref(), Some("busy"));
+    assert!(matches!(
+        agent.next_event().await,
+        Some(AgentStreamEvent::ProviderSubagentUpserted { .. })
+    ));
+    let (closed, ()) = tokio::join!(agent.close(), answer_close(&mut provider, &reopened, None));
+    closed.unwrap();
 }
 
 #[tokio::test]
@@ -637,4 +673,129 @@ async fn an_import_keeps_the_metrics_and_subagents_of_the_replay() {
         "{children:?}"
     );
     assert_eq!(read.children[1].timestamp.as_deref(), Some(at));
+}
+
+/// Answers the next request to close `session`: `error` refuses it.
+async fn answer_close(provider: &mut Provider, session: &Value, error: Option<&str>) {
+    let input = provider.next().await;
+    assert_eq!(input["type"], "session.close", "{input}");
+    assert_eq!(&input["sessionId"], session);
+    let answer = match error {
+        None => json!({"type": "request.completed", "requestId": input["requestId"]}),
+        Some(message) => json!({"type": "request.failed", "requestId": input["requestId"],
+            "error": {"message": message}}),
+    };
+    provider.events.send(answer).unwrap();
+}
+
+#[tokio::test]
+async fn a_session_that_did_not_close_goes_on_until_it_does() {
+    let (mut agent, mut provider, session) = open().await;
+    let says = |text: &str| {
+        json!({"type": "timeline.item",
+            "item": {"type": "assistant_message", "id": text, "text": text}})
+    };
+    let failing = async {
+        provider.emit(&session, says("meanwhile"));
+        answer_close(&mut provider, &session, Some("busy")).await;
+    };
+    let (closed, ()) = tokio::join!(agent.close(), failing);
+    assert!(closed.unwrap_err().to_string().contains("busy"));
+    assert_eq!(agent.close_failure().as_deref(), Some("busy"));
+    provider.emit(&session, says("later"));
+    for expected in ["meanwhile", "later"] {
+        let event = agent.next_event().await;
+        let Some(AgentStreamEvent::Timeline { item, .. }) = event else {
+            panic!("unexpected {event:?}");
+        };
+        assert!(
+            matches!(&*item, AgentTimelineItem::AssistantMessage { text, .. } if text == expected)
+        );
+    }
+    // It may still run, but takes nothing any more.
+    let refused = agent.send_prompt(ClaudePromptInput::from("more")).await;
+    assert!(refused.unwrap_err().to_string().contains("busy"));
+
+    let closing = async {
+        provider.emit(&session, says("noise"));
+        answer_close(&mut provider, &session, None).await;
+    };
+    let (closed, ()) = tokio::join!(agent.close(), closing);
+    closed.unwrap();
+    assert_eq!(agent.close_failure(), None);
+    assert!(agent.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn a_child_that_did_not_close_is_closed_again_without_its_parent() {
+    let (mut agent, mut provider, session) = open().await;
+    let child = |restoration: &str| {
+        json!({"type": "session.opened", "parentSessionId": session, "cwd": "/tmp",
+            "capabilities": [], "restoration": restoration})
+    };
+    provider.emit(&json!("with-parent"), child("parent"));
+    provider.emit(&json!("done"), child("core"));
+    provider.emit(&json!("done"), json!({"type": "session.closed"}));
+    let stuck = json!("stuck");
+    provider.emit(&stuck, child("core"));
+    provider.emit(&json!("last"), child("core"));
+    for _ in 0..5 {
+        assert!(agent.next_event().await.is_some());
+    }
+    let failing = async {
+        answer_close(&mut provider, &session, None).await;
+        answer_close(&mut provider, &stuck, Some("still busy")).await;
+    };
+    let (closed, ()) = tokio::join!(agent.close(), failing);
+    assert!(closed.is_err());
+    let retry = async {
+        let input = provider.next().await;
+        assert_eq!(input["sessionId"], stuck);
+        provider.emit(&json!("last"), json!({"type": "session.closed"}));
+        provider.emit(&stuck, json!({"type": "session.closed"}));
+    };
+    let (closed, ()) = tokio::join!(agent.close(), retry);
+    closed.unwrap();
+    assert!(agent.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn children_wait_for_their_parent_and_may_run_again() {
+    let (mut agent, provider, session) = open().await;
+    let opened = |parent: &Value, title: &str| {
+        json!({"type": "session.opened", "parentSessionId": parent, "title": title,
+            "cwd": "/tmp", "capabilities": [], "restoration": "parent"})
+    };
+    let (parent, nested) = (json!("parent"), json!("nested"));
+    let turn = |state: &str| json!({"type": "session.turn", "turnId": "t", "state": state});
+    provider.emit(&nested, opened(&parent, "Nested"));
+    provider.emit(&nested, turn("failed"));
+    provider.emit(&parent, opened(&session, "First run"));
+    provider.emit(&parent, turn("canceled"));
+    provider.emit(&parent, json!({"type": "session.closed"}));
+    provider.emit(&parent, turn("started"));
+    provider.emit(&json!("late"), opened(&parent, "Late"));
+    provider.emit(&parent, opened(&session, "Second run"));
+    provider.emit(&parent, json!({"type": "session.closed"}));
+    use ProviderSubagentStatus::{Canceled, Completed, Failed, Running};
+    for (id, owner, title, status) in [
+        ("parent", None, Some("First run"), Running),
+        ("nested", Some("parent"), Some("Nested"), Running),
+        ("nested", None, None, Failed),
+        ("parent", None, None, Canceled),
+        ("parent", None, None, Canceled),
+        // An empty text removes what the first run had.
+        ("parent", Some(""), Some("Second run"), Running),
+        ("late", Some("parent"), Some("Late"), Running),
+        ("parent", None, None, Completed),
+    ] {
+        let event = agent.next_event().await;
+        let Some(AgentStreamEvent::ProviderSubagentUpserted { subagent, .. }) = event else {
+            panic!("unexpected {event:?}");
+        };
+        assert_eq!(subagent.id, id);
+        assert_eq!(subagent.parent_subagent_id.as_deref(), owner);
+        assert_eq!(subagent.title.as_deref(), title);
+        assert_eq!(subagent.status, status);
+    }
 }

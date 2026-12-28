@@ -682,8 +682,8 @@ pub(super) async fn refresh_provider(
     let _ = interrupt_active_turn(&inner, agent_id, session).await?;
     if let Err(error) = settle_and_relaunch(inner.clone(), agent_id, session).await {
         // Launch preparation can fail before relaunch closes the retiring process.
-        if provider_session_live(session) {
-            config::retire_provider(inner, agent_id, session).await;
+        if provider_session_live(session) && session.close_failure().is_none() {
+            let _ = config::retire_provider(inner, agent_id, session).await;
         }
         return Err(error);
     }
