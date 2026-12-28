@@ -4977,13 +4977,19 @@ name = "paseo-agent"
 version = "0.1.0"
 dependencies = [
  "jsonschema",
+ "paseo-core",
  "paseo-protocol",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 
