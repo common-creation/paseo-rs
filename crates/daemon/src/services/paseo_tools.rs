@@ -23,7 +23,7 @@ mod workspaces;
 use super::{
     AgentService, WorkspaceService, browser::BrowserToolsBroker,
     connected_hosts::ConnectedHostsService, daemon_config::DaemonConfigStore,
-    schedule::service::ScheduleService,
+    schedule::service::ScheduleService, usage::plugin_sources::WeakPluginUsageService,
 };
 use paseo_protocol::DaemonPermission;
 use serde_json::{Value, json};
@@ -134,6 +134,7 @@ pub(crate) struct ToolContext {
     pub(super) workspace: WorkspaceTools,
     pub(super) schedule: Weak<ScheduleService>,
     pub(super) config: DaemonConfigStore,
+    pub(super) usage: WeakPluginUsageService,
     pub(super) browser: BrowserToolsBroker,
     pub(super) hosts: Arc<ConnectedHostsService>,
     pub(super) info: Arc<paseo_protocol::ServerInfoStatusPayload>,

@@ -6,7 +6,7 @@
 //! observe while working. The built-in Claude source stays in [`UsageService`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::targets::{MAX_WAIT, TARGET_TTL_MS, TargetReport, TargetReports, UsageTarget};
 use super::{
     ERROR_RETRY_MS, SOURCE_ID, TRANSIENT_BACKOFF_GRACE_MS, UsageService, error_report, iso,
     tone_from_used_pct,
@@ -194,16 +195,33 @@ impl KnownReport {
 
 /// Only the source that owns the provider receives its launch.
 fn session_scope(source: &PluginUsageSource, session: &AgentUsageScope) -> Value {
+    let AgentUsageScope {
+        provider,
+        model,
+        env,
+        launch,
+        ..
+    } = session;
+    launched_scope(source, provider, model.as_deref(), env, launch)
+}
+
+fn launched_scope(
+    source: &PluginUsageSource,
+    provider: &str,
+    model: Option<&str>,
+    env: &BTreeMap<String, String>,
+    launch: &UsageLaunch,
+) -> Value {
     let mut scope = json!({
         "kind": "session",
-        "provider": session.provider,
-        "env": session.env,
+        "provider": provider,
+        "env": env,
     });
-    if let Some(model) = &session.model {
+    if let Some(model) = model {
         scope["model"] = json!(model);
     }
-    if source.metadata.provider.as_ref() == Some(&session.provider) {
-        scope["launch"] = launch_scope(&session.launch, &session.env);
+    if source.metadata.provider.as_deref() == Some(provider) && !launch.command.is_empty() {
+        scope["launch"] = launch_scope(launch, env);
     }
     scope
 }
@@ -419,20 +437,25 @@ enum ScopeKey {
     /// A configured provider's own environment, for one source.
     Provider(String),
     Agent(String),
+    /// A launch target; its accounts stay out of the host's usage list.
+    Target(UsageTarget),
 }
 
 struct ScopeReports {
-    /// The agent session the reports belong to; empty for the host.
+    /// The agent session or the target's launch the reports belong to; empty for the host.
     identity: String,
     reports: Reports,
+    opened_at_ms: i64,
 }
 
 type PendingFetch = Shared<BoxFuture<'static, UsageReportEntry>>;
+type PendingDiscovery = Shared<BoxFuture<'static, Result<Vec<DiscoveredAccount>, String>>>;
 
 #[derive(Default)]
 struct State {
     scopes: BTreeMap<ScopeKey, ScopeReports>,
     discoveries: HashMap<String, (i64, Vec<DiscoveredAccount>)>,
+    discovering: HashMap<String, PendingDiscovery>,
     cache: HashMap<String, CachedEntry>,
     successful: HashMap<String, UsageLastSuccessful>,
     failures: HashMap<String, u32>,
@@ -482,6 +505,7 @@ impl State {
             scope.reports.retain(|id, _| other(id));
         }
         self.discoveries.retain(|key, _| other(key));
+        self.discovering.retain(|key, _| other(key));
         self.cache.retain(|key, _| other(key));
         self.successful.retain(|key, _| other(key));
         self.failures.retain(|key, _| other(key));
@@ -502,8 +526,12 @@ impl State {
                 ScopeReports {
                     identity: identity.to_owned(),
                     reports: Reports::new(),
+                    opened_at_ms: 0,
                 },
             );
+        }
+        if let Some(scope) = self.scopes.get_mut(key) {
+            scope.opened_at_ms = unix_time_ms();
         }
     }
 
@@ -522,10 +550,14 @@ impl State {
         true
     }
 
-    /// Every scope's accounts, the host's logins first.
+    /// The accounts of the host and its agents, the host's logins first.
     fn known(&self) -> Reports {
         let mut known = Reports::new();
-        for (id, report) in self.scopes.values().flat_map(|scope| &scope.reports) {
+        let scopes = self
+            .scopes
+            .iter()
+            .filter(|(key, _)| !matches!(key, ScopeKey::Target(_)));
+        for (id, report) in scopes.flat_map(|(_, scope)| &scope.reports) {
             match known.get_mut(id) {
                 None => {
                     known.insert(id.clone(), report.clone());
@@ -641,6 +673,45 @@ impl State {
             entry.last_successful = self.successful.get(key).cloned();
             cached.stale_at_ms = Some(backoff.retry_at_ms);
         }
+    }
+
+    /// What is known of the account without a fetch, and whether that is still fresh.
+    fn known_target(&mut self, id: &str, known: &KnownReport, now: i64) -> (TargetReport, bool) {
+        let key = known.cache_key(id);
+        self.promote_deferred(&key, now);
+        let fresh = |cached: &CachedEntry| cached.stale_at_ms.is_none_or(|stale| now < stale);
+        let exact = self.cache.get(&key);
+        let cached = exact
+            .filter(|cached| fresh(cached))
+            .or_else(|| {
+                self.cache.values().find(|cached| {
+                    cached.entry.id == id
+                        && matches!(cached.entry.report, UsageEntryReport::Available(_))
+                        && fresh(cached)
+                })
+            })
+            .or(exact);
+        if let Some(cached) = cached {
+            let fresh = fresh(cached);
+            let entry = known.present(cached.entry.clone());
+            return (TargetReport::ready(entry, !fresh), fresh);
+        }
+        if known.source.manual() {
+            let now = iso8601_utc_from_unix_ms(now);
+            let entry = known.entry(id, now, UsageEntryReport::NotFetched);
+            let cached = CachedEntry {
+                entry: entry.clone(),
+                stale_at_ms: None,
+            };
+            self.cache.insert(key, cached);
+            return (TargetReport::ready(entry, false), true);
+        }
+        let pending = TargetReport::Pending {
+            source_id: known.source.id().to_owned(),
+            source_label: known.source.metadata.label.clone(),
+            account: known.label.clone(),
+        };
+        (pending, false)
     }
 
     /// The error a deferred report stands for, once its grace has ended.
@@ -800,6 +871,17 @@ pub(crate) struct PluginUsageService {
     inner: Arc<Inner>,
 }
 
+/// For the agents' tools, which the service itself refers to.
+#[derive(Clone, Default)]
+pub(crate) struct WeakPluginUsageService(Weak<Inner>);
+
+impl WeakPluginUsageService {
+    pub(crate) fn upgrade(&self) -> Option<PluginUsageService> {
+        let inner = self.0.upgrade()?;
+        Some(PluginUsageService { inner })
+    }
+}
+
 impl PluginUsageService {
     pub(crate) fn new(
         plugins: Arc<PluginService>,
@@ -825,6 +907,204 @@ impl PluginUsageService {
             }
         });
         Self { inner }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakPluginUsageService {
+        WeakPluginUsageService(Arc::downgrade(&self.inner))
+    }
+
+    /// Upstream `resolveTargetReports`: per target, the reports of the accounts it would run
+    /// under by id. What takes longer than [`MAX_WAIT`] goes on for the next call.
+    pub(crate) async fn resolve_targets(
+        &self,
+        targets: &[UsageTarget],
+    ) -> Vec<BTreeMap<String, TargetReport>> {
+        if !self.inner.usage.is_enabled() {
+            return vec![BTreeMap::new(); targets.len()];
+        }
+        let sources = self.sources();
+        self.state().retain_sources(&sources);
+        let published: BTreeMap<_, _> = targets
+            .iter()
+            .map(|target| (target, TargetReports::default()))
+            .collect();
+        let work = published.iter().map(|(target, reports)| {
+            let (service, sources) = (self.clone(), sources.clone());
+            let (target, reports) = ((*target).clone(), reports.clone());
+            tokio::spawn(async move { service.resolve_target(target, &sources, &reports).await })
+        });
+        let work: Vec<_> = work.collect();
+        let service = self.clone();
+        let finished = tokio::spawn(async move {
+            join_all(work).await;
+            service.prune_targets();
+        });
+        let _ = tokio::time::timeout(MAX_WAIT, finished).await;
+        let mut resolved: Vec<_> = targets
+            .iter()
+            .map(|target| published[target].get())
+            .collect();
+        // Targets with the same account through different logins agree on its best report.
+        let mut best = BTreeMap::<String, TargetReport>::new();
+        for (id, report) in resolved.iter().flatten() {
+            if best
+                .get(id)
+                .is_none_or(|known| report.compare(known).is_gt())
+            {
+                best.insert(id.clone(), report.clone());
+            }
+        }
+        for (id, report) in resolved.iter_mut().flatten() {
+            report.clone_from(&best[id]);
+        }
+        resolved
+    }
+
+    /// Forgets the targets that nobody asked about lately or that cannot launch.
+    fn prune_targets(&self) {
+        self.inner.usage.prune_targets();
+        let now = unix_time_ms();
+        self.state().scopes.retain(|key, scope| {
+            !matches!(key, ScopeKey::Target(_)) || now - scope.opened_at_ms < TARGET_TTL_MS
+        });
+    }
+
+    async fn resolve_target(
+        &self,
+        target: UsageTarget,
+        sources: &[Arc<PluginUsageSource>],
+        reports: &TargetReports,
+    ) {
+        let agents = &self.inner.agents;
+        let Some(environment) = agents.target_usage_environment(&target.0).await else {
+            return;
+        };
+        let ProviderUsageEnvironment {
+            provider,
+            env,
+            launch,
+            ..
+        } = &environment;
+        let model = target.1.as_deref();
+        let key = ScopeKey::Target(target.clone());
+        // The environment may hold credentials: keep its digest only.
+        let identity = json!([provider, launch_scope(launch, env)]);
+        let identity = sha256_hex(canonical_json(&identity).as_bytes());
+        let usage = &self.inner.usage;
+        let answered = {
+            let mut state = self.state();
+            state.open_scope(&key, &identity);
+            !state.scopes[&key].reports.is_empty()
+        } || usage.knows_target(&target, &identity);
+        let plugins = join_all(sources.iter().map(|source| {
+            let scope = launched_scope(source, provider, model, env, launch);
+            let discovery = Discovery {
+                key: key.clone(),
+                scope,
+                harness: None,
+            };
+            self.resolve_source_target(source, discovery, answered, reports)
+        }));
+        let own =
+            self.inner
+                .usage
+                .resolve_target(&target, &identity, &environment, answered, reports);
+        tokio::join!(own, plugins);
+    }
+
+    async fn resolve_source_target(
+        &self,
+        source: &Arc<PluginUsageSource>,
+        discovery: Discovery,
+        answered: bool,
+        reports: &TargetReports,
+    ) {
+        // The accounts of the last call answer, without waiting for another discovery.
+        let previous = {
+            let state = self.state();
+            let scope = state.scopes.get(&discovery.key);
+            let mut previous = scope.map(|scope| scope.reports.clone()).unwrap_or_default();
+            previous.retain(|_, known| known.source == *source);
+            previous
+        };
+        if !answered {
+            self.discover_target(source, &discovery, reports).await;
+            return;
+        }
+        let stale = self.publish_known(source, &previous, reports);
+        let (service, source, published) = (self.clone(), source.clone(), reports.clone());
+        tokio::spawn(async move {
+            service
+                .discover_target(&source, &discovery, &published)
+                .await;
+        });
+        self.fetch_targets(&stale, &previous, &DiscoveredReports::new(), reports)
+            .await;
+    }
+
+    async fn discover_target(
+        &self,
+        source: &Arc<PluginUsageSource>,
+        discovery: &Discovery,
+        reports: &TargetReports,
+    ) {
+        let launch = |state: &State| {
+            let scope = state.scopes.get(&discovery.key);
+            let identity = scope.map(|scope| scope.identity.clone());
+            (identity, state.epoch(source.id()))
+        };
+        let before = launch(&self.state());
+        let (found, discovered) = self.discover(source, discovery, false).await;
+        {
+            let mut state = self.state();
+            // The accounts of a former login or environment answer nobody.
+            if launch(&state) != before {
+                return;
+            }
+            state.store(&discovery.key, source, &found);
+        }
+        let stale = self.publish_known(source, &found, reports);
+        self.fetch_targets(&stale, &found, &discovered, reports)
+            .await;
+    }
+
+    async fn fetch_targets(
+        &self,
+        ids: &[String],
+        accounts: &Reports,
+        discovered: &DiscoveredReports,
+        reports: &TargetReports,
+    ) {
+        join_all(ids.iter().map(|id| async move {
+            let known = &accounts[id];
+            let entry = self.fetch_entry(id, known, discovered, false).await;
+            reports.update(id, TargetReport::ready(known.present(entry), false));
+        }))
+        .await;
+    }
+
+    /// Publishes what is known without a fetch and returns the ids that need one.
+    fn publish_known(
+        &self,
+        source: &PluginUsageSource,
+        accounts: &Reports,
+        reports: &TargetReports,
+    ) -> Vec<String> {
+        let mut stale = Vec::new();
+        let known = {
+            let mut state = self.state();
+            let now = unix_time_ms();
+            let known = accounts.iter().map(|(id, known)| {
+                let (report, fresh) = state.known_target(id, known, now);
+                if !fresh {
+                    stale.push(id.clone());
+                }
+                (id.clone(), report)
+            });
+            known.collect()
+        };
+        reports.replace(source.id(), known);
+        stale
     }
 
     /// Upstream `observeUsage`: merges what an agent's provider reported into the cached reports
@@ -894,7 +1174,11 @@ impl PluginUsageService {
             harness: None,
         };
         let (reports, _) = self.discover(source, &discovery, false).await;
-        let scope = ScopeReports { identity, reports };
+        let scope = ScopeReports {
+            identity,
+            reports,
+            opened_at_ms: unix_time_ms(),
+        };
         let found = ids(&scope);
         // An empty result is asked again, because the login may be rotating.
         if !found.is_empty() {
@@ -954,7 +1238,18 @@ impl PluginUsageService {
         }
         let agents = &self.inner.agents;
         if let Some(ids) = report_ids {
-            let mut reports = self.state().known();
+            let mut reports = {
+                let state = self.state();
+                let mut reports = state.known();
+                for (key, scope) in &state.scopes {
+                    if matches!(key, ScopeKey::Target(_)) {
+                        for (id, known) in &scope.reports {
+                            reports.entry(id.clone()).or_insert_with(|| known.clone());
+                        }
+                    }
+                }
+                reports
+            };
             reports.retain(|id, _| ids.contains(id));
             let active = agents.active_usage_providers().await;
             let on_report = |known: &KnownReport, mut entry: UsageReportEntry| {
@@ -1092,28 +1387,16 @@ impl PluginUsageService {
             source.instance,
             sha256_hex(canonical_json(scope).as_bytes())
         );
-        let epoch = self.state().epoch(source.id());
         let cached = (!force_refresh)
             .then(|| self.state().discoveries.get(&cache_key).cloned())
             .flatten()
             .filter(|(expires, _)| unix_time_ms() < *expires);
         let accounts = match cached {
             Some((_, accounts)) => Ok(accounts),
-            None => self
-                .inner
-                .plugins
-                .usage_discover(&source.plugin_id, source.id(), scope.clone())
-                .await
-                .and_then(parse_accounts)
-                .inspect(|accounts| {
-                    let expires = unix_time_ms() + DISCOVERY_TTL_MS;
-                    let mut state = self.state();
-                    if state.epoch(source.id()) == epoch {
-                        state
-                            .discoveries
-                            .insert(cache_key, (expires, accounts.clone()));
-                    }
-                }),
+            None => {
+                self.request_discovery(source, cache_key, scope, force_refresh)
+                    .await
+            }
         };
         let mut reports = Reports::new();
         let mut discovered = DiscoveredReports::new();
@@ -1151,6 +1434,54 @@ impl PluginUsageService {
                 .add_login(login);
         }
         (reports, discovered)
+    }
+
+    /// One shared discovery per scope, which goes on when its callers stop waiting.
+    fn request_discovery(
+        &self,
+        source: &PluginUsageSource,
+        key: String,
+        scope: &Value,
+        force_refresh: bool,
+    ) -> PendingDiscovery {
+        let mut state = self.state();
+        if !force_refresh && let Some(pending) = state.discovering.get(&key) {
+            return pending.clone();
+        }
+        let epoch = state.epoch(source.id());
+        let (plugin_id, source_id) = (source.plugin_id.clone(), source.id().to_owned());
+        let service = self.clone();
+        let task = {
+            let (plugins, scope) = (Arc::clone(&self.inner.plugins), scope.clone());
+            let source_id = source_id.clone();
+            tokio::spawn(async move {
+                let accounts = plugins.usage_discover(&plugin_id, &source_id, scope);
+                accounts.await.and_then(parse_accounts)
+            })
+        };
+        let pending_key = key.clone();
+        let request = async move {
+            let accounts = task
+                .await
+                .unwrap_or_else(|error| Err(format!("discovery failed: {error}")));
+            let mut state = service.state();
+            if state.epoch(&source_id) == epoch {
+                state.discovering.remove(&pending_key);
+                if let Ok(accounts) = &accounts {
+                    let expires = unix_time_ms() + DISCOVERY_TTL_MS;
+                    state
+                        .discoveries
+                        .insert(pending_key, (expires, accounts.clone()));
+                }
+            }
+            drop(state);
+            accounts
+        }
+        .boxed()
+        .shared();
+        tokio::spawn(request.clone());
+        state.discovering.insert(key, request.clone());
+        request
     }
 
     async fn fetch_all(

@@ -266,6 +266,8 @@ impl DaemonServices {
             launch.options.connected_hosts_tls_config.clone(),
             integrations.ssh_program.clone(),
         );
+        let plugin_usage =
+            PluginUsageService::new(Arc::clone(&plugin), usage.clone(), agent.clone());
         let tool_context = paseo_tools::ToolContext {
             plugin_tools: paseo_tools::plugin_tools::Registry::new(&plugin),
             workspace: paseo_tools::WorkspaceTools {
@@ -274,6 +276,7 @@ impl DaemonServices {
             },
             schedule: Arc::downgrade(&schedule),
             config: daemon_config.clone(),
+            usage: plugin_usage.downgrade(),
             browser: browser.clone(),
             hosts: Arc::clone(&connected_hosts),
             info: launch.server_info.clone(),
@@ -328,11 +331,7 @@ impl DaemonServices {
             schedule,
             push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
-            plugin_usage: PluginUsageService::new(
-                Arc::clone(&plugin),
-                usage.clone(),
-                agent.clone(),
-            ),
+            plugin_usage,
             plugin,
             usage,
             events,

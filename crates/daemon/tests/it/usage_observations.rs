@@ -1,6 +1,8 @@
 //! Exercise session and host usage through the same offline Claude login.
 
 use crate::fake_claude;
+use crate::mcp_server::{configure, create_token, send as post};
+use crate::workspace_rpc::Client;
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonIntegrations,
@@ -479,13 +481,17 @@ export default function contribute(server) {
     async discover(scope) {
       return key(scope) ? [{ key: key(scope), label: JSON.stringify(scope), input: key(scope) }] : [];
     },
-    async fetch() { return { status: "error", error: "no quota" }; }
+    // Only launch targets reach the source that declares no locator.
+    async fetch(input) {
+      return input === "seen" ? new Promise(() => {}) : { status: "error", error: "no quota" };
+    }
   });
   const session = scope => scope.kind === "session" && scope.env.CLAUDE_CONFIG_DIR?.slice(1);
   const locatorEnvKeys = ["CLAUDE_CONFIG_DIR"];
   register("owner", { provider: "claude", locatorEnvKeys }, session);
   register("covers", { providers: ["claude"], locatorEnvKeys }, session);
   register("undeclared", { providers: ["claude"] }, scope => scope.kind === "session" && "seen");
+  register("by-hand", { providers: ["claude"], refresh: "manual" }, scope => scope.kind === "session" && "seen-by-hand");
   register("codex-only", { providers: ["codex"] }, scope => scope.kind === "global" && "host");
   return () => {};
 }
@@ -526,6 +532,11 @@ async fn exercise_provider_logins() {
         json!({
             "version": 1,
             "pluginsEnabled": true,
+            "daemon": {"agentProfiles": [
+                {"id":"work","name":"Work","provider":"work","model":"sonnet"},
+                {"id":"shared","name":"Shared","provider":"shared"},
+                {"id":"off","name":"Off","provider":"off"},
+            ]},
             "plugins": {"scopes": {"source": "directory", "path": plugin, "enabled": true}},
             "agents": {"providers": {
                 "claude": {"command": [stock]},
@@ -602,6 +613,71 @@ async fn exercise_provider_logins() {
     assert_eq!(owner["launch"]["command"], json!(stock));
     assert_eq!(owner["launch"]["args"], json!(["--chrome"]));
     assert_eq!(owner["launch"]["env"]["ACME_TOKEN"], "secret");
+
+    // Agents see the accounts their profiles would run under, without waiting for a slow source.
+    let fetches = backend.fetches.load(Ordering::SeqCst);
+    let mut client = Client::connect(&daemon, None).await;
+    configure(&mut client, json!({"enabled":true})).await;
+    let (_, token) = create_token(&mut client, json!(["daemon.read"])).await;
+    let headers = format!("Content-Type: application/json\r\n{token}");
+    let list_profiles = || async {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                          "params":{"name":"list_profiles","arguments":{}}});
+        let address = daemon.local_addr();
+        let reply = post(address, "POST", "/mcp", &headers, &call.to_string()).await;
+        reply.json()["result"]["structuredContent"].clone()
+    };
+    let listed = list_profiles().await;
+    let ids: Vec<_> = (0..3)
+        .map(|index| listed["profiles"][index]["usageReportIds"].clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            json!([
+                "by-hand:seen-by-hand",
+                "claude:work.org",
+                "covers:work",
+                "owner:work",
+                "undeclared:seen"
+            ]),
+            json!([
+                "by-hand:seen-by-hand",
+                "claude:acct.org",
+                "covers:acct",
+                "owner:acct",
+                "undeclared:seen"
+            ]),
+            Value::Null,
+        ],
+        "{listed}"
+    );
+    let usage = &listed["usage"];
+    assert_eq!(usage.as_object().unwrap().len(), 8, "{usage}");
+    assert_eq!(usage["claude:work.org"]["status"], "available");
+    assert_eq!(usage["claude:work.org"]["stale"], false);
+    assert_eq!(usage["claude:work.org"]["windows"][0]["usedPct"], 12.0);
+    assert_eq!(usage["owner:work"]["error"], "no quota");
+    assert_eq!(usage["undeclared:seen"]["status"], "pending");
+    // What the host already knows is not fetched again, and its list stays as it was.
+    assert_eq!(backend.fetches.load(Ordering::SeqCst), fetches);
+    let mut after = list(&mut socket, json!({}), None).await;
+    after.sort_by_key(|report| report["id"].to_string());
+    let after: Vec<_> = after.iter().map(|report| &report["id"]).collect();
+    let before: Vec<_> = reports.iter().map(|report| &report["id"]).collect();
+    assert_eq!(after, before);
+    // A manual account shows what the user asked for by its id.
+    assert_eq!(usage["by-hand:seen-by-hand"]["status"], "not_fetched");
+    let again = list_profiles().await;
+    assert_eq!(
+        again["usage"]["by-hand:seen-by-hand"],
+        usage["by-hand:seen-by-hand"]
+    );
+    let by_hand = json!({"reportIds":["by-hand:seen-by-hand"],"forceRefresh":true});
+    let by_hand = list(&mut socket, by_hand, None).await;
+    assert_eq!(by_hand[0]["report"]["error"], "no quota");
+    let again = list_profiles().await;
+    assert_eq!(again["usage"]["by-hand:seen-by-hand"]["status"], "error");
 
     // A known report is read again from its own store.
     let selector = json!({"reportIds":["claude:work.org"],"forceRefresh":true});

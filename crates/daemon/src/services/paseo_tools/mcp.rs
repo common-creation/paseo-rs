@@ -168,6 +168,7 @@ pub(crate) fn test_context() -> ToolContext {
             Default::default(),
             &launch,
         ),
+        usage: Default::default(),
         browser: Default::default(),
         hosts: crate::services::connected_hosts::ConnectedHostsService::new(
             home.path(),

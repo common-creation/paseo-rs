@@ -10,6 +10,7 @@
 //! inject a fake and never read real credentials or reach the network.
 
 pub(crate) mod plugin_sources;
+mod targets;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use paseo_protocol::{
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
+use self::targets::{TargetLogin, UsageTarget};
 use super::agent::{AgentService, ProviderUsageEnvironment};
 use super::events::EventSources;
 use crate::integrations::{
@@ -85,6 +87,10 @@ struct UsageState {
     known: HashMap<String, Profile>,
     /// Every login found for an account, in fallback order.
     reports: HashMap<String, Vec<Arc<Login>>>,
+    /// Accounts of launch targets, which only a request by id reaches.
+    targets: HashMap<UsageTarget, TargetLogin>,
+    /// Lets one request per login, and per token for its profile, run at a time.
+    fetching: HashMap<String, Arc<AsyncMutex<()>>>,
     active_report: Option<String>,
     waits: HashMap<String, LoginWait>,
 }
@@ -405,7 +411,18 @@ impl UsageService {
             let active = agents.active_usage_providers().await;
             let mut seen = std::collections::HashSet::new();
             for id in ids.iter().filter(|id| seen.insert(*id)) {
-                let logins = self.state().reports.get(id).cloned().unwrap_or_default();
+                let logins = {
+                    let state = self.state();
+                    let targets = || state.targets.values().map(|target| &target.login);
+                    match state.reports.get(id) {
+                        Some(logins) => logins.clone(),
+                        None => targets()
+                            .find(|login| login.id == *id)
+                            .cloned()
+                            .into_iter()
+                            .collect(),
+                    }
+                };
                 let entries = futures_util::future::join_all(
                     logins
                         .iter()
@@ -637,6 +654,12 @@ impl UsageService {
         self.announce(&changed).await;
     }
 
+    fn fetching(&self, key: &str) -> Arc<AsyncMutex<()>> {
+        let mut state = self.state();
+        state.fetching.retain(|_, lock| Arc::strong_count(lock) > 1);
+        state.fetching.entry(key.to_owned()).or_default().clone()
+    }
+
     /// Upstream `fetchId` for one login.
     async fn fetch_login(
         &self,
@@ -644,6 +667,8 @@ impl UsageService {
         force_refresh: bool,
         discovered: Option<(ClaudeCredentials, bool)>,
     ) -> UsageReportEntry {
+        let fetching = self.fetching(&login.cache_key);
+        let _fetching = fetching.lock().await;
         let now = unix_time_ms();
         {
             let mut state = self.state();
@@ -651,14 +676,7 @@ impl UsageService {
                 && let Some(cached) = state.cache.get(&login.cache_key)
                 && now < cached.stale_at_ms
             {
-                let mut entry = cached.entry.clone();
-                entry.account = login.account.clone();
-                if let UsageEntryReport::Available(report) = &mut entry.report
-                    && login.plan.is_some()
-                {
-                    report.plan_label.clone_from(&login.plan);
-                }
-                return entry;
+                return login.present(&cached.entry);
             }
             if !force_refresh
                 && let Some(backoff) = state.backoff.get(&login.cache_key)
@@ -1082,12 +1100,20 @@ fn parse_profile(body: &str) -> Option<Profile> {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
-        plan: build_claude_plan(
-            org["organization_type"]
-                .as_str()
-                .and_then(|s| s.trim().strip_prefix("claude_")),
-            org["rate_limit_tier"].as_str(),
-        ),
+        // Plans such as Ultra keep the type and tier of the plan they build on.
+        plan: org["plan_display_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                build_claude_plan(
+                    org["organization_type"]
+                        .as_str()
+                        .and_then(|s| s.trim().strip_prefix("claude_")),
+                    org["rate_limit_tier"].as_str(),
+                )
+            }),
     })
 }
 
@@ -1095,6 +1121,8 @@ impl UsageService {
     async fn read_profile(&self, login: &str, token: &str, now: i64) -> Option<Profile> {
         const LIMIT: usize = 128;
         let token_hash = sha256_hex(token.as_bytes());
+        let fetching = self.fetching(&token_hash);
+        let _fetching = fetching.lock().await;
         {
             let mut state = self.state();
             state
@@ -1192,6 +1220,18 @@ impl UsageService {
 }
 
 impl Login {
+    /// Account and plan follow the current discovery, not the cached fetch.
+    fn present(&self, entry: &UsageReportEntry) -> UsageReportEntry {
+        let mut entry = entry.clone();
+        entry.account = self.account.clone();
+        if let UsageEntryReport::Available(report) = &mut entry.report
+            && self.plan.is_some()
+        {
+            report.plan_label.clone_from(&self.plan);
+        }
+        entry
+    }
+
     fn matches_observation(
         &self,
         credentials: &ClaudeCredentials,
@@ -2103,6 +2143,15 @@ mod tests {
             Some("Team")
         );
         assert_eq!(build_claude_plan(None, Some("x_5x")), None);
+        let plan = |name: Value| {
+            let profile = json!({"account":{"uuid":"acct"},"organization":{
+                "uuid":"org","organization_type":"claude_max",
+                "rate_limit_tier":"default_claude_max_20x","plan_display_name":name}});
+            parse_profile(&profile.to_string()).unwrap().plan.unwrap()
+        };
+        assert_eq!(plan(json!(" Ultra ")), "Ultra");
+        assert_eq!(plan(json!(" ")), "Max 20x");
+        assert_eq!(plan(Value::Null), "Max 20x");
     }
 
     #[test]

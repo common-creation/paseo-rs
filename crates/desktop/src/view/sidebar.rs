@@ -27,7 +27,7 @@ use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
     PullRequestHint, StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count,
     effective_status, format_pct, identity_color_index, pinned_usage, project_initial,
-    usage_reset_label,
+    usage_reset_text,
 };
 use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
 use crate::sidebar_project_menu as project_menu;
@@ -2538,7 +2538,7 @@ fn usage_metric(
     if let Some(pct) = percent {
         item.push_child(meter(pct, tone_color(tone, t), t).w_full());
     }
-    if let Some(label) = reset.and_then(|r| usage_reset_label(r, now, lang)) {
+    if let Some(label) = reset.and_then(|r| usage_reset_text(r, now, lang)) {
         item.push_child(
             text(label)
                 .font(type_scale::sm())

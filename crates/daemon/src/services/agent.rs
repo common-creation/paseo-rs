@@ -437,6 +437,19 @@ fn usage_launch(
     }
 }
 
+fn provider_usage_environment(
+    overrides: &BTreeMap<String, paseo_core::config::ProviderOverride>,
+    provider: ResolvedProviderConfig,
+) -> ProviderUsageEnvironment {
+    ProviderUsageEnvironment {
+        launch: usage_launch(overrides, &provider),
+        configured_env_keys: provider.env.keys().cloned().collect(),
+        env: paseo_agent::login_shell::launch_env(provider.env),
+        provider: provider.derived_from.unwrap_or(provider.id),
+        label: provider.label,
+    }
+}
+
 impl AgentUsageScope {
     /// Upstream `agentSessionIdentity`.
     pub(crate) fn identity(&self) -> String {
@@ -1109,15 +1122,42 @@ impl AgentService {
                 provider.enabled
                     && (!provider.env.is_empty() || configures_command(&overrides, provider))
             })
-            .map(|provider| ProviderUsageEnvironment {
-                launch: usage_launch(&overrides, &provider),
-                configured_env_keys: provider.env.keys().cloned().collect(),
-                env: paseo_agent::login_shell::launch_env(provider.env),
-                provider: provider.derived_from.unwrap_or(provider.id),
-                label: provider.label,
-            })
+            .map(|provider| provider_usage_environment(&overrides, provider))
             .chain(plugins)
             .collect()
+    }
+
+    /// Upstream `resolveTargetUsageScope`: what an agent of this enabled provider would be
+    /// launched with.
+    pub(crate) async fn target_usage_environment(
+        &self,
+        provider: &str,
+    ) -> Option<ProviderUsageEnvironment> {
+        let (overrides, registry, plugins) = match self.usage_providers().await {
+            Ok(providers) => providers,
+            Err(error) => {
+                eprintln!("usage of {provider} cannot read the providers: {error}");
+                return None;
+            }
+        };
+        if let Some(plugin) = plugins.iter().find(|known| known.config.id == provider) {
+            if !plugin.config.enabled {
+                return None;
+            }
+            let environment = self.plugin_usage_environment(plugin).await;
+            // An instance reconfigured while it resolved may have named another account.
+            let (_, _, now) = self.usage_providers().await.ok()?;
+            let unchanged = now.iter().any(|known| {
+                known.config == plugin.config
+                    && known.generation == plugin.generation
+                    && known.instance == plugin.instance
+            });
+            return environment.filter(|_| unchanged);
+        }
+        registry
+            .into_iter()
+            .find(|known| known.id == provider && known.enabled)
+            .map(|known| provider_usage_environment(&overrides, known))
     }
 
     /// Upstream `isProviderActiveForUsage` for every provider at once: the ids that are enabled

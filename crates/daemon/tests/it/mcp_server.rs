@@ -95,7 +95,7 @@ pub(crate) async fn configure(client: &mut Client, patch: Value) -> Value {
         .clone()
 }
 
-async fn create_token(client: &mut Client, permissions: Value) -> (String, String) {
+pub(crate) async fn create_token(client: &mut Client, permissions: Value) -> (String, String) {
     let created = client
         .request(
             json!({"type":"mcp_server.tokens.create.request","label":"CI","permissions":permissions}),
