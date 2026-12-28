@@ -7,10 +7,13 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 
+use super::super::super::bridge_http::{
+    Answer, Request, hung_up, read_request, refusal, respond, url_decode,
+};
 use super::super::super::common::{is_paseo_mcp, new_id};
 use super::super::super::mcp_client::{McpConnection, McpServer};
 use super::super::super::session::ProviderLaunchSpec;
@@ -380,13 +383,6 @@ async fn wait_for_plugin(api: &Api) -> Result<(), String> {
     }
 }
 
-/// The status and the body of an answer.
-type Answer = (u16, Value);
-
-fn refusal(status: u16, error: impl Into<String>) -> Answer {
-    (status, json!({"error": error.into()}))
-}
-
 impl Host {
     async fn prepare(&self, session: &str) -> Result<(), String> {
         if let Some(environment) = &self.environment {
@@ -449,12 +445,7 @@ impl Host {
             return refusal(404, format!("Tool not found: {name}"));
         };
         // OpenCode hangs up when the user stops the turn.
-        let hung_up = async {
-            let mut rest = [0; 256];
-            while !matches!(stream.read(&mut rest).await, Ok(0) | Err(_)) {}
-            "OpenCode tool request was aborted".to_owned()
-        };
-        let stop = std::pin::pin!(hung_up);
+        let stop = std::pin::pin!(hung_up(stream, "OpenCode tool request was aborted"));
         let called = hosted
             .connection
             .call_tool(&hosted.name, &request.body, stop);
@@ -478,7 +469,7 @@ impl Host {
 
 async fn serve(hosts: Arc<Mutex<HashMap<String, Arc<Host>>>>, stream: TcpStream) {
     let mut stream = BufReader::new(stream);
-    let (status, body) = match read_request(&mut stream).await {
+    let (status, body) = match read_request(&mut stream, MAX_REQUEST_BYTES).await {
         Ok(request) => {
             let host = request.token.as_ref().and_then(|token| {
                 let hosts = hosts.lock().unwrap_or_else(|e| e.into_inner());
@@ -491,85 +482,5 @@ async fn serve(hosts: Arc<Mutex<HashMap<String, Arc<Host>>>>, stream: TcpStream)
         }
         Err(answer) => answer,
     };
-    let body = body.to_string();
-    let head = format!(
-        "HTTP/1.1 {status} Paseo\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = stream.write_all((head + &body).as_bytes()).await;
-    let _ = stream.shutdown().await;
-}
-
-struct Request {
-    method: String,
-    path: String,
-    token: Option<String>,
-    body: Value,
-}
-
-async fn read_request(stream: &mut BufReader<TcpStream>) -> Result<Request, Answer> {
-    let malformed = || refusal(400, "Malformed request");
-    let mut line = String::new();
-    let head = stream.take(2 * MAX_REQUEST_BYTES as u64);
-    let mut head = BufReader::new(head);
-    head.read_line(&mut line).await.map_err(|_| malformed())?;
-    let mut words = line.split_whitespace();
-    let (Some(method), Some(path)) = (words.next(), words.next()) else {
-        return Err(malformed());
-    };
-    let (method, path) = (method.to_owned(), path.to_owned());
-    let (mut token, mut length) = (None, 0);
-    loop {
-        line.clear();
-        let read = head.read_line(&mut line).await.map_err(|_| malformed())?;
-        if read == 0 {
-            return Err(malformed());
-        }
-        let Some((name, value)) = line.trim_end().split_once(':') else {
-            break;
-        };
-        let value = value.trim();
-        match name.to_ascii_lowercase().as_str() {
-            "authorization" => token = value.strip_prefix("Bearer ").map(str::to_owned),
-            "content-length" => length = value.parse().map_err(|_| malformed())?,
-            _ => {}
-        }
-    }
-    if length > MAX_REQUEST_BYTES {
-        return Err(refusal(413, "OpenCode bridge request body is too large"));
-    }
-    let mut body = vec![0; length];
-    head.read_exact(&mut body).await.map_err(|_| malformed())?;
-    let body = match body.is_empty() {
-        true => json!({}),
-        false => serde_json::from_slice(&body)
-            .map_err(|_| refusal(400, "Malformed JSON request body"))?,
-    };
-    Ok(Request {
-        method,
-        path,
-        token,
-        body,
-    })
-}
-
-fn url_decode(text: &str) -> String {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let [first, tail @ ..] = rest {
-        let hex = tail.get(..2).filter(|_| *first == b'%');
-        let hex = hex.and_then(|hex| std::str::from_utf8(hex).ok());
-        match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-            Some(byte) => {
-                bytes.push(byte);
-                rest = &tail[2..];
-            }
-            None => {
-                bytes.push(*first);
-                rest = tail;
-            }
-        }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+    respond(stream, status, &body).await;
 }

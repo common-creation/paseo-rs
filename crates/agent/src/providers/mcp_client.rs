@@ -26,6 +26,8 @@ pub(super) struct McpTool {
     pub title: Option<String>,
     pub description: String,
     pub input_schema: Value,
+    /// `null` when the server declares none.
+    pub output_schema: Value,
 }
 
 /// What to connect to, kept so that an expired session can be opened again.
@@ -145,6 +147,7 @@ async fn open(server: &McpServer) -> Result<(Client, Vec<McpTool>, Option<String
                     title: tool["title"].as_str().map(str::to_owned),
                     description: tool["description"].as_str().unwrap_or_default().to_owned(),
                     input_schema: tool["inputSchema"].clone(),
+                    output_schema: tool["outputSchema"].clone(),
                 })
             })
             .collect();

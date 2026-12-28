@@ -9,6 +9,7 @@ mod extension_ui;
 pub mod import;
 mod live_turn;
 pub mod manifest;
+mod bridge_http;
 mod mcp_client;
 pub mod muse;
 pub mod omp;

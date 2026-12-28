@@ -33,8 +33,10 @@ use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcError, JsonlRpcIncoming, JsonlRpcProcess};
 use super::stream::{ReplyStream, content_text, custom_message};
 use super::turn_metrics::TurnMeter;
+use paseo_tools::PaseoTools;
 
 mod mcp;
+mod paseo_tools;
 mod rewind;
 
 const MAX_ADAPTER_HINTS: usize = 64;
@@ -79,6 +81,7 @@ pub struct PiAgentSession {
     capabilities: AgentCapabilityFlags,
     /// Pi can read them again when it reloads its extensions.
     _files: Vec<ExtensionFile>,
+    tools: Option<PaseoTools>,
 }
 
 /// A started Pi process with its answers to `get_state` and `get_commands`.
@@ -122,11 +125,12 @@ impl PiProcess {
     async fn start_with_files(
         spec: &ProviderLaunchSpec,
         args: &[String],
+        tools: Option<&PaseoTools>,
     ) -> Result<Started, String> {
         let prompt = spec.system_prompt.as_deref().map(str::trim);
         let prompt = prompt.filter(|prompt| !prompt.is_empty());
         if spec.mcp_servers.is_empty() {
-            let extension = mcp::extension(&json!({}), prompt)?;
+            let extension = mcp::extension(&json!({}), tools, prompt)?;
             let args = [args, &["--extension".to_owned(), extension.path()]].concat();
             return Ok(Started {
                 process: Self::start(spec, &args).await?,
@@ -136,9 +140,9 @@ impl PiProcess {
         }
         let hint = adapter_hint(spec);
         if !adapter_hints().contains(&hint) {
-            return Self::start_with_mcp(spec, args, prompt, Some(hint)).await;
+            return Self::start_with_mcp(spec, args, tools, prompt, Some(hint)).await;
         }
-        match Self::start_with_adapter(spec, args, prompt).await {
+        match Self::start_with_adapter(spec, args, tools, prompt).await {
             // The adapter is gone.
             Err(error)
                 if error
@@ -146,7 +150,7 @@ impl PiProcess {
                     .contains("unknown option: --mcp-config") =>
             {
                 adapter_hints().retain(|known| *known != hint);
-                Self::start_with_mcp(spec, args, prompt, None).await
+                Self::start_with_mcp(spec, args, tools, prompt, None).await
             }
             started => started,
         }
@@ -158,11 +162,12 @@ impl PiProcess {
     async fn start_with_mcp(
         spec: &ProviderLaunchSpec,
         args: &[String],
+        tools: Option<&PaseoTools>,
         prompt: Option<&str>,
         hint: Option<String>,
     ) -> Result<Started, String> {
         let builtin = mcp::builtin_servers(&spec.mcp_servers);
-        let extension = mcp::extension(builtin.as_ref().unwrap_or(&json!({})), prompt)?;
+        let extension = mcp::extension(builtin.as_ref().unwrap_or(&json!({})), tools, prompt)?;
         let args_with_file = [args, &["--extension".to_owned(), extension.path()]].concat();
         let process = Self::start(spec, &args_with_file).await?;
         if mcp::has_adapter(&process.commands) {
@@ -171,7 +176,7 @@ impl PiProcess {
                 "Pi reported pi-mcp-adapter after rejecting --mcp-config as an unknown option",
             )?;
             remember_adapter(hint);
-            return Self::start_with_adapter(spec, args, prompt).await;
+            return Self::start_with_adapter(spec, args, tools, prompt).await;
         }
         let supports_mcp = mcp::has_builtin(&process.commands);
         if supports_mcp && let Err(error) = builtin {
@@ -188,6 +193,7 @@ impl PiProcess {
     async fn start_with_adapter(
         spec: &ProviderLaunchSpec,
         args: &[String],
+        tools: Option<&PaseoTools>,
         prompt: Option<&str>,
     ) -> Result<Started, String> {
         let env = |key: &str| {
@@ -197,7 +203,7 @@ impl PiProcess {
                 .or_else(|| crate::login_shell::var(key)?.into_string().ok())
         };
         let config = mcp::adapter_config(&spec.mcp_servers, pi_agent_dir(&env).as_deref())?;
-        let extension = mcp::extension(&json!({}), prompt)?;
+        let extension = mcp::extension(&json!({}), tools, prompt)?;
         let own = ["--mcp-config", "--extension"];
         let own = own.into_iter().zip([config.path(), extension.path()]);
         let mut args = args.to_vec();
@@ -261,7 +267,8 @@ pub fn pi_agent_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 impl PiAgentSession {
-    pub async fn start(spec: ProviderLaunchSpec) -> Result<Self, String> {
+    pub async fn start(mut spec: ProviderLaunchSpec) -> Result<Self, String> {
+        let tools = PaseoTools::start(&mut spec).await?;
         let mut args = spec.args.clone();
         if !has_mode_flag(&args) {
             args.push("--mode".to_owned());
@@ -286,11 +293,20 @@ impl PiAgentSession {
             args.push(session.to_owned());
         }
 
+        let started = PiProcess::start_with_files(&spec, &args, tools.as_ref()).await;
         let Started {
             process,
             files,
             supports_mcp,
-        } = PiProcess::start_with_files(&spec, &args).await?;
+        } = match started {
+            Ok(started) => started,
+            Err(error) => {
+                if let Some(tools) = tools {
+                    tools.close().await;
+                }
+                return Err(error);
+            }
+        };
         let PiProcess {
             rpc,
             incoming: mut incoming_rx,
@@ -324,7 +340,12 @@ impl PiAgentSession {
             pending_ui: HashMap::new(),
             commands_run: HashMap::new(),
             prompt: Prompt::default(),
-            replies: ReplyStream::default(),
+            replies: ReplyStream::pi(
+                tools
+                    .as_ref()
+                    .map(PaseoTools::identities)
+                    .unwrap_or_default(),
+            ),
             meter: TurnMeter::new(false),
             ended: Value::Null,
             interrupting: false,
@@ -438,6 +459,7 @@ impl PiAgentSession {
                 ..default_provider_capabilities()
             },
             _files: files,
+            tools,
         })
     }
 
@@ -492,7 +514,10 @@ impl PiAgentSession {
         let turn_id = new_id();
         let request_id = self.rpc.next_request_id();
         {
-            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = lock(&self.shared);
+            if matches!(st.process_state, ClaudeProcessState::Exited { .. }) {
+                return Err(process_exited());
+            }
             st.active_turn_id = Some(turn_id.clone());
             st.replies.reset();
             st.meter.begin(now_ms());
@@ -509,6 +534,9 @@ impl PiAgentSession {
             Err(error) => {
                 let mut st = lock(&self.shared);
                 st.active_turn_id = None;
+                if matches!(st.process_state, ClaudeProcessState::Exited { .. }) {
+                    return Err(process_exited());
+                }
                 st.process_state = ClaudeProcessState::Ready {
                     session_id: st.session_id.clone(),
                 };
@@ -676,6 +704,9 @@ impl PiAgentSession {
             .unwrap_or_else(|e| e.into_inner())
             .process_state = ClaudeProcessState::Closing;
         self.rpc.close().await;
+        if let Some(tools) = self.tools.take() {
+            tools.close().await;
+        }
         if let Some(task) = self.bg_task.take() {
             task.abort();
         }
@@ -686,6 +717,13 @@ impl PiAgentSession {
         &mut self,
     ) -> Option<mpsc::UnboundedReceiver<ObservedUsageWindow>> {
         None
+    }
+}
+
+fn process_exited() -> ClaudeError {
+    ClaudeError::Unsupported {
+        feature: "prompt",
+        reason: "Pi process exited. Reload agent before sending another message.".to_owned(),
     }
 }
 

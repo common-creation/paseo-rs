@@ -12,7 +12,8 @@ use paseo_agent::providers::{
     archive_native_session, resolve_provider_registry,
 };
 use paseo_agent::{
-    ClaudeError, ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore,
+    ClaudeError, ClaudeProcessState, ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome,
+    ProviderImageStore,
 };
 use paseo_protocol::{AgentRewindMode, AgentStreamEvent, AgentTimelineItem};
 use serde_json::{Value, json};
@@ -469,6 +470,121 @@ for line in sys.stdin:
     let mut session = session.unwrap();
     assert!(!session.capabilities().supports_mcp_servers);
     session.close().await.unwrap();
+}
+
+/// Runs a native tool for each prompt, and ends without an answer when told to.
+const PI_WITH_NATIVE_TOOLS: &str = r#"#!/usr/bin/env python3
+import json, sys, urllib.error, urllib.request
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def call(name, token, args):
+    request = urllib.request.Request(config["baseUrl"] + "/tools/" + name, json.dumps(args).encode(),
+                                     {"Authorization": "Bearer " + token})
+    try:
+        return json.load(urllib.request.urlopen(request))
+    except urllib.error.HTTPError as error:
+        return [error.code, json.load(error)["error"]]
+
+text = open(sys.argv[sys.argv.index("--extension") + 1]).read()
+config = json.loads(next(line for line in text.splitlines() if "paseoToolsConfig = " in line)
+                    .split(" = ", 1)[1].rstrip(";"))
+json.dump({"text": text, "config": config,
+           "refused": [call("echo.it", "x", {}), call("nope", config["token"], {})]},
+          open("host.json", "w"))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("message") == "die":
+        sys.exit(3)
+    data = {"sessionId": "pi-1"} if msg["type"] == "get_state" else {}
+    send({"id": msg["id"], "type": "response", "command": msg["type"], "success": True, "data": data})
+    if msg["type"] != "prompt":
+        continue
+    send({"type": "agent_start"})
+    tool = {"toolCallId": "t", "toolName": "echo.it"}
+    send({"type": "tool_execution_start", "args": {"n": 1}, **tool})
+    send({"type": "tool_execution_end", "result": call("echo%2Eit", config["token"], {"n": 1}), **tool})
+    send({"type": "agent_end", "willRetry": False, "messages": []})
+    send({"type": "agent_settled"})
+"#;
+
+#[tokio::test]
+async fn pi_has_the_tools_of_paseo_as_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = write_exec(dir.path(), "mcp-server", MCP_SERVER);
+    let mut own = std::process::Command::new(&server)
+        .arg("own")
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    let stdout = own.stdout.take().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut port).unwrap();
+    let port = port.trim();
+
+    let pi = write_exec(dir.path(), "fake-pi", PI_WITH_NATIVE_TOOLS);
+    let mut s = spec("pi", ProviderKind::Pi, pi, &[], dir.path());
+    s.mcp_servers = BTreeMap::from([(
+        "paseo".to_owned(),
+        json!({"type": "http", "url": format!("http://127.0.0.1:{port}/mcp/agents?callerAgentId=a")}),
+    )]);
+    let mut session = PiAgentSession::start(s).await.unwrap();
+    let host: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("host.json")).unwrap()).unwrap();
+    assert_eq!(
+        host["config"]["tools"],
+        json!([{
+            "name": "echo.it", "label": "Echo", "description": "", "outputSchema": {},
+            "parameters": {"type": "object", "properties": {}}, "exposure": "deferred",
+        }])
+    );
+    let text = host["text"].as_str().unwrap();
+    assert!(text.contains("Object.entries({})"), "not an MCP server too");
+    assert_eq!(
+        host["refused"],
+        json!([[401, "Unauthorized"], [404, "Paseo tool not found: nope"]])
+    );
+
+    let prompt = |text: &str| ClaudePromptInput::Text(text.into());
+    session.send_prompt(prompt("hi")).await.unwrap();
+    let mut call = Value::Null;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), session.next_event());
+        match event.await.unwrap().unwrap() {
+            AgentStreamEvent::Timeline { item, .. } => call = serde_json::to_value(&*item).unwrap(),
+            AgentStreamEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(call["status"], "completed");
+    assert_eq!(call["name"], "echo.it");
+    assert_eq!(call["mcp"], json!({"server": "paseo", "tool": "echo.it"}));
+    assert_eq!(call["detail"]["input"], json!({"n": 1}));
+    let output = call["detail"]["output"].to_string();
+    assert!(output.contains("own {"), "{call}");
+
+    // A process that ended takes no more prompts.
+    let _ = session.send_prompt(prompt("die")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !matches!(session.process_state(), ClaudeProcessState::Exited { .. }) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let error = session.send_prompt(prompt("hi")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Reload agent before sending"),
+        "{error}"
+    );
+    assert!(matches!(
+        session.process_state(),
+        ClaudeProcessState::Exited { .. }
+    ));
+    session.close().await.unwrap();
+    drop(own.stdin.take());
+    own.wait().unwrap();
 }
 
 #[tokio::test]

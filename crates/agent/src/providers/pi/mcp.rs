@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 use super::super::extension_file::ExtensionFile;
+use super::paseo_tools::PaseoTools;
 
 /// Upstream `toPiMcpConfig`.
 fn pi_config(config: &Value) -> Map<String, Value> {
@@ -40,9 +41,13 @@ pub(super) fn builtin_servers(servers: &BTreeMap<String, Value>) -> Result<Value
     Ok(Value::Object(output))
 }
 
-/// The extension that hands `servers` to Pi's built-in MCP and `prompt` to each run, and has the
-/// commands to rewind (upstream `createPiPaseoExtensionFile`).
-pub(super) fn extension(servers: &Value, prompt: Option<&str>) -> Result<ExtensionFile, String> {
+/// The extension that hands `servers` to Pi's built-in MCP, `tools` to Pi itself and `prompt` to
+/// each run, and has the commands to rewind (upstream `createPiPaseoExtensionFile`).
+pub(super) fn extension(
+    servers: &Value,
+    tools: Option<&PaseoTools>,
+    prompt: Option<&str>,
+) -> Result<ExtensionFile, String> {
     let instructions = prompt.map(|prompt| {
         format!(
             r#"  // Returning `systemPrompt` makes Pi replace the whole prompt for the run and drop the
@@ -69,8 +74,9 @@ pub(super) fn extension(servers: &Value, prompt: Option<&str>) -> Result<Extensi
       pi.registerMcpServer(name, config);
     }}
   }}
-{}{}}}
+{}{}{}}}
 "#,
+            tools.map(PaseoTools::extension).unwrap_or_default(),
             instructions.unwrap_or_default(),
             super::rewind::EXTENSION,
         ),

@@ -134,6 +134,14 @@ impl ReplyStream {
         self.bridged.get(name)
     }
 
+    /// Pi with Paseo's own tools, which keep their plain names.
+    pub(crate) fn pi(bridged: HashMap<String, McpToolIdentity>) -> Self {
+        Self {
+            bridged,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn omp(bridged: HashMap<String, McpToolIdentity>) -> Self {
         Self {
             bridged,
@@ -317,7 +325,11 @@ impl ReplyStream {
                 input: args,
                 output: result.cloned().unwrap_or(Value::Null),
             };
-            let name = format!("{} / {}", tool.server, tool.tool);
+            let name = if self.omp {
+                format!("{} / {}", tool.server, tool.tool)
+            } else {
+                name
+            };
             let mut item = tool_call_item(call_id, name, status, detail, error);
             if let AgentTimelineItem::ToolCall { mcp, .. } = &mut item {
                 *mcp = Some(Box::new(tool.clone()));
