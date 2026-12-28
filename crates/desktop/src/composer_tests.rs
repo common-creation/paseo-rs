@@ -8566,3 +8566,120 @@ fn remote_recall_uses_the_remote_timeline_not_the_selected_local_agent() {
     rt.frame(0.03);
     assert!(rt.state.composer.text.is_empty());
 }
+
+/// A chat whose last reply is `body`.
+fn replied(body: &str) -> State {
+    let mut state = State::default();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![crate::state::TimelineEntry {
+        id: "reply".into(),
+        kind: TimelineKind::Assistant,
+        body: body.into(),
+        ..Default::default()
+    }];
+    state
+}
+
+#[test]
+fn a_reply_diagram_opens_over_the_window_and_closes_back() {
+    let mut rt = runtime(replied("```mermaid\nflowchart LR\n A --> B\n```"));
+    rt.frame(0.0);
+    let key = |rt: &mut Runtime<State>, prefix: &str| {
+        let found = rt.elements().into_iter().filter_map(|e| e.key);
+        found.into_iter().find(|key| key.starts_with(prefix))
+    };
+    let open = key(&mut rt, "diagram-fullscreen-").expect("fullscreen button");
+    rt.click(&open);
+    rt.frame(0.1);
+    assert!(matches!(
+        &rt.state.compose.lightbox,
+        Some(Lightbox::Diagram(open)) if open.borrow().source.contains("A --> B")
+    ));
+    let [_, _, width, height] = rt.presented("lightbox-canvas").unwrap().0;
+    assert_eq!([width, height], [1280.0, 800.0]);
+    rt.click("lightbox-in");
+    rt.frame(0.1);
+    let transform = |rt: &Runtime<State>| rt.state.compose.lightbox.as_ref().unwrap().transform();
+    assert_eq!(transform(&rt).scale, 1.25);
+    rt.click("lightbox-fit");
+    assert_eq!(transform(&rt), crate::view::zoom_geometry::FIT);
+    // A reply still arriving extends the open diagram and fits its new size.
+    rt.click("lightbox-in");
+    rt.frame(0.1);
+    rt.update(|state, _| {
+        state.agent_by_id_mut("agent-claude").unwrap().timeline[0].body =
+            "```mermaid\nflowchart LR\n A --> B\n B --> C\n```".into();
+    });
+    rt.frame(0.1);
+    assert!(matches!(
+        &rt.state.compose.lightbox,
+        Some(Lightbox::Diagram(open)) if open.borrow().source.contains("B --> C")
+    ));
+    assert_eq!(transform(&rt), crate::view::zoom_geometry::FIT);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.1);
+    assert!(rt.state.compose.lightbox.is_none());
+    rt.click(&open);
+    rt.frame(0.1);
+    rt.click("lightbox-close");
+    rt.frame(0.1);
+    assert!(rt.state.compose.lightbox.is_none());
+
+    let toggle = key(&mut rt, "diagram-toggle-").unwrap();
+    rt.click(&toggle);
+    rt.frame(0.1);
+    assert_eq!(key(&mut rt, "diagram-fullscreen-"), None);
+    rt.click(&toggle);
+}
+
+#[test]
+fn a_reply_link_says_where_it_goes_unless_its_text_does() {
+    let mut rt = runtime(replied(
+        "[docs](https://example.com/guide) and [https://example.org](https://example.org)",
+    ));
+    rt.frame(0.0);
+    let help = |label: &str| {
+        let links = rt.elements().into_iter().filter(|e| e.role == "link");
+        let mut named = links.filter(|e| e.label.as_deref().or(e.text.as_deref()) == Some(label));
+        named.next().expect(label).help
+    };
+    assert_eq!(help("docs").as_deref(), Some("https://example.com/guide"));
+    assert_eq!(help("https://example.org"), None);
+}
+
+#[test]
+fn a_reply_image_can_be_copied_from_its_menu() {
+    let mut state = State::default();
+    let png = rune::FramePixels {
+        width: 64,
+        height: 64,
+        scale: 1.0,
+        rgba: vec![255; 64 * 64 * 4].into(),
+    }
+    .to_png()
+    .unwrap();
+    let images = &state.compose.markdown_images;
+    let src = images.preload_scene_png(&state.compose.image_cache, png);
+    let timeline = replied(&format!("![shot]({src})"))
+        .agent_by_id_mut("agent-claude")
+        .unwrap()
+        .timeline
+        .clone();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = timeline;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let image = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "image" && e.label.as_deref() == Some("shot"))
+        .expect("reply image");
+    let (x, y) = (image.rect[0] + 20.0, image.rect[1] + 20.0);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.0);
+    assert!(rt.popup_menu().is_some());
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    rt.resolve_popup(Some("copy-image")).unwrap();
+    rt.frame(0.0);
+    assert!(clip.content().is_some_and(|c| c.image().is_some()));
+}

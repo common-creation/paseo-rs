@@ -5731,18 +5731,35 @@ pub(crate) enum Lightbox {
     Decoding(Image),
     Ready(Image),
     Zoomed(Image, crate::view::zoom_geometry::Transform),
+    /// A Mermaid diagram over the whole window, which a streaming reply extends.
+    Diagram(Rc<std::cell::RefCell<Diagram>>),
+}
+
+pub(crate) struct Diagram {
+    pub(crate) source: String,
+    pub(crate) transform: crate::view::zoom_geometry::Transform,
+}
+
+impl Diagram {
+    pub(crate) fn shared(source: String) -> Rc<std::cell::RefCell<Self>> {
+        let transform = crate::view::zoom_geometry::FIT;
+        Rc::new(std::cell::RefCell::new(Self { source, transform }))
+    }
 }
 
 impl Lightbox {
     pub(crate) fn transform(&self) -> crate::view::zoom_geometry::Transform {
         match self {
             Self::Zoomed(_, transform) => *transform,
+            Self::Diagram(diagram) => diagram.borrow().transform,
             _ => crate::view::zoom_geometry::FIT,
         }
     }
 
     pub(crate) fn set_transform(&mut self, transform: crate::view::zoom_geometry::Transform) {
-        if let Self::Ready(image) | Self::Zoomed(image, _) = self {
+        if let Self::Diagram(diagram) = self {
+            diagram.borrow_mut().transform = transform;
+        } else if let Self::Ready(image) | Self::Zoomed(image, _) = self {
             *self = if transform == crate::view::zoom_geometry::FIT {
                 Self::Ready(image.clone())
             } else {

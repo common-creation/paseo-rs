@@ -22,9 +22,21 @@ pub(crate) struct Viewport {
 
 impl Viewport {
     pub fn new(size: [f32; 2], image: [u32; 2]) -> Self {
-        let [w, h] = image.map(f64::from);
-        let width = (f64::from(size[0]) - 32.0).clamp(0.0, 960.0);
-        let height = (f64::from(size[1]) - 32.0).clamp(0.0, 640.0);
+        let room = [
+            (size[0] - 32.0).clamp(0.0, 960.0),
+            (size[1] - 32.0).clamp(0.0, 640.0),
+        ];
+        Self::fit(size, image.map(f64::from), room)
+    }
+
+    /// The whole window but for `padding` points at its edges, as upstream shows a diagram.
+    pub fn filling(size: [f32; 2], content: [f32; 2], padding: f32) -> Self {
+        let room = size.map(|n| (n - 2.0 * padding).max(0.0));
+        Self::fit(size, content.map(|n| f64::from(n.max(1.0))), room)
+    }
+
+    fn fit(size: [f32; 2], [w, h]: [f64; 2], room: [f32; 2]) -> Self {
+        let [width, height] = room.map(f64::from);
         let scale = (width / w).min(height / h);
         Self {
             size,
@@ -91,6 +103,13 @@ mod tests {
         assert_eq!(large.fitted, [960., 480.]);
         assert!(!large.can_pan(Transform { scale: IN, ..FIT }));
         assert_eq!(Viewport::new(large.size, [400, 800]).fitted, [320., 640.]);
+    }
+
+    #[test]
+    fn a_diagram_fills_the_window_inside_its_padding() {
+        let view = Viewport::filling([1648., 1248.], [400., 200.], 24.);
+        assert_eq!(view.fitted, [1600., 800.]);
+        assert_eq!(view.rect(FIT), [24., 224., 1600., 800.]);
     }
 
     #[test]

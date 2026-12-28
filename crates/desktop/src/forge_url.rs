@@ -178,6 +178,15 @@ pub(crate) fn references(checkout: &Remote<'_>) -> Option<References> {
 }
 
 impl References {
+    /// Whether `text` refers to `url` by its number.
+    pub(crate) fn names(&self, text: &str, url: &str) -> bool {
+        let mut found = text.match_indices(['#', '!']);
+        found.any(|(at, mark)| {
+            self.link(text, at, mark)
+                .is_some_and(|(_, named)| named == url)
+        })
+    }
+
     pub(crate) fn links(&self, run: &str) -> Vec<TextLink> {
         let found = run.match_indices(['#', '!']);
         found

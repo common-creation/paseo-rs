@@ -1644,6 +1644,7 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
     let menu_home = link_home.clone();
     let (link_commands, menu_commands) = (commands.clone(), commands.clone());
     let help_commands = commands.clone();
+    let web_help = file_links::WebLinkHelp::new(&body, references.clone());
     let command = |hints: &Option<crate::completion::Hints>, target: &str| {
         let command = hints.as_ref()?.command(target);
         command.map(str::to_owned)
@@ -1686,6 +1687,10 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
                 link_help_cwd.as_deref().and_then(std::path::Path::to_str),
                 target,
             )
+            .or_else(|| web_help.of(target))
+        })
+        .image_frame(|el, frame| {
+            el.image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
         })
         .code_link(t.accent_bright, move |code| {
             let command = commands.as_ref().and_then(|hints| hints.code_target(code));

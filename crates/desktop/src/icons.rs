@@ -740,6 +740,12 @@ pub static CODE: Icon = lucide(
     r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></g>"#,
 );
 
+/// Lucide `maximize-2`.
+pub static MAXIMIZE_2: Icon = lucide(
+    "lucide-maximize-2",
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/></g>"#,
+);
+
 /// Lucide `hammer`.
 pub static HAMMER: Icon = lucide(
     "lucide-hammer",
@@ -942,6 +948,7 @@ mod tests {
             ("eyeoff", &EYE_OFF),
             ("trash2", &TRASH_2),
             ("code", &CODE),
+            ("maximize2", &MAXIMIZE_2),
             ("hammer", &HAMMER),
             ("flaskconical", &FLASK_CONICAL),
             ("testtube", &TEST_TUBE),

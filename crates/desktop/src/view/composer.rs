@@ -956,30 +956,44 @@ pub(super) fn lightbox(
     layer: &mut Vec<El>,
 ) {
     use composer::Lightbox;
+    let transform = source.transform();
+    let zoomable = |view: zoom::Viewport, content: El| {
+        let [x, y, w, h] = view.rect(transform);
+        el().size(width, height)
+            .hover_group()
+            .clip_rounded(0.0)
+            .child(
+                lightbox_canvas(view, transform)
+                    .size(width, height)
+                    .child(content.size(w, h).pin(Some(x), Some(y), None, None)),
+            )
+            .child(lightbox_toolbar(view, transform, lang, t).group_opacity(0.0, 1.0))
+    };
+    let diagram = matches!(source, Lightbox::Diagram(..));
     let content = match source {
         Lightbox::Ready(image) | Lightbox::Zoomed(image, _) => match image.size() {
-            Some(size) => {
-                let view = zoom::Viewport::new([width, height], size);
-                let transform = source.transform();
-                let [x, y, w, h] = view.rect(transform);
-                let pixels = el()
-                    .size(w, h)
-                    .pin(Some(x), Some(y), None, None)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill);
-                el().size(width, height)
-                    .hover_group()
-                    .clip_rounded(0.0)
-                    .child(
-                        lightbox_canvas(view, transform)
-                            .size(width, height)
-                            .child(pixels),
-                    )
-                    .child(lightbox_toolbar(view, transform, lang, t).group_opacity(0.0, 1.0))
-            }
+            Some(size) => zoomable(
+                zoom::Viewport::new([width, height], size),
+                el().pixels_fit(image.pixels(), SurfaceFit::Fill),
+            ),
             None => icon(&icons::IMAGE, 32.0)
                 .color(Color::WHITE)
                 .label(tr(lang, "画像を読み込めません")),
         },
+        Lightbox::Diagram(diagram) => {
+            let style = theme::markdown_style(t, &theme::kit(t.dark));
+            let room = (width - 2.0 * DIAGRAM_PADDING).max(1.0);
+            match rune_kit::mermaid::drawing(&diagram.borrow().source, &style, room) {
+                Some(drawing) => {
+                    let [w, h] = drawing.size;
+                    let view = zoom::Viewport::filling([width, height], [w, h], DIAGRAM_PADDING);
+                    let scale = view.rect(transform)[2] / w.max(1.0);
+                    let drawn = drawing.el.absolute(0.0, 0.0).size(w, h);
+                    zoomable(view, el().child(drawn.origin(0.0, 0.0).scale(scale)))
+                }
+                None => el(),
+            }
+        }
         _ => icon(&icons::LOADER_CIRCLE, 32.0)
             .color(Color::WHITE)
             .key("lightbox-spinner")
@@ -989,10 +1003,17 @@ pub(super) fn lightbox(
                     .fps(30.0),
             ),
     };
+    let (label, close_label, scrim) = if diagram {
+        let scrim = el().fill(t.surface0);
+        (tr(lang, "図"), tr(lang, "閉じる"), scrim)
+    } else {
+        let scrim = el().fill(Color::BLACK).opacity(0.8);
+        (tr(lang, "画像プレビュー"), tr(lang, "画像を閉じる"), scrim)
+    };
     let close = super::icon_button(
         "lightbox-close",
         &icons::X,
-        tr(lang, "画像を閉じる"),
+        close_label,
         36.0,
         20.0,
         t.foreground,
@@ -1004,8 +1025,8 @@ pub(super) fn lightbox(
     .on_press(composer::close_lightbox);
     rune_kit::headless::Dialog::new("attachment-lightbox")
         .open(true)
-        .label(tr(lang, "画像プレビュー"))
-        .scrim(el().fill(Color::BLACK).opacity(0.8))
+        .label(label)
+        .scrim(scrim)
         .content(
             col()
                 .min_w(52.0)
@@ -1019,6 +1040,9 @@ pub(super) fn lightbox(
 }
 
 use super::zoom_geometry as zoom;
+
+/// Upstream `VIEWER_FIT`: the points a diagram keeps from the window's edges.
+const DIAGRAM_PADDING: f32 = 24.0;
 
 fn update_zoom(state: &mut State, update: impl FnOnce(zoom::Transform) -> zoom::Transform) {
     if let Some(source) = &mut state.compose.lightbox {
@@ -1099,7 +1123,7 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     let zoom_in = button(
         "lightbox-in",
         &icons::PLUS,
-        "+",
+        tr(lang, "拡大"),
         transform.scale < zoom::MAX,
     )
     .on_press(move |state: &mut State| {
@@ -1108,7 +1132,7 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     let zoom_out = super::action_button(
         "lightbox-out",
         "−",
-        "−",
+        tr(lang, "縮小"),
         above_fit,
         t.surface2,
         t.foreground,
@@ -1119,7 +1143,7 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     let reset = button(
         "lightbox-fit",
         &icons::SQUARE,
-        tr(lang, "リセット"),
+        tr(lang, "表示をリセット"),
         above_fit,
     )
     .on_press(|state: &mut State| update_zoom(state, |_| zoom::FIT));
@@ -1392,6 +1416,8 @@ fn text_surface(
     let paste_owner = owner.clone();
     let input = TextArea::new(&editor)
         .plain()
+        // The system checks spelling, which scenes and their images leave out.
+        .spellcheck(state.live_mode)
         .auto_grow(min_rows, max_rows)
         .scroll_bar_styled(super::scroll_bar_style(t))
         .width(None)

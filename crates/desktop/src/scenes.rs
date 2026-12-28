@@ -1902,6 +1902,15 @@ fn timeline_lightbox(state: &mut State) {
     )));
 }
 
+/// A reply's Mermaid diagram over the whole window.
+fn timeline_diagram(state: &mut State) {
+    *state = State::default();
+    let source =
+        "flowchart LR\n  A[Client] --> B{Daemon}\n  B --> C[Agent]\n  B --> D[Terminal]".to_owned();
+    let diagram = composer::Diagram::shared(source);
+    state.compose.lightbox = Some(composer::Lightbox::Diagram(diagram));
+}
+
 fn timeline_image(state: &mut State) {
     default_scene(state);
     let landscape = sunset();
@@ -2525,6 +2534,7 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("session-streaming", session_streaming_scene),
     ("timeline-lightbox", timeline_lightbox),
+    ("timeline-diagram", timeline_diagram),
     ("timeline-image", timeline_image),
     ("timeline-history-error", history_error_scene),
     ("timeline-initial-loading", history_loading_scene),

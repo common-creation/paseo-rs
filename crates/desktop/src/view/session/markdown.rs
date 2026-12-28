@@ -1,9 +1,12 @@
 use super::*;
+use crate::composer::{Diagram, Lightbox};
 use std::cell::RefCell;
 
 #[derive(Default)]
 struct Controls {
     source: Option<(u64, usize)>,
+    /// The diagram last opened over the window, while its viewer holds the source.
+    fullscreen: Option<(u64, usize, std::rc::Weak<RefCell<Diagram>>)>,
     math: rune_kit::math::Client,
 }
 
@@ -27,6 +30,27 @@ pub(super) fn version(state: &State, reply: u64) -> (Option<u64>, Option<usize>)
                 .map(|(_, index)| index),
         )
     })
+}
+
+/// Gives the open viewer of a diagram the lines its reply has streamed since, as upstream's
+/// follows the inline one. Lines that do not draw yet leave the last drawing, and a drawing of
+/// another size starts fitted to the window again.
+fn follow_fullscreen(diagram: (u64, usize), source: &str, t: &Theme) {
+    let open = CONTROLS.with_borrow(|ui| {
+        let (reply, index, open) = ui.fullscreen.as_ref()?;
+        open.upgrade().filter(|_| (*reply, *index) == diagram)
+    });
+    let Some(open) = open.filter(|open| open.borrow().source != source) else {
+        return;
+    };
+    let style = theme::markdown_style(t, &theme::kit(t.dark));
+    let size = |source: &str| Some(rune_kit::mermaid::drawing(source, &style, 4096.0)?.size);
+    let mut open = open.borrow_mut();
+    let Some(now) = size(source) else { return };
+    if size(&open.source) != Some(now) {
+        open.transform = crate::view::zoom_geometry::FIT;
+    }
+    open.source = source.to_owned();
 }
 
 pub(super) fn frames(
@@ -101,6 +125,26 @@ pub(super) fn frames(
         } else {
             card
         };
+        follow_fullscreen((reply, index), frame.source, &t);
+        let source = frame.source.to_owned();
+        let fullscreen = (!showing).then(|| {
+            crate::view::icon_button(
+                format!("diagram-fullscreen-{reply}-{index}"),
+                &icons::MAXIMIZE_2,
+                tr(lang, "全画面表示"),
+                24.0,
+                metrics::ICON_SM,
+                t.foreground_muted,
+                &t,
+            )
+            .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                let diagram = Diagram::shared(source.clone());
+                CONTROLS.with_borrow_mut(|ui| {
+                    ui.fullscreen = Some((reply, index, std::rc::Rc::downgrade(&diagram)));
+                });
+                state.compose.lightbox = Some(Lightbox::Diagram(diagram));
+            })
+        });
         col()
             .key(format!("diagram-{reply}-{index}"))
             .w_full()
@@ -108,22 +152,28 @@ pub(super) fn frames(
             .radius(8.0)
             .padding(12.0)
             .child(
-                row().w_full().justify_end().child(
-                    el().key(format!("diagram-toggle-{reply}-{index}"))
-                        .role("button")
-                        .label(label)
-                        .focusable(true)
-                        .px(6.0)
-                        .py(3.0)
-                        .radius(4.0)
-                        .hover_fill(t.interaction_highlight)
-                        .on_press_tx(move |_: &mut State, _: &mut Tx| {
-                            CONTROLS.with_borrow_mut(|ui| {
-                                ui.source = (!showing).then_some((reply, index))
-                            });
-                        })
-                        .child(text(label).font(type_scale::meta()).color(t.accent_bright)),
-                ),
+                row()
+                    .w_full()
+                    .justify_end()
+                    .center_y()
+                    .gap(4.0)
+                    .child(
+                        el().key(format!("diagram-toggle-{reply}-{index}"))
+                            .role("button")
+                            .label(label)
+                            .focusable(true)
+                            .px(6.0)
+                            .py(3.0)
+                            .radius(4.0)
+                            .hover_fill(t.interaction_highlight)
+                            .on_press_tx(move |_: &mut State, _: &mut Tx| {
+                                CONTROLS.with_borrow_mut(|ui| {
+                                    ui.source = (!showing).then_some((reply, index))
+                                });
+                            })
+                            .child(text(label).font(type_scale::meta()).color(t.accent_bright)),
+                    )
+                    .children(fullscreen),
             )
             .child(
                 col()
