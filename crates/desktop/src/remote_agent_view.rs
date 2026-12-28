@@ -1696,17 +1696,6 @@ mod tests {
 
         state.open_remote_agent("remote", "agent-review");
         let _ = received.try_iter().count();
-        crate::sidebar_actions::open_history(&mut state);
-        assert_eq!(state.page, crate::state::Page::History);
-        assert!(state.remote_agent.is_none());
-        assert!(
-            received
-                .try_iter()
-                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent { .. }))
-        );
-
-        state.open_remote_agent("remote", "agent-review");
-        let _ = received.try_iter().count();
         state.open_schedules();
         assert_eq!(state.page, crate::state::Page::Schedules);
         assert!(state.remote_agent.is_none());

@@ -1,4 +1,4 @@
-//! What the sidebar, the header's split buttons, the 履歴 page and the 検索 overlay do. Live mode
+//! What the sidebar, the header's split buttons, and the 検索 overlay do. Live mode
 //! sends bridge commands and never mutates daemon-owned data optimistically; mock mode records
 //! the intent in `outgoing_actions` and applies it to the deterministic state.
 
@@ -9,11 +9,10 @@ use crate::i18n::{Lang, tr, trf};
 use crate::preferences::ServiceUrlBehavior;
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
-    AgentStatus, BranchStep, BranchSwitch, GitAction, GitActionState, GitActionStatus, GitRequest,
-    GitSummary, HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page,
-    PendingHostFile, PendingHostWorkspace, RowMenu, SettingsSection, ShellMenu, State,
-    VisibleError, Workspace, open_new_agent_tab, open_settings, select_agent,
-    select_settings_section, select_workspace,
+    BranchStep, BranchSwitch, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary,
+    HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page, PendingHostFile,
+    PendingHostWorkspace, RowMenu, SettingsSection, ShellMenu, State, VisibleError, Workspace,
+    open_new_agent_tab, open_settings, select_agent, select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
 
@@ -478,31 +477,6 @@ pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
     });
 }
 
-pub(crate) fn open_history(state: &mut State) {
-    state.row_menu = None;
-    state.open_menu = None;
-    state.history_controls.reopening = None;
-    state.page = Page::History;
-    // The workspace view is hidden, so its remote subscription must stop too (#584).
-    state.close_remote_agent();
-    state.history_controls.due = None;
-    state.history_controls.next = None;
-    state.history = HistoryState::Loading;
-    request_history(state);
-}
-
-pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
-    // Invalidate even before the debounced request goes out.
-    state.history_controls.request = None;
-    state.history_controls.recovery.list = None;
-    state.history_controls.recovery.rows.clear();
-    state.history_controls.next = None;
-    state.history = HistoryState::Loading;
-    let delay = std::time::Duration::from_millis(200);
-    state.history_controls.due = Some(std::time::Instant::now() + delay);
-    tx.wake_after(delay);
-}
-
 pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
     if state.sidebar_archive_background != state.sidebar_layout.show_background {
         request_sidebar_archives(state);
@@ -511,6 +485,7 @@ pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
         | crate::view::add_project::poll(state, tx)
         | state.poll_onboarding(tx)
         | poll_recovery(state)
+        | crate::command_center::archived::poll_head(state)
         | poll_history_requests(state, tx)
 }
 
@@ -534,44 +509,11 @@ fn poll_history_requests(state: &mut State, tx: &mut Tx) -> bool {
             tx.wake_after(remaining);
         }
     }
-    let Some(due) = state.history_controls.due else {
-        return expired;
-    };
-    let delay = due.saturating_duration_since(std::time::Instant::now());
-    if !delay.is_zero() {
-        tx.wake_after(delay);
-        return expired;
-    }
-    state.history_controls.due = None;
-    if state.page != Page::History {
-        return expired;
-    }
-    request_history(state);
-    true
-}
-
-pub(crate) fn load_more(state: &mut State) {
-    if state.history_controls.next.is_some() && state.history_controls.request.is_none() {
-        request_history(state);
-    }
+    expired
 }
 
 pub(crate) fn archives_supported(state: &State) -> bool {
     state.host_supports("workspaceRecovery") && state.host_supports("workspaceArchiveList")
-}
-
-pub(crate) fn recoverable_entry<'a>(state: &State, entry: &'a HistoryEntry) -> Option<&'a str> {
-    let id = entry.workspace_id.as_deref()?;
-    (state.host_supports("workspaceRecovery")
-        && !state.workspaces.iter().any(|ws| ws.id == id)
-        && ((entry.archived && entry.has_workspace_placement)
-            || state
-                .history_controls
-                .recovery
-                .rows
-                .iter()
-                .any(|ws| ws.workspace_id == id)))
-    .then_some(id)
 }
 
 // ServerInfo arrives immediately before Connected on every handshake. Queue the
@@ -591,26 +533,6 @@ pub(crate) fn request_sidebar_archives(state: &mut State) {
     ) {
         state.sidebar_archive_background = state.sidebar_layout.show_background;
         state.sidebar_archive_request = Some(rx);
-    }
-}
-
-pub(crate) fn request_archives(state: &mut State) {
-    if state.page != Page::History || !state.live_mode || !archives_supported(state) {
-        return;
-    }
-    let query = state.history_controls.query.text.trim();
-    let (reply, rx) = crate::bridge::ProjectReply::channel();
-    if state.is_connected()
-        && send(
-            state,
-            BridgeCommand::ListArchivedWorkspaces {
-                query: (!query.is_empty()).then(|| query.to_owned()),
-                include_background: None,
-                reply,
-            },
-        )
-    {
-        state.history_controls.recovery.list = Some(rx);
     }
 }
 
@@ -666,22 +588,7 @@ fn poll_recovery(state: &mut State) -> bool {
                     .cmp(&sidebar_model::iso_millis(&a.archived_at))
                     .then_with(|| a.workspace_id.cmp(&b.workspace_id))
             });
-            rows.truncate(3);
             state.sidebar_archived = rows;
-        }
-        changed = true;
-    }
-    if let Some(result) = state
-        .history_controls
-        .recovery
-        .list
-        .as_ref()
-        .and_then(|rx| received(lang, rx))
-    {
-        state.history_controls.recovery.list = None;
-        match result {
-            Ok(rows) => state.history_controls.recovery.rows = rows,
-            Err(message) => crate::sidebar_archive::toast(state, message),
         }
         changed = true;
     }
@@ -693,15 +600,8 @@ fn poll_recovery(state: &mut State) -> bool {
         match result {
             Ok(()) => {
                 crate::sidebar_archive::release_for_history(state, &id);
-                state
-                    .history_controls
-                    .recovery
-                    .rows
-                    .retain(|ws| ws.workspace_id != id);
                 state.sidebar_archived.retain(|ws| ws.workspace_id != id);
                 request_sidebar_archives(state);
-                state.history_controls.recovery.awaiting_directory = Some(id);
-                request_archives(state);
             }
             Err(message) if message == "ワークスペースを復元できませんでした" => {
                 crate::sidebar_archive::toast(
@@ -713,72 +613,7 @@ fn poll_recovery(state: &mut State) -> bool {
         }
         changed = true;
     }
-    if let Some(id) = &state.history_controls.recovery.awaiting_directory
-        && state
-            .workspaces
-            .iter()
-            .any(|ws| &ws.id == id && ws.archiving_at.is_none())
-    {
-        let id = id.clone();
-        state.history_controls.recovery.awaiting_directory = None;
-        if state.page == Page::History {
-            state.page = Page::Workspace;
-            select_workspace(state, &id);
-        }
-        changed = true;
-    }
     changed
-}
-
-#[test]
-fn history_recovery_availability() {
-    let mut state = State::default();
-    let mut entry = mock_history(&state)
-        .into_iter()
-        .find(|e| e.archived)
-        .unwrap();
-    entry.workspace_id = Some("old".into());
-    entry.has_workspace_placement = true;
-    assert_eq!(recoverable_entry(&state, &entry), None);
-    state.server_info = Some(crate::state::ServerInfoView {
-        features: ["workspaceRecovery".into()].into(),
-        ..Default::default()
-    });
-    assert!(!archives_supported(&state));
-    assert_eq!(recoverable_entry(&state, &entry), Some("old"));
-    entry.archived = false;
-    assert_eq!(recoverable_entry(&state, &entry), None);
-    entry.archived = true;
-    entry.workspace_id = Some(state.workspaces[0].id.clone());
-    assert_eq!(recoverable_entry(&state, &entry), None);
-}
-
-fn request_history(state: &mut State) {
-    if state.history_controls.next.is_none() {
-        request_archives(state);
-    }
-    let controls = &state.history_controls;
-    let search = controls.query.text.trim();
-    if !state.live_mode {
-        let mut entries = mock_history(state);
-        let needle = search.to_lowercase();
-        entries.retain(|e| e.title.to_lowercase().contains(&needle));
-        state
-            .outgoing_actions
-            .push(MockOutgoingAction::HistoryRequested);
-        state.history = HistoryState::Loaded(entries);
-        return;
-    }
-    let payload = crate::bridge::HistoryQuery::new(search, controls.next.clone(), None);
-    let id = payload.request_id.clone();
-    state.history_controls.request = Some(id.clone());
-    if !state.is_connected() || !send(state, BridgeCommand::FetchHistoryPage(payload)) {
-        history_failed(
-            state,
-            &id,
-            tr(state.settings.lang(), "デーモンに接続されていません").into(),
-        );
-    }
 }
 
 impl State {
@@ -820,56 +655,6 @@ pub(crate) fn archived_menu(state: &mut State, workspace: &str, open: bool) {
     }
 }
 
-fn mock_history(state: &State) -> Vec<HistoryEntry> {
-    let mut entries: Vec<HistoryEntry> = state
-        .visible_workspaces()
-        .flat_map(|workspace| {
-            workspace
-                .agents
-                .iter()
-                .filter(|a| state.sidebar_layout.show_background || !a.background)
-                .map(move |agent| HistoryEntry {
-                    archive: None,
-                    has_workspace_placement: true,
-                    agent_id: agent.id.clone(),
-                    workspace_id: Some(workspace.id.clone()),
-                    title: agent.title.clone(),
-                    provider: agent.provider.clone(),
-                    status_label: history_status_label(state.settings.lang(), agent.status)
-                        .to_owned(),
-                    archived: false,
-                    cwd: workspace.path.clone(),
-                    updated: agent.activity_at.clone(),
-                })
-        })
-        .collect();
-    entries.push(HistoryEntry {
-        archive: None,
-        has_workspace_placement: false,
-        agent_id: "agent-archived".to_owned(),
-        workspace_id: None,
-        title: "Investigate bookmarks pagination".to_owned(),
-        provider: "Claude Code".to_owned(),
-        status_label: tr(state.settings.lang(), "クローズ").to_owned(),
-        archived: true,
-        cwd: "/workspaces/awayuki-desktop".to_owned(),
-        updated: "2026-12-01T08:00:00Z".to_owned(),
-    });
-    entries.sort_by(|left, right| {
-        sidebar_model::iso_millis(&right.updated).cmp(&sidebar_model::iso_millis(&left.updated))
-    });
-    entries
-}
-
-/// Upstream ja `agentList.status.*` for a desktop agent status.
-pub(crate) fn history_status_label(lang: Lang, status: AgentStatus) -> &'static str {
-    match status {
-        AgentStatus::Idle => tr(lang, "アイドル"),
-        AgentStatus::Streaming | AgentStatus::WaitingForPermission => tr(lang, "実行中"),
-        AgentStatus::Error => tr(lang, "エラー"),
-    }
-}
-
 /// `2026-12-12T05:07:57Z` → `2026-12-12 05:07`.
 pub(crate) fn display_timestamp(value: &str) -> String {
     match value.split_once('T') {
@@ -906,24 +691,6 @@ pub(crate) fn finish_history(
                 .take(5)
                 .collect(),
         );
-        return;
-    }
-    if controls.request.as_deref() != Some(id) {
-        return;
-    }
-    controls.request = None;
-    controls.next = next;
-    if !matches!(state.history, HistoryState::Loaded(_)) {
-        state.history = HistoryState::Loaded(Vec::new());
-    }
-    if let HistoryState::Loaded(rows) = &mut state.history {
-        let mut seen: std::collections::HashSet<_> =
-            rows.iter().map(|e| e.agent_id.clone()).collect();
-        rows.extend(
-            entries
-                .into_iter()
-                .filter(|e| seen.insert(e.agent_id.clone())),
-        );
     }
 }
 
@@ -941,16 +708,6 @@ pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
     if controls.archived_request.as_deref() == Some(id) {
         controls.archived_request = None;
         controls.archived = HistoryState::Failed(message);
-    } else if controls.request.as_deref() == Some(id) {
-        controls.request = None;
-        if controls.next.is_some() {
-            state.visible_error = Some(VisibleError {
-                title: tr(state.settings.lang(), "履歴を読み込めませんでした").into(),
-                message,
-            });
-        } else {
-            state.history = HistoryState::Failed(message);
-        }
     } else if let Some(open) = controls.reopening.as_mut().filter(|r| r.request_id == id) {
         // Upstream can publish the unarchive before rejecting refresh.
         if matches!(open.phase, HistoryPhase::Refreshing) && message.contains("lacks persistence") {
@@ -1011,29 +768,9 @@ fn history_workspace_missing(state: &mut State) {
     });
 }
 
-pub(crate) fn open_history_entry(state: &mut State, agent_id: &str, archived: bool) {
+pub(crate) fn reopen_agent(state: &mut State, agent_id: &str) {
     state.history_controls.reopening = None;
-    if !archived {
-        if !select_listed(state, agent_id) {
-            state.visible_error = Some(VisibleError {
-                title: tr(state.settings.lang(), "エージェントを開けませんでした").into(),
-                message: tr(
-                    state.settings.lang(),
-                    "このエージェントはサイドバーに表示されていないため開けません",
-                )
-                .into(),
-            });
-        }
-        return;
-    }
-    let entry = match &state.history {
-        HistoryState::Loaded(entries) if state.page == Page::History => {
-            entries.iter().find(|entry| entry.agent_id == agent_id)
-        }
-        _ => None,
-    };
-    let entry = entry.cloned();
-    restore_history_agent(state, agent_id, entry.as_ref());
+    restore_history_agent(state, agent_id, None);
 }
 
 pub(crate) fn restore_history_entry(state: &mut State, entry: &HistoryEntry) {

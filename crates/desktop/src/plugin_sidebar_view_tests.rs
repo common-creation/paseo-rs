@@ -192,7 +192,7 @@ fn a_view_is_told_the_workspace_on_screen() {
     );
     assert_eq!(state.sidebar_view_mount().agent_id, None);
     state.active_tab = agent;
-    state.page = Page::History;
+    state.page = Page::Schedules;
     let elsewhere = SidebarViewMount {
         selection: Some(BOARD.into()),
         ..Default::default()

@@ -952,7 +952,7 @@ mod tests {
     #[test]
     fn attention_heartbeat_tracks_tab_visibility_and_real_activity() {
         let (mut rt, rx) = live();
-        rt.state.page = Page::History;
+        rt.state.page = Page::Schedules;
         rt.update(poll);
         assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
         rt.state.page = Page::Workspace;
@@ -1856,7 +1856,7 @@ mod tests {
         assert!(!refreshed(&mut rt, &rx));
         // The remote view is only shown on the workspace page.
         rt.state.attention.visible = true;
-        rt.state.page = Page::History;
+        rt.state.page = Page::Schedules;
         rt.state.attention.next = Some(Instant::now());
         assert!(!refreshed(&mut rt, &rx));
         // A read already in flight is not repeated.
@@ -2205,7 +2205,7 @@ mod tests {
             ..Default::default()
         });
         state.directory_loaded = true;
-        state.page = Page::History;
+        state.page = Page::Schedules;
         let mut rt = rune::Runtime::new(
             state,
             crate::view,
@@ -2250,7 +2250,7 @@ mod tests {
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
-        rt.state.page = Page::History;
+        rt.state.page = Page::Schedules;
         rt.state.directory_loaded = false;
         clicked_pairs(&pairs);
         rt.update(|state, tx| {

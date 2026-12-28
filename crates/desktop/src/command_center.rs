@@ -42,6 +42,9 @@ pub struct CommandCenter {
     // Only the view updates this snapshot. Keyboard navigation can recompute results before paint.
     rendered_workspaces: std::cell::RefCell<std::collections::HashMap<String, Option<String>>>,
     rendered_archives: std::cell::RefCell<std::collections::HashMap<String, Box<HistoryEntry>>>,
+    /// The latest archived workspaces while nothing is typed. Held, so that one archived later
+    /// does not move the rows below.
+    recent_archives: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub following_first: bool,
 }
 
@@ -57,6 +60,7 @@ impl Default for CommandCenter {
             active_key: Default::default(),
             rendered_workspaces: Default::default(),
             rendered_archives: Default::default(),
+            recent_archives: Default::default(),
             following_first: true,
         }
     }
@@ -70,10 +74,13 @@ pub(crate) fn toggle_command_center(state: &mut State) {
     }
     state.row_menu = None;
     state.open_menu = None;
-    state.command_center = Some(CommandCenter::default());
+    state.command_center = Some(CommandCenter {
+        recent_archives: archived::known(state),
+        ..Default::default()
+    });
 }
 
-/// The footer's アーカイブ済み: opens the palette on its tab, or switches the open one to it.
+/// アーカイブ済み of the sidebar and ⌘Y: opens the palette on its tab, or switches the open one to it.
 pub(crate) fn open_archived(state: &mut State, tx: &mut Tx) {
     if state.command_center.is_none() {
         toggle_command_center(state);
@@ -90,9 +97,13 @@ pub(crate) fn close_command_center(state: &mut State) {
 
 /// The query changed: the first result is highlighted again.
 pub(crate) fn command_query_changed(state: &mut State, tx: &mut Tx) {
+    let known = archived::known(state);
     if let Some(center) = &mut state.command_center {
         center.following_first = true;
         *center.active_key.get_mut() = None;
+        if center.query.text.trim().is_empty() {
+            center.recent_archives = known;
+        }
         poll_command_history(state, tx);
     }
 }
@@ -139,13 +150,10 @@ impl CommandCenter {
         let mut archives = self.rendered_archives.borrow_mut();
         archives.clear();
         for result in results {
-            if let CommandResult::Archived {
-                workspace_id,
-                entry,
-                ..
-            } = result
+            if let CommandResult::ArchivedWorkspace(ws) = result
+                && let Some(entry) = &ws.agent
             {
-                archives.insert(workspace_id.clone(), entry.clone());
+                archives.insert(ws.id.clone(), entry.clone());
             } else if let CommandResult::Workspace {
                 workspace_id,
                 agent,
@@ -173,19 +181,14 @@ pub(crate) fn choose_active_command(state: &mut State, tx: &mut Tx) {
         .find(|result| result.key() == key)
     {
         // A later page may have replaced this workspace's representative before paint.
-        if let CommandResult::Archived {
-            workspace_id,
-            entry,
-            ..
-        } = &mut result
+        if let CommandResult::ArchivedWorkspace(ws) = &mut result
+            && let Some(entry) = &mut ws.agent
         {
-            let Some(rendered) = state.command_center.as_ref().and_then(|center| {
-                center
-                    .rendered_archives
-                    .borrow()
-                    .get(workspace_id.as_str())
-                    .cloned()
-            }) else {
+            let Some(rendered) = state
+                .command_center
+                .as_ref()
+                .and_then(|center| center.rendered_archives.borrow().get(&ws.id).cloned())
+            else {
                 return;
             };
             *entry = rendered;
@@ -678,16 +681,12 @@ pub(crate) enum CommandResult {
         subtitle: String,
         agent: Option<AgentMatch>,
     },
-    Archived {
-        workspace_id: String,
-        title: String,
-        subtitle: String,
-        entry: Box<HistoryEntry>,
-    },
     /// Rows of the アーカイブ済み tab.
     ArchivedAgent(Box<HistoryEntry>),
     ShowArchivedAgents,
     ArchivedWorkspace(archived::ArchivedWorkspace),
+    /// Below the latest archived workspaces: switches to the アーカイブ済み tab.
+    ShowArchived,
     Action(CommandAction),
 }
 
@@ -709,14 +708,12 @@ impl CommandResult {
             Self::Workspace { workspace_id, .. } => {
                 format!("command-center-workspace-{workspace_id}")
             }
-            Self::Archived { workspace_id, .. } => {
-                format!("command-center-archived-{workspace_id}")
-            }
             Self::ArchivedAgent(entry) => {
                 format!("command-center-archived-agent-{}", entry.agent_id)
             }
             Self::ShowArchivedAgents => "command-center-show-all-archived-agents".into(),
             Self::ArchivedWorkspace(ws) => format!("command-center-archived-{}", ws.id),
+            Self::ShowArchived => "command-center-show-all-archived".into(),
             Self::Action(action) => format!("command-center-action-{}", action.id),
         }
     }
@@ -749,6 +746,11 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         return;
     }
     match result {
+        CommandResult::ShowArchived => {
+            select_tab(state, CommandTab::Archived, tx);
+            tx.focus("command-center-query", false);
+            return;
+        }
         CommandResult::ShowArchivedAgents => {
             archived::expand(state);
             reveal_active_command(state, tx);
@@ -774,15 +776,14 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         CommandResult::Workspace { workspace_id, .. } => {
             sidebar_actions::open_workspace(state, workspace_id)
         }
-        CommandResult::Archived { entry, .. } => {
-            sidebar_actions::restore_history_entry(state, entry)
-        }
         CommandResult::ArchivedAgent(entry)
         | CommandResult::ArchivedWorkspace(archived::ArchivedWorkspace {
             agent: Some(entry),
             ..
         }) => crate::internal_link::open_archived(state, entry),
-        CommandResult::ShowArchivedAgents | CommandResult::ArchivedWorkspace(_) => unreachable!(),
+        CommandResult::ShowArchived
+        | CommandResult::ShowArchivedAgents
+        | CommandResult::ArchivedWorkspace(_) => unreachable!(),
         CommandResult::Action(action) => match &action.kind {
             ActionKind::Sublist(_) => unreachable!(),
             ActionKind::Plugin {
@@ -1032,8 +1033,12 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
                     .max()
             })
             .or_else(|| w.created_at.as_deref().and_then(iso_millis));
+        // Where this device last went leads, then the workspaces it has not opened.
+        let visits = state.workspace_visits();
+        let visit = visits.iter().position(|id| *id == w.id);
+        let visit = visit.unwrap_or(usize::MAX);
         rows.push((
-            (class, agent.is_some(), Reverse(activity)),
+            (class, agent.is_some(), visit, Reverse(activity)),
             CommandResult::Workspace {
                 workspace_id: w.id.clone(),
                 title: title.to_owned(),
@@ -1045,11 +1050,14 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
     rows.sort_by_key(|(rank, _)| *rank);
     let workspaces = rows.into_iter().map(|(_, row)| row);
     if recent {
-        return workspaces.take(3).chain(results).collect();
+        let archives = archived::recent(state, 2);
+        return workspaces.take(3).chain(archives).chain(results).collect();
     }
     results.extend(workspaces);
-    if !tokens.is_empty() {
-        results.extend(archived_results(state));
+    if tokens.is_empty() {
+        results.extend(archived::recent(state, 3));
+    } else {
+        results.extend(archived::from_history(state));
     }
     results
 }
@@ -1316,7 +1324,7 @@ impl CommandHistory {
                 continue;
             }
             // The bridge marks null workspaceName as detached. For palette restores
-            // the workspace ID suffices and archived_results uses the cwd basename.
+            // the workspace ID suffices and archived_entries uses the cwd basename.
             if archive.name.is_none() {
                 entry.has_workspace_placement = true;
             }
@@ -1332,20 +1340,6 @@ impl CommandHistory {
             .retain(|entry| seen.insert(entry.workspace_id.clone()));
         !self.archived_only && self.pages < MAX_PAGES && self.archived_rows < MAX_ROWS
     }
-}
-
-fn archived_results(state: &State) -> Vec<CommandResult> {
-    archived_entries(state)
-        .into_iter()
-        .map(
-            |(title, subtitle, workspace_id, entry)| CommandResult::Archived {
-                workspace_id,
-                title,
-                subtitle,
-                entry,
-            },
-        )
-        .collect()
 }
 
 /// (Title, subtitle, workspace ID, session) for each archived workspace the history found.

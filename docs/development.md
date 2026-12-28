@@ -116,7 +116,6 @@ The fake implements only the scripted cases the tests need. Running against a re
 - `settings-add-host`, `settings-add-host-direct` and `settings-add-host-link` (the steps of adding a host)
 - `settings-remote-daemon` and `settings-remote-plugins` (a selected remote host)
 - `provider-detail` (provider and model controls)
-- `history` (履歴 beside the sidebar)
 - `command-center` (the 検索 overlay, ⌘K)
 - `composer-attachments` (the composer with a typed prompt, an image thumbnail and an uploaded file)
 - `model-menu` (the composer's model selector open above it)

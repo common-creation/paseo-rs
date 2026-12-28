@@ -1536,8 +1536,7 @@ async fn bridge_history_reopens_an_archived_agent() {
     let pump = |rt: &mut Runtime<State>| {
         assert!(
             start.elapsed() < Duration::from_secs(15),
-            "{:?} {:?}",
-            rt.state.history,
+            "{:?}",
             rt.state.visible_error
         );
         rt.update(poll);

@@ -369,7 +369,7 @@ fn explorer_f12_page_visibility_releases_and_restores_changes() {
             })
         };
         let mut generation = subscribe().unwrap();
-        for page in [Page::History, Page::Schedules, Page::Settings] {
+        for page in [Page::Schedules, Page::Settings] {
             s.page = page;
             s.sync_explorer_page();
             assert!(rx.try_iter().any(|cmd| matches!(cmd,
@@ -1054,12 +1054,6 @@ fn plugin_visibility_follows_open_and_active_tab() {
     s.toggle_explorer();
     assert!(visible());
     s.open_schedules();
-    assert!(!visible());
-    s.page = crate::state::Page::Workspace;
-    s.sync_explorer_page();
-    assert!(visible());
-    crate::sidebar_actions::open_history(&mut s);
-    s.sync_explorer_page();
     assert!(!visible());
     s.page = crate::state::Page::Workspace;
     s.sync_explorer_page();

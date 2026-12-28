@@ -1449,56 +1449,20 @@ fn schedules_form(state: &mut State) {
     state.schedules_set_cadence_preset(crate::schedules::CadencePreset::Weekdays9);
 }
 
-/// 履歴 beside the sidebar, read from the mock agents.
-pub(crate) fn history_scene(state: &mut State) {
+/// The 検索 overlay (⌘K) over the default shell.
+pub(crate) fn command_center_scene(state: &mut State) {
     default_scene(state);
-    crate::sidebar_actions::open_history(state);
-    state.history_controls.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
-    state.history_controls.offset_minutes = 0;
-    state.history_controls.next = Some("more".into());
     state.server_info = Some(crate::state::ServerInfoView {
         features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
         ..Default::default()
     });
-    state
-        .history_controls
-        .recovery
-        .rows
-        .push(paseo_protocol::ArchivedWorkspacePayload {
-            workspace_id: "bookmarks".into(),
-            project_id: "awayuki".into(),
-            project_name: "awayuki-desktop".into(),
-            name: "fix/bookmarks".into(),
-            branch: paseo_protocol::RequiredNullable(Some("fix/bookmarks".into())),
-            archived_at: "2026-12-10T10:24:00Z".into(),
-            agents: vec![],
-        });
-    if let crate::state::HistoryState::Loaded(entries) = &mut state.history {
-        entries.sort_by_key(|entry| entry.archived);
-        let mut archived = entries.pop().expect("archived mock agent");
-        archived.workspace_id = Some("bookmarks".into());
-        archived.has_workspace_placement = true;
-        entries.truncate(3);
-        entries.push(archived);
-        for (entry, day) in entries.iter_mut().zip([15, 15, 14, 10]) {
-            entry.updated = format!("2026-12-{day}T09:00:00Z");
-        }
-    }
-}
-
-/// The 検索 overlay (⌘K) over the default shell.
-pub(crate) fn command_center_scene(state: &mut State) {
-    default_scene(state);
+    state.sidebar_archived = archived_workspaces();
     crate::sidebar_actions::toggle_command_center(state);
 }
 
 /// The palette's アーカイブ済み tab: more agents than its preview lists, then workspaces.
 fn command_center_archived(state: &mut State) {
     command_center_scene(state);
-    state.server_info = Some(crate::state::ServerInfoView {
-        features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
-        ..Default::default()
-    });
     let agents = [
         "ブックマーク同期の不具合を調査",
         "スクロール位置の復元を修正",
@@ -1522,24 +1486,8 @@ fn command_center_archived(state: &mut State) {
         updated: format!("2026-12-{}T09:30:00Z", 15 - index),
     })
     .collect();
-    let workspaces = [
-        ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
-        ("notifications", "paseo", "feat/notifications"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(
-        |(index, (id, project, name))| paseo_protocol::ArchivedWorkspacePayload {
-            workspace_id: id.into(),
-            project_id: project.into(),
-            project_name: project.into(),
-            name: name.into(),
-            branch: paseo_protocol::RequiredNullable(Some(name.into())),
-            archived_at: format!("2026-12-{}T10:24:00Z", 14 - index),
-            agents: vec![],
-        },
-    )
-    .collect();
+    let mut workspaces = archived_workspaces();
+    workspaces.truncate(2);
     let center = state.command_center.as_mut().unwrap();
     center.tab = crate::command_center::CommandTab::Archived;
     crate::command_center::archived::scene(state, agents, workspaces);
@@ -1894,13 +1842,8 @@ fn sidebar_label_create(state: &mut State) {
     crate::sidebar_labels::scene(state, "ws-paseo", true);
 }
 
-fn sidebar_archived(state: &mut State) {
-    default_scene(state);
-    // Leave enough space for the entire group in the snapshot viewport.
-    state
-        .workspaces
-        .retain(|ws| ws.id == state.selected_workspace);
-    state.sidebar_archived = [
+fn archived_workspaces() -> Vec<paseo_protocol::ArchivedWorkspacePayload> {
+    [
         ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
         ("notifications", "paseo", "feat/notifications"),
         ("keybindings", "dotfiles", "update-keybindings"),
@@ -1918,7 +1861,16 @@ fn sidebar_archived(state: &mut State) {
             agents: vec![],
         },
     )
-    .collect();
+    .collect()
+}
+
+fn sidebar_archived(state: &mut State) {
+    default_scene(state);
+    // Leave enough space for the entire group in the snapshot viewport.
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
+    state.sidebar_archived = archived_workspaces();
 }
 
 fn sidebar_selection(state: &mut State) {
@@ -2697,7 +2649,6 @@ pub(crate) static SCENES: SceneTable = &[
     ("provider-detail", provider_detail_scene),
     ("provider-account", provider_account_scene),
     ("settings-plugins", settings_plugins_scene),
-    ("history", history_scene),
     ("schedules-empty", schedules_empty),
     ("schedules-list", schedules_list),
     ("schedules-mixed", schedules_mixed),

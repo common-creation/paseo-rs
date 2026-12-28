@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 112] = [
+const SCENES: [&str; 111] = [
     "default",
     "external-link-prompt",
     "split-panes",
@@ -88,7 +88,6 @@ const SCENES: [&str; 112] = [
     "provider-detail",
     "provider-account",
     "settings-plugins",
-    "history",
     "schedules-empty",
     "schedules-list",
     "schedules-mixed",
@@ -547,13 +546,6 @@ fn remote_host_snapshots() {
     }
 }
 
-#[test]
-fn history_snapshots() {
-    if crate::isolated::in_child("headless_snapshots::history_snapshots", |_, _| {}) {
-        check_snapshots("history");
-    }
-}
-
 mod timeline_image {
     #[test]
     fn snapshot() {
@@ -614,7 +606,6 @@ fn check_snapshots(group: &str) {
                 "new-workspace-form"
                 | "new-workspace-form-plugin-items"
                 | "new-workspace-form-ref-picker" => "new-workspace",
-                "history" => "history",
                 "timeline-image" => "timeline-image",
                 "settings-devices"
                 | "settings-devices-access"

@@ -1086,14 +1086,12 @@ struct PeerSender {
 }
 
 fn archived_peer<'a>(state: &'a State, id: &str) -> Option<&'a crate::state::HistoryEntry> {
-    [&state.history_controls.archived, &state.history]
-        .into_iter()
-        .find_map(|history| match history {
-            crate::state::HistoryState::Loaded(rows) => {
-                rows.iter().find(|row| row.archived && row.agent_id == id)
-            }
-            _ => None,
-        })
+    match &state.history_controls.archived {
+        crate::state::HistoryState::Loaded(rows) => {
+            rows.iter().find(|row| row.archived && row.agent_id == id)
+        }
+        _ => None,
+    }
 }
 
 /// An agent that is not in the lists, once its host answered.

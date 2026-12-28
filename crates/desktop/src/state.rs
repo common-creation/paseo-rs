@@ -347,8 +347,6 @@ pub struct PluginScreenRoute {
 pub enum Page {
     #[default]
     Workspace,
-    /// 履歴: the agent history list beside the sidebar (upstream's `/sessions` route).
-    History,
     Schedules,
     PluginScreen(PluginScreenRoute),
     Settings,
@@ -865,7 +863,7 @@ pub(crate) enum PeerLookup {
     Resolved(Option<Box<HistoryEntry>>),
 }
 
-/// One row of the 履歴 list: an agent, archived or not.
+/// An agent of the session history, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     /// Placement and archive time for grouping command-center search hits.
@@ -884,7 +882,7 @@ pub struct HistoryEntry {
     pub updated: String,
 }
 
-/// Loading state of the 履歴 list.
+/// Loading state of a list read from the session history.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum HistoryState {
     #[default]
@@ -898,10 +896,7 @@ pub(crate) type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceRecovery {
-    pub rows: Vec<paseo_protocol::ArchivedWorkspacePayload>,
-    pub list: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
     pub restoring: Option<(String, HistoryReply<()>)>,
-    pub awaiting_directory: Option<String>,
 }
 
 #[derive(Default)]
@@ -1003,11 +998,6 @@ pub(crate) struct HistoryControls {
     pub recovery: WorkspaceRecovery,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
-    pub query: TextEdit,
-    pub due: Option<std::time::Instant>,
-    pub request: Option<String>,
-    pub next: Option<String>,
-    pub offset_minutes: i64,
     pub archived_workspace: Option<String>,
     pub archived_request: Option<String>,
     pub archived: HistoryState,
@@ -1939,7 +1929,6 @@ pub enum MockOutgoingAction {
         /// The file whose tab is shown and the line it was opened at.
         file: Option<(String, Option<u64>)>,
     },
-    HistoryRequested,
     /// A file path link in a reply, which the live app opens in the preferred editor.
     OpenFileRequested {
         editor_id: Option<String>,
@@ -2794,8 +2783,6 @@ pub struct State {
     pub(crate) xcode_available: bool,
     /// The editor the open-in-editor primary half opens.
     pub preferred_editor: Option<String>,
-    /// The 履歴 page's list.
-    pub history: HistoryState,
     pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), PeerLookup>>,
     pub(crate) avatars: std::cell::RefCell<crate::accounts::Avatars>,
     /// The accounts of the displayed host and of the host of the remote agent, by host.
@@ -2826,7 +2813,10 @@ pub struct State {
     /// The refreshes asked for while a remote read was in flight, by `(server_id, agent_id)`,
     /// each run once when it ends (#528).
     remote_agent_refreshes: BTreeSet<(String, String)>,
+    /// The host's archived workspaces, latest first. The sidebar previews them and 検索 lists
+    /// them before its own request is answered.
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub(crate) archived_agents: crate::command_center::archived::AgentHead,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
         Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
@@ -3312,7 +3302,6 @@ impl Default for State {
             xcode_probe: None,
             xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
-            history: HistoryState::NotLoaded,
             peer_senders: Default::default(),
             avatars: Default::default(),
             accounts: BTreeMap::new(),
@@ -3333,6 +3322,7 @@ impl Default for State {
             next_remote_request: 0,
             remote_agent_refreshes: BTreeSet::new(),
             sidebar_archived: Vec::new(),
+            archived_agents: Default::default(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
             command_center: None,
@@ -3476,7 +3466,6 @@ impl State {
         self.agent_usage.clear();
         self.git_actions.clear();
         self.branch_switch = None;
-        self.history = HistoryState::NotLoaded;
         self.timeline_pages.clear();
         self.find = Default::default();
         self.history_controls = Default::default();
@@ -3523,8 +3512,6 @@ impl State {
                 ),
             });
         }
-        self.history_controls.request = None;
-        self.history_controls.due = None;
         self.history_controls.recovery = Default::default();
         self.sidebar_archived.clear();
         self.sidebar_archive_request = None;
@@ -3535,13 +3522,6 @@ impl State {
                 title: tr(self.settings.lang(), "エージェントを開けませんでした").into(),
                 message: reason.to_owned(),
             });
-        }
-        if matches!(self.history, HistoryState::Loading) {
-            self.history = HistoryState::Failed(trf(
-                self.settings.lang(),
-                "デーモンとの接続が切れました: {0}",
-                &[reason],
-            ));
         }
         if let Some((workspace_id, _)) = &self.base_pending {
             let workspace_id = workspace_id.clone();
@@ -3804,10 +3784,10 @@ impl State {
                 !self.plugins_listed
                     || !self.plugin_list_failed
                         && self.plugins.iter().any(|listed| {
-                        listed.id == plugin
-                            && listed.enabled
-                            && listed.status == PluginStatus::Running
-                    })
+                            listed.id == plugin
+                                && listed.enabled
+                                && listed.status == PluginStatus::Running
+                        })
             }
         }
     }
@@ -3844,7 +3824,9 @@ impl State {
                 return PluginPlaceholder::Offline;
             }
             // Until then nobody is asked about the plugin either.
-            if !server.map_or(self.plugins_listed, |server| self.host_plugins.listed(server)) {
+            if !server.map_or(self.plugins_listed, |server| {
+                self.host_plugins.listed(server)
+            }) {
                 return PluginPlaceholder::Loading;
             }
         }
@@ -4218,7 +4200,11 @@ impl State {
         let of_hosts: BTreeMap<_, _> = self
             .host_plugins
             .hosts()
-            .chain(self.held_plugins.iter().filter_map(|id| split_host_plugin(id).1))
+            .chain(
+                self.held_plugins
+                    .iter()
+                    .filter_map(|id| split_host_plugin(id).1),
+            )
             .map(|id| (id.to_owned(), self.prefs.approved_plugin_ids(id)))
             .collect();
         let allowed = |id: &String| {
@@ -6281,7 +6267,6 @@ impl State {
             .map(|ws| &ws.id)
             .collect::<BTreeSet<_>>();
         self.layout.dirty = true;
-        self.layout.visits.retain(|id| workspace_ids.contains(id));
         let form = self.standalone_form();
         self.workspace_tabs
             .retain(|id, _| workspace_ids.contains(id) || (form && id.is_empty()));
@@ -6541,11 +6526,7 @@ impl State {
             return MOCK_COUNTER_PANEL_TITLE.to_owned();
         }
         if self.plugin_approval(plugin_id) == Some(false) {
-            return tr(
-                self.settings.lang(),
-                "このデバイスでブロックされています",
-            )
-            .to_owned();
+            return tr(self.settings.lang(), "このデバイスでブロックされています").to_owned();
         }
         self.plugin_panel(plugin_id, panel_id, agent_id, "workspace")
             .map(PluginWorkspacePanelSnapshot::tab_title)
@@ -8809,7 +8790,6 @@ fn reset_displayed_host(state: &mut State) {
     state.expanded_groups.clear();
     state.sidebar_archived.clear();
     state.sidebar_archive_request = None;
-    state.history = HistoryState::NotLoaded;
     state.timeline_pages.clear();
     state.usage_reports.clear();
     state.usage_error = None;

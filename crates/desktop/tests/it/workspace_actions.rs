@@ -724,12 +724,7 @@ async fn history_recovers_an_agentless_worktree_without_undo() {
             if ready(rt) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "{:?} {:?}",
-                rt.state.history,
-                rt.state.visible_error
-            );
+            assert!(Instant::now() < deadline, "{:?}", rt.state.visible_error);
             std::thread::sleep(Duration::from_millis(10));
         }
     };

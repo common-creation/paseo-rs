@@ -2164,7 +2164,7 @@ mod host_tests {
         state.bridge_events = Some(incoming);
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         let send = |rt: &mut Runtime<State>, event: BridgeEvent| {
-            rt.state.page = Page::History;
+            rt.state.page = Page::Schedules;
             events.send(event).unwrap();
             rt.update(|state, tx| {
                 poll(state, 0.0, tx);
@@ -2220,7 +2220,7 @@ mod host_tests {
 
         send(&mut rt, open_agent(&host, "missing"));
         assert!(rt.state.pending_agent_link.is_none());
-        assert_eq!(rt.state.page, Page::History);
+        assert_eq!(rt.state.page, Page::Schedules);
         assert_eq!(rt.state.selected_workspace, original);
         let archived = crate::state::HistoryEntry {
             archive: None,
@@ -2234,7 +2234,7 @@ mod host_tests {
             cwd: "/repo".into(),
             updated: "2026-12-01T00:00:00Z".into(),
         };
-        rt.state.history = crate::state::HistoryState::Loaded(vec![archived]);
+        rt.state.history_controls.archived = crate::state::HistoryState::Loaded(vec![archived]);
         send(&mut rt, open_agent(&host, "archived"));
         assert_eq!(rt.state.page, Page::Workspace);
         let tabs = &rt.state.history_controls.archived_tabs;

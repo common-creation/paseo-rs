@@ -3193,7 +3193,7 @@ mod tests {
             assert_eq!(tab.label.as_deref(), Some(wanted));
         }
         assert_eq!(on_screen(&rt.state).unwrap().1, "term-1");
-        rt.state.page = crate::state::Page::History;
+        rt.state.page = crate::state::Page::Schedules;
         assert_eq!(on_screen(&rt.state), None);
     }
 

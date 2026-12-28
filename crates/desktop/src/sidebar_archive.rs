@@ -868,13 +868,11 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
             let answer = error.map_or(Answer::Archived, Answer::Failed);
             archived(state, &workspace_id, answer);
             crate::sidebar_actions::request_sidebar_archives(state);
-            crate::sidebar_actions::request_archives(state);
         }
         WorkspaceActionEvent::Undone {
             workspace_id,
             error,
         } => {
-            crate::sidebar_actions::request_archives(state);
             if error.is_none() {
                 state
                     .sidebar_archived

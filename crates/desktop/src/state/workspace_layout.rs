@@ -8,8 +8,12 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+/// How many visited workspaces are remembered for a host.
+const MAX_VISITS: usize = 40;
+
 #[derive(Default)]
 pub(super) struct Layout {
+    /// The last one first. An archived workspace keeps its place for when it is restored.
     pub(super) visits: Vec<String>,
     pub(super) explicit: bool,
     pub(super) dirty: bool,
@@ -40,6 +44,9 @@ struct Document<T = WorkspaceLayout<Tabs>> {
     focus_mode: bool,
     #[serde(default)]
     pull_requests: BTreeSet<String>,
+    /// Each host's workspaces, the last one visited first.
+    #[serde(default)]
+    visits: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -230,6 +237,7 @@ impl Document {
                             last_workspace: old.last_workspace,
                             focus_mode: old.focus_mode,
                             pull_requests: old.pull_requests,
+                            visits: old.visits,
                         };
                     }
                     match result {
@@ -247,6 +255,7 @@ impl Document {
             last_workspace: None,
             focus_mode: false,
             pull_requests: BTreeSet::new(),
+            visits: BTreeMap::new(),
         }
     }
 
@@ -378,6 +387,13 @@ impl State {
         {
             self.selected_workspace = last.workspace_id.clone();
         }
+        // Any since the app opened are more recent.
+        for id in store.saved.visits.get(server).into_iter().flatten() {
+            if !self.layout.visits.contains(id) {
+                self.layout.visits.push(id.clone());
+            }
+        }
+        self.layout.visits.truncate(MAX_VISITS);
         for ws in &self.workspaces {
             if shown.as_ref().is_some_and(|shown| shown.contains(&ws.id)) {
                 continue;
@@ -641,6 +657,8 @@ impl State {
                     },
                 );
             }
+            doc.visits
+                .insert(server.clone(), self.layout.visits.clone());
             doc.last_workspace = (!self.selected_workspace.is_empty()).then(|| Selection {
                 server_key: server.clone(),
                 workspace_id: self.selected_workspace.clone(),
@@ -755,6 +773,7 @@ impl State {
             self.layout
                 .visits
                 .insert(0, self.selected_workspace.clone());
+            self.layout.visits.truncate(MAX_VISITS);
         }
     }
 }
@@ -930,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn remembers_agents_and_drafts_and_prunes_visits() {
+    fn remembers_agents_and_drafts_and_visits() {
         let mut s = State::default();
         select_agent(&mut s, A, "agent-review");
         select_workspace(&mut s, B);
@@ -945,7 +964,8 @@ mod tests {
         let mut rows = s.workspaces.clone();
         rows.retain(|ws| ws.id != B);
         s.replace_live_workspaces(rows);
-        assert_eq!(s.workspace_visits(), [A]);
+        // An archived workspace takes its place again when it is restored.
+        assert_eq!(s.workspace_visits(), [A, B]);
         assert_eq!(s.selected_agent, "agent-review");
     }
 
@@ -1776,6 +1796,29 @@ mod tests {
         restarted.connect_layout("srv-1", "new endpoint");
         restarted.replace_live_workspaces(restarted.workspaces.clone());
         assert_eq!(restarted.selected_agent, "agent-review");
+    }
+
+    #[test]
+    fn visit_order_survives_a_restart_for_each_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let open = |server: &str| {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout(server, "endpoint");
+            s.replace_live_workspaces(s.workspaces.clone());
+            s
+        };
+        let mut s = open("one");
+        select_workspace(&mut s, B);
+        select_workspace(&mut s, A);
+        s.flush_layout();
+        let mut s = open("two");
+        assert!(!s.workspace_visits().contains(&B.to_owned()));
+        select_workspace(&mut s, B);
+        s.flush_layout();
+        let s = open("one");
+        assert_eq!(s.workspace_visits(), [A, B]);
     }
 
     #[test]

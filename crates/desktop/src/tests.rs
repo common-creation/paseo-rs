@@ -1538,7 +1538,6 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "provider-detail",
             "provider-account",
             "settings-plugins",
-            "history",
             "schedules-empty",
             "schedules-list",
             "schedules-mixed",
@@ -1662,12 +1661,6 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         }
         if name.starts_with("schedules-") {
             assert!(rt.find("schedules-pane").is_some());
-            continue;
-        }
-        if name == "history" {
-            assert!(rt.find("history-pane").is_some(), "{name} renders 履歴");
-            assert!(rt.find("history-list").is_some());
-            assert!(rt.find("workspace-header").is_none());
             continue;
         }
         if name.starts_with("new-workspace-form") {
@@ -3856,7 +3849,7 @@ fn plugin_screen_close_restores_nested_routes_without_sidebar() {
     state.close_plugin_screen();
     assert_eq!(state.page, Page::Workspace);
     state.sidebar_open = false;
-    state.page = Page::History;
+    state.page = Page::Schedules;
     state.open_plugin_screen(route.clone());
     let mut detail = route.clone();
     detail.params.insert("name".into(), "Details".into());
@@ -3864,7 +3857,7 @@ fn plugin_screen_close_restores_nested_routes_without_sidebar() {
     let mut rt = runtime(state);
     rt.frame(0.016);
     assert!(rt.find("sidebar-archive").is_none());
-    for expected in [Page::PluginScreen(route), Page::History] {
+    for expected in [Page::PluginScreen(route), Page::Schedules] {
         rt.click("plugin-surface-close");
         rt.frame(0.016);
         assert_eq!(rt.state.page, expected);
@@ -3925,9 +3918,9 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     assert!(rt.find("plugin-screen-unavailable").is_some());
     assert!(rt.find(&keys[0]).is_none());
     assert!(rt.find("sidebar-nav").is_none());
-    rt.update(|state, _| crate::sidebar_actions::open_history(state));
+    rt.update(|state, _| state.page = Page::Schedules);
     rt.frame(0.016);
-    assert_eq!(rt.state.page, Page::History);
+    assert_eq!(rt.state.page, Page::Schedules);
     assert!(inputs.try_iter().any(|c| matches!(
         c,
         BridgeCommand::PluginNavigation {
@@ -3942,7 +3935,7 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
 fn legacy_plugin_sidebar_items_open_their_surface() {
     let mut state = State::default();
     scenes::plugin_greeting_screen_scene(&mut state);
-    state.page = Page::History;
+    state.page = Page::Schedules;
     let item = |id: &str, title: &str| paseo_plugin_ui::PluginLegacySidebarItem {
         id: id.into(),
         title: title.into(),
@@ -3991,7 +3984,7 @@ fn legacy_plugin_sidebar_items_open_their_surface() {
             stored("plugin:greeting-example:greeting", true),
         ]
     );
-    rt.update(|state, _| state.page = Page::History);
+    rt.update(|state, _| state.page = Page::Schedules);
     rt.frame(0.016);
     assert!(rt.find(&row("limits")).is_none());
     let place = |rt: &Runtime<State>, id: &str| rt.find(&row(id)).unwrap().1;
@@ -4027,7 +4020,7 @@ fn legacy_plugin_sidebar_items_open_their_surface() {
 
     rt.click("plugin-surface-close");
     rt.frame(0.016);
-    assert_eq!(rt.state.page, Page::History);
+    assert_eq!(rt.state.page, Page::Schedules);
 }
 
 #[test]

@@ -64,6 +64,7 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
         archived_only,
         workspace_id,
         limit: page_limit,
+        include_background,
     } = query;
     let (limit, key) = if workspace_id.is_some() {
         (5, AgentSortKey::ArchivedAt)
@@ -90,7 +91,7 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
             requires_attention: None,
             thinking_option_id: Default::default(),
             include_internal: None,
-            include_background: None,
+            include_background: include_background.then_some(true),
         }),
         sort: Some(vec![AgentSort {
             key,

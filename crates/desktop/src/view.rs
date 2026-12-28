@@ -15,7 +15,6 @@ mod diagnostics;
 mod diff;
 mod explorer;
 mod header_actions;
-mod history;
 mod onboarding;
 pub(crate) mod pane_find;
 mod plugin_approval;
@@ -298,7 +297,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     state.chats.begin(chrome);
     let body = match state.page {
-        Page::Workspace | Page::History | Page::Schedules | Page::PluginScreen(_) => {
+        Page::Workspace | Page::Schedules | Page::PluginScreen(_) => {
             let sidebar = state
                 .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
@@ -312,10 +311,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 let pane = if let Page::PluginScreen(route) = &state.page {
                     state.chats.place.set(crate::agent_chat::Place::Screen);
                     plugin_screen(state, route, t, chrome)
-                } else if state.page == Page::Schedules {
-                    schedules::schedules_pane(state, t, chrome)
                 } else {
-                    history::history_pane(state, t, chrome)
+                    schedules::schedules_pane(state, t, chrome)
                 };
                 if state.focus_mode() {
                     col()

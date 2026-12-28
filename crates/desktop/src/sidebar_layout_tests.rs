@@ -636,7 +636,7 @@ fn resize_is_only_saved_on_release() {
 
 #[test]
 fn closed_sidebar_retains_connection_on_both_pages() {
-    for page in [Page::Workspace, Page::History] {
+    for page in [Page::Workspace, Page::Schedules] {
         let mut state = State::default();
         state.page = page;
         state.sidebar_open = false;

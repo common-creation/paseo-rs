@@ -64,25 +64,32 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                 .py(10.0),
         );
     }
+    let untyped = center.query.text.trim().is_empty();
     let has_agents = matches!(results.first(), Some(CommandResult::ArchivedAgent(_)));
     let mut last_section = (None, "");
     for (index, result) in results.iter().enumerate() {
         let section = match result {
-            CommandResult::Workspace { .. }
-                if center.tab == CommandTab::All && center.query.text.trim().is_empty() =>
-            {
+            CommandResult::Workspace { .. } if center.tab == CommandTab::All && untyped => {
                 tr(lang, "最近のワークスペース")
             }
             CommandResult::Workspace { .. } => tr(lang, "ワークスペース"),
-            CommandResult::Archived { .. } => tr(lang, "アーカイブ済みのワークスペース"),
+            CommandResult::ArchivedWorkspace(_) | CommandResult::ShowArchived
+                if center.tab == CommandTab::All && untyped =>
+            {
+                tr(lang, "最近アーカイブ")
+            }
             CommandResult::ArchivedAgent(_) | CommandResult::ShowArchivedAgents => {
                 tr(lang, "アーカイブ済みのエージェント")
             }
             // The tab's name titles the workspaces unless agents are listed above them.
-            CommandResult::ArchivedWorkspace(_) if has_agents => {
+            CommandResult::ArchivedWorkspace(_)
+                if center.tab == CommandTab::Archived && !has_agents =>
+            {
+                ""
+            }
+            CommandResult::ArchivedWorkspace(_) | CommandResult::ShowArchived => {
                 tr(lang, "アーカイブ済みのワークスペース")
             }
-            CommandResult::ArchivedWorkspace(_) => "",
             CommandResult::Action(_) if center.sublist.is_some() => "",
             CommandResult::Action(_) => tr(lang, "アクション"),
         };
@@ -225,14 +232,6 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
             subtitle.as_str(),
             agent.as_ref(),
         ),
-        CommandResult::Archived {
-            title, subtitle, ..
-        } => (
-            symbol(&icons::ARCHIVE),
-            title.as_str(),
-            subtitle.as_str(),
-            None,
-        ),
         CommandResult::ArchivedAgent(entry) => (
             crate::plugin_icons::agent_provider_glyph(
                 &entry.provider,
@@ -250,6 +249,12 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                 state.settings.lang(),
                 "アーカイブ済みエージェントをすべて表示",
             ),
+            "",
+            None,
+        ),
+        CommandResult::ShowArchived => (
+            symbol(&icons::ARCHIVE),
+            tr(state.settings.lang(), "アーカイブ済みをすべて表示"),
             "",
             None,
         ),
@@ -368,6 +373,12 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
     {
         line.push_child(super::sidebar::shortcut_chord(keys, t));
     }
+    if matches!(result, CommandResult::ShowArchived)
+        && let Some(keys) =
+            crate::shortcuts::binding(crate::shortcuts::SHOW_ARCHIVED).labels(&state.prefs)
+    {
+        line.push_child(super::sidebar::shortcut_chord(keys, t));
+    }
     line = line.children(archived_controls(state, result, t));
     let key = result.key();
     line.on_press_tx(move |state: &mut State, tx| {
@@ -377,7 +388,7 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
     })
 }
 
-/// The archive time and アーカイブを解除 at the end of an アーカイブ済み row.
+/// The archive time and アーカイブを解除 at the end of an archived row.
 fn archived_controls(state: &State, result: &CommandResult, t: &Theme) -> Vec<El> {
     let lang = state.settings.lang();
     let (id, title, at) = match result {

@@ -17,8 +17,8 @@ use crate::preferences::{
     WorkspaceTitleSource,
 };
 use crate::sidebar_actions::{
-    self, PINNED_GROUP, new_workspace_in, open_history, open_host_workspace, open_hosts,
-    open_row_menu, open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
+    self, PINNED_GROUP, new_workspace_in, open_host_workspace, open_hosts, open_row_menu,
+    open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
 use crate::sidebar_layout::{
@@ -1073,7 +1073,7 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
     }
 
     let pending = &state.history_controls.recovery.restoring;
-    for ws in &state.sidebar_archived {
+    for ws in state.sidebar_archived.iter().take(3) {
         let id = ws.workspace_id.clone();
         let label = if pending.as_ref().is_some_and(|(target, _)| target == &id) {
             tr(lang, "アーカイブを解除中")
@@ -1147,10 +1147,7 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
                 false,
                 t,
             )
-            .on_press(|state: &mut State| {
-                state.history_controls.query = rune::TextEdit::new("");
-                open_history(state);
-            }),
+            .on_press_tx(crate::command_center::open_archived),
         ),
     )
 }

@@ -245,6 +245,7 @@ enum Action {
     Project,
     Settings,
     Theme,
+    Archived,
     NewTab,
     Draft,
     BrowserTab,
@@ -266,6 +267,11 @@ pub(crate) const COMMAND_CENTER: &str = if MAC {
     "command-center-toggle-cmd-k-mac"
 } else {
     "command-center-toggle-ctrl-k-non-mac"
+};
+pub(crate) const SHOW_ARCHIVED: &str = if MAC {
+    "command-center-archived-cmd-y-mac"
+} else {
+    "command-center-archived-ctrl-y-non-mac"
 };
 pub(crate) const NEW_WORKSPACE: &str = if MAC {
     "workspace-new-cmd-n-mac"
@@ -535,6 +541,13 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         "コマンドセンターを切り替え",
         "mod+k",
         Fallback,
+    );
+    add(
+        SHOW_ARCHIVED,
+        GENERAL,
+        "アーカイブ済みを表示",
+        "mod+y",
+        Archived,
     );
     add(
         NEW_WORKSPACE,
@@ -1017,13 +1030,12 @@ impl Binding {
     // Check availability before taking a prefix away from a shorter shortcut.
     fn enabled(&self, state: &State, tx: &Tx) -> bool {
         if state.command_center.is_some() {
-            return self.id == COMMAND_CENTER;
+            return [COMMAND_CENTER, SHOW_ARCHIVED].contains(&self.id);
         }
         match self.action {
             Fallback => crate::fallback_enabled(self.id, state, tx),
-            Switch(_) | Workspace(_) | Adjacent(_) | Pin | Project | Settings | Theme | Focus => {
-                true
-            }
+            Switch(_) | Workspace(_) | Adjacent(_) | Pin | Project | Settings | Theme
+            | Archived | Focus => true,
             // A chat's controls work on any page; one of only a text box has none.
             ModelMenu | CycleThinking | CycleMode
                 if let Some(owner) = state.chat_composer_key() =>
@@ -1269,7 +1281,13 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
         return handled;
     }
     if state.command_center.is_some() {
-        return modal_key(state, event, tx);
+        // Taken before the query, which redoes with it.
+        let archived = binding(SHOW_ARCHIVED);
+        return if archived.matches(state, event, tx) {
+            run(archived, state, event, tx)
+        } else {
+            modal_key(state, event, tx)
+        };
     }
     // Ctrl and possibly Shift are still down while cancelling a reverse step.
     if event.key == Key::Escape && state.switcher.take().is_some() {
@@ -1354,6 +1372,7 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
         Project => sidebar_actions::add_project(state),
         Settings => state.toggle_settings(),
         Theme => state.cycle_theme_preference(),
+        Archived => crate::command_center::open_archived(state, tx),
         Focus => state.toggle_focus_mode(),
         // The menu itself owns focus once open. Allow a second press to dismiss it.
         ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => {

@@ -53,6 +53,81 @@ pub(crate) struct ArchivedSearch {
     expanded: bool,
 }
 
+/// The open workspace's archived agents, read ahead so that the tab lists them at once.
+#[derive(Default)]
+pub(crate) struct AgentHead {
+    /// The host and workspace they belong to.
+    target: Option<(Option<String>, String)>,
+    /// The workspace's agents when it was last looked at. One that leaves was archived.
+    listed: Vec<String>,
+    request: Option<String>,
+    rows: Vec<HistoryEntry>,
+}
+
+impl AgentHead {
+    fn rows(&self, host: Option<&str>, workspace: Option<&str>) -> &[HistoryEntry] {
+        match &self.target {
+            Some((of, id)) if of.as_deref() == host && Some(id.as_str()) == workspace => &self.rows,
+            _ => &[],
+        }
+    }
+}
+
+/// Reads the head when the open workspace changes or one of its agents leaves it.
+pub(crate) fn poll_head(state: &mut State) -> bool {
+    let supported =
+        state.live_mode && state.is_connected() && state.row_actions.archived_agents_filter;
+    let workspace = state.selected_workspace().filter(|_| supported);
+    let Some(workspace) = workspace else {
+        if state.archived_agents.target.is_some() {
+            state.archived_agents = AgentHead::default();
+        }
+        return false;
+    };
+    let head = &state.archived_agents;
+    let host = crate::state::displayed_host(state);
+    let same = matches!(&head.target, Some((of, id))
+        if of.as_deref() == host && *id == workspace.id);
+    let ids = || workspace.agents.iter().map(|agent| &agent.id);
+    if same && head.listed.iter().eq(ids()) {
+        return false;
+    }
+    let left = head.listed.iter().any(|id| !ids().any(|other| other == id));
+    let listed = ids().cloned().collect();
+    if same && !left {
+        state.archived_agents.listed = listed;
+        return false;
+    }
+    let id = workspace.id.clone();
+    let mut query = crate::bridge::HistoryQuery::new("", None, Some(id.clone()));
+    query.limit = Some(AGENT_LIMIT);
+    query.include_background = workspace.background;
+    let request = query.request_id.clone();
+    let target = Some((host.map(str::to_owned), id));
+    let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
+        let command = crate::bridge::BridgeCommand::FetchHistoryPage(query);
+        commands.send(command).is_ok()
+    });
+    let head = &mut state.archived_agents;
+    if !same {
+        head.rows.clear();
+    }
+    head.target = target;
+    head.listed = listed;
+    head.request = sent.then_some(request);
+    false
+}
+
+/// The archived workspaces read ahead, unless they were read for another choice of whether to
+/// show background workspaces.
+pub(super) fn known(state: &State) -> Vec<ArchivedWorkspacePayload> {
+    if state.sidebar_archive_background == state.sidebar_layout.show_background {
+        state.sidebar_archived.clone()
+    } else {
+        Vec::new()
+    }
+}
+
 fn shown(state: &State) -> bool {
     state
         .command_center
@@ -87,6 +162,9 @@ fn target(state: &State) -> Option<Target> {
 pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let next = target(state);
     let lang = state.settings.lang();
+    let changes = matches!(&state.command_center, Some(c) if c.archived.target != next);
+    let latest = changes.then(|| known(state)).unwrap_or_default();
+    let head = &state.archived_agents;
     let Some(center) = state.command_center.as_mut() else {
         return false;
     };
@@ -101,7 +179,20 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             Some(target) if !target.query.is_empty() => Duration::from_millis(200),
             _ => Duration::ZERO,
         };
+        // What is known already lists the archive while the host answers.
+        let known = next.as_ref().filter(|target| target.query.is_empty());
+        let workspaces = known
+            .filter(|target| target.lists_workspaces)
+            .map_or_else(Vec::new, |_| latest);
+        let agents = known
+            .filter(|target| target.lists_agents)
+            .map_or_else(Vec::new, |target| {
+                let rows = head.rows(target.host.as_deref(), target.workspace.as_deref());
+                rows.to_vec()
+            });
         *search = ArchivedSearch {
+            workspaces,
+            agents,
             due: next
                 .as_ref()
                 .filter(|target| target.lists_workspaces || target.lists_agents)
@@ -125,6 +216,9 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             match result {
                 Ok(mut rows) => {
                     rows.sort_by_cached_key(|ws| std::cmp::Reverse(iso_millis(&ws.archived_at)));
+                    if matches!(&search.target, Some(target) if target.query.is_empty()) {
+                        state.sidebar_archived.clone_from(&rows);
+                    }
                     search.workspaces = rows;
                 }
                 Err(message) => search.error = Some(message),
@@ -148,6 +242,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
 fn request(state: &mut State) {
     let lang = state.settings.lang();
     let commands = state.bridge_commands.clone();
+    let background = state.selected_workspace().is_some_and(|ws| ws.background);
     let Some(search) = state.command_center.as_mut().map(|c| &mut c.archived) else {
         return;
     };
@@ -168,6 +263,7 @@ fn request(state: &mut State) {
     if target.lists_agents {
         let mut query = crate::bridge::HistoryQuery::new(&target.query, None, target.workspace);
         query.limit = Some(AGENT_LIMIT);
+        query.include_background = background;
         search.agent_request = Some(query.request_id.clone());
         sent &= send(crate::bridge::BridgeCommand::FetchHistoryPage(query));
     }
@@ -178,12 +274,20 @@ fn request(state: &mut State) {
     }
 }
 
-/// Takes the reply to the tab's agent request. Gives the result back when it is not ours.
+/// Takes the reply to the tab's agent request or the head's. Gives the result back when it is not ours.
 pub(crate) fn finish_agents(
     state: &mut State,
     id: &str,
     result: Result<Vec<HistoryEntry>, String>,
 ) -> Result<(), Result<Vec<HistoryEntry>, String>> {
+    if state.archived_agents.request.as_deref() == Some(id) {
+        state.archived_agents.request = None;
+        // A failure keeps the last rows. The tab reads the list itself and reports its own.
+        if let Ok(rows) = result {
+            state.archived_agents.rows = rows.into_iter().filter(|row| row.archived).collect();
+        }
+        return Ok(());
+    }
     let Some(search) = state
         .command_center
         .as_mut()
@@ -194,7 +298,17 @@ pub(crate) fn finish_agents(
     };
     search.agent_request = None;
     match result {
-        Ok(rows) => search.agents = rows.into_iter().filter(|row| row.archived).collect(),
+        Ok(rows) => {
+            search.agents = rows.into_iter().filter(|row| row.archived).collect();
+            // The whole list also makes up for a head that could not be read.
+            if let (Some(target), Some(head)) = (&search.target, &state.archived_agents.target)
+                && target.query.is_empty()
+                && target.host == head.0
+                && target.workspace.as_ref() == Some(&head.1)
+            {
+                state.archived_agents.rows.clone_from(&search.agents);
+            }
+        }
         Err(message) => search.error = Some(message),
     }
     Ok(())
@@ -231,24 +345,48 @@ pub(super) fn results(state: &State) -> Vec<CommandResult> {
             .map(|ws| CommandResult::ArchivedWorkspace(listed(state, ws))),
     );
     if uses_history(state) {
-        results.extend(
-            archived_entries(state)
-                .into_iter()
-                .map(|(title, subtitle, id, entry)| {
-                    CommandResult::ArchivedWorkspace(ArchivedWorkspace {
-                        id,
-                        title,
-                        subtitle,
-                        at: entry
-                            .archive
-                            .as_ref()
-                            .map_or_else(String::new, |a| a.at.clone()),
-                        agent: Some(entry),
-                    })
-                }),
-        );
+        results.extend(from_history(state));
     }
     results
+}
+
+/// The archived workspaces the session history found.
+pub(super) fn from_history(state: &State) -> Vec<CommandResult> {
+    archived_entries(state)
+        .into_iter()
+        .map(|(title, subtitle, id, entry)| {
+            CommandResult::ArchivedWorkspace(ArchivedWorkspace {
+                id,
+                title,
+                subtitle,
+                at: entry
+                    .archive
+                    .as_ref()
+                    .map_or_else(String::new, |a| a.at.clone()),
+                agent: Some(entry),
+            })
+        })
+        .collect()
+}
+
+/// The `limit` latest archived workspaces and a row that opens the tab, for すべて and
+/// ワークスペース before anything is typed. A restored one leaves and the next older moves up.
+pub(super) fn recent(state: &State, limit: usize) -> Vec<CommandResult> {
+    let Some(center) = &state.command_center else {
+        return Vec::new();
+    };
+    let active: HashSet<_> = state.workspaces.iter().map(|ws| ws.id.as_str()).collect();
+    let mut rows: Vec<_> = center
+        .recent_archives
+        .iter()
+        .filter(|ws| !active.contains(ws.workspace_id.as_str()))
+        .take(limit)
+        .map(|ws| CommandResult::ArchivedWorkspace(listed(state, ws)))
+        .collect();
+    if !rows.is_empty() {
+        rows.push(CommandResult::ShowArchived);
+    }
+    rows
 }
 
 fn listed(state: &State, ws: &ArchivedWorkspacePayload) -> ArchivedWorkspace {

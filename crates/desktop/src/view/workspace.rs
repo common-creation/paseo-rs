@@ -1823,7 +1823,7 @@ fn workspace_menu(
 ) -> El {
     let lang = state.settings.lang();
     use super::plugin_pills::{button_menu_open, button_popover, button_rows, close_button_menu};
-    use crate::sidebar_actions::{archived_menu, open_history_entry};
+    use crate::sidebar_actions::{archived_menu, reopen_agent};
     use crate::state::HistoryState;
     let workspace_id = workspace.id.clone();
     let controls = &state.history_controls;
@@ -1846,7 +1846,7 @@ fn workspace_menu(
                         .key(format!("workspace-archived-{id}"))
                         .on_select(move |s: &mut State| {
                             set_open_menu(s, None);
-                            open_history_entry(s, &id, true);
+                            reopen_agent(s, &id);
                         }),
                 )
             })

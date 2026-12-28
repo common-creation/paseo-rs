@@ -383,7 +383,7 @@ fn each_base_branch_has_its_own_comments() {
     // A diff nobody looks at is dropped with its base branch too.
     rt.update(|state, _| {
         state.explorer_model_mut().changes = Some(Ok(vec![]));
-        state.page = crate::state::Page::History;
+        state.page = crate::state::Page::Schedules;
     });
     rebase(&mut rt, "origin/main");
     assert_eq!(rt.state.explorer_model().unwrap().changes, None);

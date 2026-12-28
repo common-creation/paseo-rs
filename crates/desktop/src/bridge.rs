@@ -291,6 +291,8 @@ pub struct HistoryQuery {
     pub workspace_id: Option<String>,
     /// Rows per page, instead of the default for the kind of query.
     pub limit: Option<u32>,
+    /// Lists background agents too, as for a background workspace.
+    pub include_background: bool,
 }
 
 impl HistoryQuery {
@@ -303,6 +305,7 @@ impl HistoryQuery {
             archived_only: workspace_id.is_some(),
             workspace_id,
             limit: None,
+            include_background: false,
         }
     }
 }
@@ -7355,10 +7358,7 @@ impl LocalDaemon {
     }
 }
 
-async fn published_listen(
-    lang: &LangHandle,
-    home: PathBuf,
-) -> Result<Option<LocalDaemon>, String> {
+async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<LocalDaemon>, String> {
     let result = tokio::task::spawn_blocking(move || match read_running_lock(&home) {
         Ok(info) => match info.listen {
             Some(listen) => normalize_host_target(&listen)
