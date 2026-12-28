@@ -1242,7 +1242,7 @@ fn disconnect_reverts_pending_changes_and_retries_uploads_once() {
         [
             BridgeCommand::UploadFile {
                 attachment_id,
-                path,
+                source: UploadSource::File(path),
                 file_name,
                 mime_type,
             },
@@ -1347,7 +1347,7 @@ fn attachment_lifecycle_upload_send_and_clear() {
         [
             BridgeCommand::UploadFile {
                 attachment_id,
-                path,
+                source: UploadSource::File(path),
                 file_name,
                 mime_type,
             },
@@ -2193,7 +2193,7 @@ fn a_file_attached_while_disconnected_waits_for_reconnect() {
         [
             BridgeCommand::UploadFile {
                 attachment_id,
-                path,
+                source: UploadSource::File(path),
                 ..
             },
         ] if *path == file => *attachment_id,

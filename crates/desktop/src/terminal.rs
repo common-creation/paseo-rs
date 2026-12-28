@@ -21,6 +21,7 @@ use crate::state::{
     ActiveTab, State, WorkspaceTab, WorkspaceTabSlot, displayed_host_id,
     finish_workspace_tab_close, open_workspace_tab,
 };
+use crate::terminal_files::{self, FilePaste};
 use crate::terminal_links::{self, Hovered, Hyperlink, Hyperlinks, Links, LogicalLine, Target};
 use crate::theme::Theme;
 
@@ -1469,6 +1470,10 @@ pub(crate) struct Terminals {
     composing: Option<String>,
     /// In-terminal search bar state.
     pub(crate) find: TerminalFind,
+    /// Files on their way to a terminal's host, in the order they were given.
+    pub(crate) file_pastes: Vec<FilePaste>,
+    /// The terminal files are dragged over.
+    pub(crate) drop_hover: Option<String>,
 }
 
 impl Terminals {
@@ -1821,6 +1826,7 @@ pub(crate) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .collect();
     for terminal_id in closed {
         state.terminals.views.remove(&terminal_id);
+        terminal_files::cancel(state, &terminal_id);
         state.terminals.claimed.remove(&terminal_id);
         state.terminals.palette_claimed.remove(&terminal_id);
         state.terminals.resize_at.remove(&terminal_id);
@@ -2310,6 +2316,7 @@ pub(crate) fn closed(state: &mut State, terminal_ids: &[String]) {
             list.retain(|item| &item.id != terminal_id);
         }
         state.terminals.views.remove(terminal_id);
+        terminal_files::cancel(state, terminal_id);
         state.terminals.fits.remove(terminal_id);
         state.terminals.claimed.remove(terminal_id);
         send(
@@ -2467,6 +2474,7 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
 
 /// Forgets every subscription: they ended with their connection.
 pub(crate) fn disconnected(state: &mut State) {
+    terminal_files::disconnected(state);
     let terminals = &mut state.terminals;
     terminals.watched = None;
     terminals.views.clear();
@@ -2479,6 +2487,7 @@ pub(crate) fn disconnected(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::UploadSource;
     use rune::Mods;
 
     fn key(key: Key, mods: Mods) -> KeyEvent {
@@ -3399,8 +3408,17 @@ mod tests {
     }
 
     fn answer(rt: &mut rune::Runtime<State>, request_id: &str, path: Option<&str>) {
+        answer_kind(rt, request_id, path, "file");
+    }
+
+    fn answer_kind(
+        rt: &mut rune::Runtime<State>,
+        request_id: &str,
+        path: Option<&str>,
+        kind: &str,
+    ) {
         let entries: Vec<paseo_protocol::DirectorySuggestionEntry> = path
-            .map(|path| serde_json::from_value(json!({"path": path, "kind": "file"})).unwrap())
+            .map(|path| serde_json::from_value(json!({"path": path, "kind": kind})).unwrap())
             .into_iter()
             .collect();
         let request_id = request_id.to_owned();
@@ -3506,6 +3524,177 @@ mod tests {
             "{:?}",
             rt.state.active_tab
         );
+    }
+
+    #[test]
+    fn a_folder_links_and_opens_in_the_files_panel() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        let (_, _, root) = terminal_workspace(&rt.state).unwrap();
+        output(&mut rt, b"see ./app/src:3 ok");
+        point_at(&mut rt, 0, 8);
+        let asked = lookup(&rx);
+        assert_eq!(asked[0].query, "app/src");
+        assert_eq!(asked[0].include_directories, Some(true));
+        answer_kind(&mut rt, &asked[0].request_id, Some("app/src"), "directory");
+        assert_eq!(
+            hovered(&rt).unwrap().target,
+            Target::File(format!("paseo-path:{root}/app/src/"))
+        );
+        rt.state.explorer_open = false;
+        let tab = rt.state.active_tab.clone();
+        let (x, y) = cell_point(&rt, 0, 8);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.explorer_open);
+        assert_eq!(rt.state.active_tab, tab);
+    }
+
+    fn uploads(rx: &std::sync::mpsc::Receiver<BridgeCommand>) -> Vec<(u64, UploadSource, String)> {
+        rx.try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::UploadFile {
+                    attachment_id,
+                    source,
+                    file_name,
+                    ..
+                } => Some((attachment_id, source, file_name)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finish_upload(rt: &mut rune::Runtime<State>, id: u64, path: &str) {
+        let file = crate::composer::UploadedFile {
+            id: "upload".into(),
+            file_name: "a".into(),
+            mime_type: "image/png".into(),
+            size: 1,
+            path: path.into(),
+        };
+        rt.update(move |state, _| crate::composer::upload_finished(state, id, Ok(file)));
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn files_dropped_on_a_local_terminal_type_their_paths() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        output(&mut rt, b"\x1b[?2004h");
+        let at = cell_point(&rt, 2, 3);
+        inputs(&rx);
+        let paths = vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()];
+        rt.drag_files(paths.clone(), Some(at));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("terminal-view-term-1-file-drop").is_some());
+        rt.drop_files(paths, Some(at));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            inputs(&rx),
+            ["\x1b[200~'/tmp/a b.png' '/tmp/c.txt'\x1b[201~"]
+        );
+        assert!(focused_view(&rt));
+        assert!(rt.find("terminal-view-term-1-file-drop").is_none());
+    }
+
+    #[test]
+    fn files_dropped_on_a_remote_terminal_upload_one_by_one() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        rt.state.live_mode = true;
+        // A daemon reached over a loopback address may still be another machine's.
+        rt.state.row_actions.local = true;
+        rt.state.row_actions.own_daemon = None;
+        let at = cell_point(&rt, 2, 3);
+        rt.drop_files(vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()], Some(at));
+        rt.frame(1.0 / 60.0);
+        let first = uploads(&rx);
+        assert_eq!(first.len(), 1, "in order, one at a time");
+        assert_eq!(first[0].1, UploadSource::File("/tmp/a b.png".into()));
+        assert_eq!(first[0].2, "a_b.png");
+        finish_upload(&mut rt, first[0].0, "/up/a_b.png");
+        let sent: Vec<BridgeCommand> = rx.try_iter().collect();
+        assert!(sent.iter().any(|command| matches!(command,
+            BridgeCommand::Terminal(TerminalCommand::Input { data, .. }) if data == "'/up/a_b.png' ")));
+        let second = sent
+            .iter()
+            .find_map(|command| match command {
+                BridgeCommand::UploadFile { attachment_id, .. } => Some(*attachment_id),
+                _ => None,
+            })
+            .expect("the next file");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("terminal-file-uploading").is_some());
+        assert!(rt.find("sidebar-toast").is_some(), "beside the first's end");
+        // A failure is reported and types nothing.
+        crate::composer::upload_finished(&mut rt.state, second, Err("full".into()));
+        let toast = crate::sidebar_archive::take_toast(&mut rt.state).unwrap();
+        assert!(toast.ends_with("full"), "{toast}");
+        assert!(crate::terminal_files::uploading(&rt.state).is_none());
+        assert!(inputs(&rx).is_empty());
+    }
+
+    #[test]
+    fn a_pasted_image_uploads_and_ctrl_c_forgets_it() {
+        let (mut rt, rx) = streaming(runtime(State::default()));
+        let (x, y) = cell_point(&rt, 2, 3);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let png = [
+            &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..],
+            &[0, 0, 0, 1, 0, 0, 0, 1],
+        ]
+        .concat();
+        let image = rune::clipboard::ClipboardImage::from_png(png.clone()).unwrap();
+        clipboard.set_content(rune::clipboard::ClipboardContent::new("").with_image(image));
+        let command = Mods {
+            cmd: true,
+            logo: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        };
+        let mut paste = || {
+            rt.key(KeyEvent {
+                key: Key::Command('v'),
+                mods: command,
+            });
+            rt.frame(1.0 / 60.0);
+            // The clipboard answers on a later frame.
+            rt.frame(1.0 / 60.0);
+            let sent = uploads(&rx);
+            assert_eq!(sent.len(), 1);
+            sent.into_iter().next().unwrap()
+        };
+        let (id, source, name) = paste();
+        assert_eq!(source, UploadSource::Bytes(png.into()));
+        assert_eq!(name, "clipboard.png");
+        finish_upload(&mut rt, id, "/up/clipboard.png");
+        assert_eq!(inputs(&rx), ["'/up/clipboard.png' "]);
+        rt.key(KeyEvent {
+            key: Key::Command('v'),
+            mods: command,
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let id = uploads(&rx)[0].0;
+        rt.key(KeyEvent {
+            key: text("c"),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(inputs(&rx), ["\x03"]);
+        finish_upload(&mut rt, id, "/up/clipboard.png");
+        assert!(inputs(&rx).is_empty());
+        // Interrupted before the clipboard answers, it never uploads.
+        rt.update(|state, tx| terminal_files::paste_clipboard(state, "term-1", tx));
+        terminal_files::cancel(&mut rt.state, "term-1");
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(uploads(&rx).is_empty());
     }
 
     #[test]

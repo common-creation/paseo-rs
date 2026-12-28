@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use paseo_client::{
@@ -26,7 +26,7 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 
-use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
+use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT, UploadSource};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ListedControls, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage,
@@ -841,12 +841,19 @@ fn decode_image_content(content: &str) -> Option<Vec<u8>> {
 pub(crate) async fn upload_file(
     client: &mut DaemonClient,
     attachment_id: u64,
-    path: PathBuf,
+    source: UploadSource,
     file_name: String,
     mime_type: String,
     lang: &LangHandle,
 ) -> BridgeEvent {
-    let result = match read_file(path, lang).await {
+    let read: Result<Arc<[u8]>, String> = match source {
+        UploadSource::File(path) => read_file(path, lang).await.map(Into::into),
+        UploadSource::Bytes(bytes) if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES => {
+            Err(tr(lang.get(), "ファイルサイズが50 MBを超えています").to_owned())
+        }
+        UploadSource::Bytes(bytes) => Ok(bytes),
+    };
+    let result = match read {
         Ok(bytes) => client
             .upload_file(&file_name, &mime_type, &bytes, None)
             .await

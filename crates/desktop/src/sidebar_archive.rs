@@ -1084,17 +1084,13 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
         )
 }
 
-fn notification(state: &State, t: &Theme, notice: &Toast, archive: bool, undoable: bool) -> El {
+fn notification(state: &State, t: &Theme, message: &str, key: &str, undoable: bool) -> El {
     let mut card = card(state, t)
-        .key(if archive {
-            "workspace-archived-toast"
-        } else {
-            "sidebar-toast"
-        })
+        .key(key)
         .role("alert")
-        .label(notice.message.clone())
+        .label(message.to_owned())
         .child(
-            text(notice.message.clone())
+            text(message.to_owned())
                 .font(type_scale::base())
                 .color(t.foreground)
                 .shrink()
@@ -1121,6 +1117,12 @@ fn notification(state: &State, t: &Theme, notice: &Toast, archive: bool, undoabl
     card
 }
 
+fn notifies(state: &State) -> bool {
+    state.archive.notice.is_some()
+        || state.archive.toast.is_some()
+        || crate::terminal_files::uploading(state).is_some()
+}
+
 fn notifications(state: &State, t: &Theme) -> (El, f32) {
     let notice = state.archive.notice.as_ref();
     let mut cards = col()
@@ -1128,16 +1130,33 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
         .items_center()
         .gap(8.0);
     let mut clearance = 16.0;
+    // It stays beside what became of the files before it.
+    if let Some(message) = crate::terminal_files::uploading(state) {
+        cards.push_child(notification(
+            state,
+            t,
+            message,
+            "terminal-file-uploading",
+            false,
+        ));
+        clearance += 64.0;
+    }
     if let Some(notice) = notice {
-        cards.push_child(notification(state, t, notice, false, false));
+        cards.push_child(notification(
+            state,
+            t,
+            &notice.message,
+            "sidebar-toast",
+            false,
+        ));
         clearance += 64.0;
     }
     if let Some(toast) = &state.archive.toast {
         cards.push_child(notification(
             state,
             t,
-            toast,
-            true,
+            &toast.message,
+            "workspace-archived-toast",
             state.archive.batches.last().is_some_and(|b| b.undoable),
         ));
         clearance += 64.0;
@@ -1149,8 +1168,7 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
 /// workspace clear the floating controls without moving the preceding rows.
 pub(crate) fn stage(state: &State, t: &Theme, mut list: El) -> El {
     let selection = state.archive.selection.as_ref();
-    let notice = state.archive.notice.as_ref();
-    if selection.is_none() && notice.is_none() && state.archive.toast.is_none() {
+    if selection.is_none() && !notifies(state) {
         return list;
     }
     let (mut cards, mut clearance) = notifications(state, t);
@@ -1169,8 +1187,7 @@ pub(crate) fn stage(state: &State, t: &Theme, mut list: El) -> El {
 }
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
-    if !state.sidebar_visible() && (state.archive.notice.is_some() || state.archive.toast.is_some())
-    {
+    if !state.sidebar_visible() && notifies(state) {
         layer.push(notifications(state, t).0);
     }
     let Some((title, message)) = state

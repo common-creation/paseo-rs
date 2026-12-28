@@ -386,7 +386,7 @@ pub(crate) fn refresh(state: &mut State, terminal_id: &str) {
             cwd: Some(root.clone()),
             query: asked,
             include_files: Some(true),
-            include_directories: Some(false),
+            include_directories: Some(true),
             match_mode: Some(DirectorySuggestionMatchMode::Suffix),
             limit: Some(1),
         };
@@ -423,10 +423,10 @@ pub(crate) fn finish_lookup(
     let Some((_, _, root)) = terminal_workspace(state) else {
         return false;
     };
-    let found = entries
-        .iter()
-        .find(|entry| entry.kind == DirectorySuggestionKind::File)
-        .map(|entry| crate::sidebar_actions::join_workspace_path(&root, &entry.path));
+    let found = entries.first().map(|entry| {
+        let path = crate::sidebar_actions::join_workspace_path(&root, &entry.path);
+        (path, entry.kind == DirectorySuggestionKind::Directory)
+    });
     let mut answered = None;
     for (terminal_id, view) in &mut state.terminals.views {
         for candidate in &mut view.links.candidates {
@@ -435,7 +435,11 @@ pub(crate) fn finish_lookup(
             }
             answered = Some(terminal_id.clone());
             candidate.check = match (&found, &candidate.query) {
-                (Some(path), Some((_, suffix))) => {
+                // The trailing slash names a folder, which has no lines.
+                (Some((path, true)), Some(_)) => Check::Found(Target::File(
+                    file_links::inline_path_target(&format!("{}/", path.trim_end_matches('/')), ""),
+                )),
+                (Some((path, false)), Some((_, suffix))) => {
                     Check::Found(Target::File(file_links::inline_path_target(path, suffix)))
                 }
                 _ => Check::Missing,

@@ -37,7 +37,7 @@ use paseo_protocol::{
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
-use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
+use crate::bridge::{BranchQuery, BranchReply, BridgeCommand, UploadSource};
 use crate::composer::plugin::ChangeReply;
 use crate::composer::provider_switch::SwitchEdits;
 use crate::i18n::{Lang, tr, trf};
@@ -4258,13 +4258,13 @@ fn start_upload(
         Some(server_id) => BridgeCommand::UploadRemoteFile {
             server_id: server_id.to_owned(),
             attachment_id: attempt,
-            path: path.to_path_buf(),
+            source: UploadSource::File(path.to_path_buf()),
             file_name: name.to_owned(),
             mime_type: mime_type.to_owned(),
         },
         None => BridgeCommand::UploadFile {
             attachment_id: attempt,
-            path: path.to_path_buf(),
+            source: UploadSource::File(path.to_path_buf()),
             file_name: name.to_owned(),
             mime_type: mime_type.to_owned(),
         },
@@ -4567,6 +4567,9 @@ pub(crate) fn remove_attachment(state: &mut State, id: u64) {
 
 /// The daemon answered an upload.
 pub(crate) fn upload_finished(state: &mut State, id: u64, result: Result<UploadedFile, String>) {
+    if crate::terminal_files::upload_finished(state, id, &result) {
+        return;
+    }
     for attachment in state.compose.attachments.values_mut().flatten() {
         if let AttachmentKind::File { status, .. } = &mut attachment.kind
             && *status == UploadStatus::Uploading(id)

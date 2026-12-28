@@ -764,7 +764,6 @@ fn file_drop_zone_inner(
     pane_id: Option<u64>,
     t: &Theme,
 ) -> El {
-    let lang = state.settings.lang();
     let drop_pane = pane_id.unwrap_or(u64::MAX);
     let drop_owner = owner.clone();
     let accepts_owner = owner.clone();
@@ -786,28 +785,33 @@ fn file_drop_zone_inner(
             state.compose.drop_hover_pane = over.then_some(drop_pane);
         });
     if state.compose.drop_hover && state.compose.drop_hover_pane == Some(drop_pane) {
-        pane.push_child(
-            col()
-                .key(super::pane_key(pane_id, "file-drop-backdrop"))
-                .role("status")
-                .label(tr(lang, DROP_FILES_HERE))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .gap(8.0)
-                .child(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .fill(t.surface0)
-                        .opacity(0.7),
-                )
-                .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
-                .child(
-                    text(tr(lang, DROP_FILES_HERE))
-                        .font(type_scale::base_medium())
-                        .color(t.foreground),
-                ),
-        );
+        let key = super::pane_key(pane_id, "file-drop-backdrop");
+        pane.push_child(file_drop_backdrop(key, state, t));
     }
     pane
+}
+
+/// Dims what files are dragged over and asks for the drop.
+pub(super) fn file_drop_backdrop(key: String, state: &State, t: &Theme) -> El {
+    let label = tr(state.settings.lang(), DROP_FILES_HERE);
+    col()
+        .key(key)
+        .role("status")
+        .label(label)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .gap(8.0)
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(t.surface0)
+                .opacity(0.7),
+        )
+        .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
+        .child(
+            text(label)
+                .font(type_scale::base_medium())
+                .color(t.foreground),
+        )
 }
 
 fn attachment_tray(

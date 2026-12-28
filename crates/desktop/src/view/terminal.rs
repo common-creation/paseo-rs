@@ -3,11 +3,14 @@
 //! palette, typed keys and pastes sent to the host, wheel scrollback, mouse reports, text
 //! selection and the input method's composition.
 
+use std::path::PathBuf;
+
 use rune::{Drag, El, ImePurpose, Key, PointerButton, Span, el, text};
 
 use crate::i18n::tr;
 use crate::state::State;
 use crate::terminal::{self, Palette, view_key};
+use crate::terminal_files;
 use crate::theme::{Theme, type_scale};
 
 /// Inset of the grid inside the pane (upstream's terminal container padding).
@@ -183,6 +186,13 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
     let hover_id = terminal_id.to_owned();
     let focus_id = terminal_id.to_owned();
     let leave_id = terminal_id.to_owned();
+    let drop_id = terminal_id.to_owned();
+    let accepts_id = terminal_id.to_owned();
+    let over_id = terminal_id.to_owned();
+    if state.terminals.drop_hover.as_deref() == Some(terminal_id) {
+        let key = format!("{}-file-drop", view_key(terminal_id));
+        screen = screen.child(super::composer::file_drop_backdrop(key, state, t));
+    }
     screen
         .key(view_key(terminal_id))
         .grow(1.0)
@@ -203,6 +213,18 @@ pub(super) fn panel(state: &State, terminal_id: &str, t: &Theme) -> El {
             terminal::focus_changed(state, &focus_id, focused);
         })
         .on_key(move |state: &mut State, event, tx| on_key(state, &key_id, event, tx))
+        .on_drop_files(move |state: &mut State, paths: &[PathBuf], tx| {
+            state.terminals.drop_hover = None;
+            terminal_files::dropped(state, &drop_id, paths);
+            tx.focus(view_key(&drop_id), false);
+        })
+        .accepts_drag(move |state: &State, _paths| {
+            let view = state.terminals.views.get(&accepts_id);
+            view.is_some_and(|view| view.error.is_none())
+        })
+        .on_drop_hover(move |state: &mut State, over: bool, _tx| {
+            state.terminals.drop_hover = over.then(|| over_id.clone());
+        })
         .on_wheel(move |state: &mut State, event, tx| {
             tx.instant();
             terminal::wheel(
@@ -451,18 +473,7 @@ fn on_key(state: &mut State, terminal_id: &str, event: &rune::KeyEvent, tx: &mut
     }
     // ⌘V on macOS, Ctrl+V or Ctrl+Shift+V elsewhere (upstream's terminal paste chords).
     if event.is_command('v') {
-        let id = terminal_id.to_owned();
-        tx.read_clipboard(move |state: &mut State, content, _tx| {
-            let bracketed = state
-                .terminals
-                .views
-                .get(&id)
-                .is_some_and(|view| view.screen.bracketed_paste());
-            let text = content.text();
-            if !text.is_empty() {
-                terminal::input(state, &id, terminal::paste_data(text, bracketed));
-            }
-        });
+        terminal_files::paste_clipboard(state, terminal_id, tx);
         return true;
     }
     if matches!(event.key, Key::Modifier { .. }) {
@@ -475,6 +486,9 @@ fn on_key(state: &mut State, terminal_id: &str, event: &rune::KeyEvent, tx: &mut
         .is_some_and(|view| view.screen.application_cursor());
     match terminal::encode_key(event, tx.key_base(), application_cursor) {
         Some(data) => {
+            if data.contains('\x03') {
+                terminal_files::cancel(state, terminal_id);
+            }
             terminal::input(state, terminal_id, data);
             true
         }

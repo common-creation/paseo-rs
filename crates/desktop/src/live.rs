@@ -412,9 +412,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
                 endpoint,
                 connect_listen,
-                local_daemon: _,
+                local_daemon,
                 home,
             } => {
+                if local_daemon {
+                    state.row_actions.own_daemon = Some(server_id.clone());
+                }
                 state.connect_drafts(&server_id, &endpoint);
                 state.connect_layout(&server_id, &endpoint);
                 state.supports_rewind = supports_rewind;

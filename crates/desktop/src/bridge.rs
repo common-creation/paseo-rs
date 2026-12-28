@@ -693,6 +693,14 @@ pub enum PullRequestRead {
     },
 }
 
+/// What an upload sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadSource {
+    /// A file of this machine, read when the upload starts.
+    File(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
@@ -1283,7 +1291,7 @@ pub enum BridgeCommand {
     UploadRemoteFile {
         server_id: String,
         attachment_id: u64,
-        path: PathBuf,
+        source: UploadSource,
         file_name: String,
         mime_type: String,
     },
@@ -1392,7 +1400,7 @@ pub enum BridgeCommand {
     /// Upload a file for a composer attachment (`file.upload.request` and binary frames).
     UploadFile {
         attachment_id: u64,
-        path: PathBuf,
+        source: UploadSource,
         file_name: String,
         mime_type: String,
     },
@@ -5453,7 +5461,7 @@ enum ComposerCommand {
     },
     UploadFile {
         attachment_id: u64,
-        path: PathBuf,
+        source: UploadSource,
         file_name: String,
         mime_type: String,
     },
@@ -9828,7 +9836,7 @@ async fn run_connected(
                                 }
                                 Ok(BridgeCommand::UploadFile {
                                     attachment_id,
-                                    path,
+                                    source,
                                     file_name,
                                     mime_type,
                                 }) => {
@@ -9837,7 +9845,7 @@ async fn run_connected(
                                         &composer_commands,
                                         ComposerCommand::UploadFile {
                                             attachment_id,
-                                            path,
+                                            source,
                                             file_name,
                                             mime_type,
                                         },
@@ -10427,7 +10435,7 @@ async fn run_connected(
                                 Ok(BridgeCommand::UploadRemoteFile {
                                     server_id,
                                     attachment_id,
-                                    path,
+                                    source,
                                     file_name,
                                     mime_type,
                                 }) => {
@@ -10440,7 +10448,7 @@ async fn run_connected(
                                                 let event = bridge_composer::upload_file(
                                                     &mut client,
                                                     attachment_id,
-                                                    path,
+                                                    source,
                                                     file_name,
                                                     mime_type,
                                                     &connector.lang,
@@ -11809,14 +11817,14 @@ async fn run_composer_command(
         }
         ComposerCommand::UploadFile {
             attachment_id,
-            path,
+            source,
             file_name,
             mime_type,
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::upload_file(
                 &mut client,
                 attachment_id,
-                path,
+                source,
                 file_name,
                 mime_type,
                 lang,
@@ -19819,7 +19827,7 @@ mod disconnected_command_tests {
         let sends = [
             BridgeCommand::UploadFile {
                 attachment_id: 7,
-                path: PathBuf::from("/tmp/report.pdf"),
+                source: UploadSource::File(PathBuf::from("/tmp/report.pdf")),
                 file_name: "report.pdf".to_owned(),
                 mime_type: "application/pdf".to_owned(),
             },

@@ -27,6 +27,8 @@ pub(crate) struct RowActions {
     /// The host checks what an archive would lose.
     pub(crate) archive_warnings: bool,
     pub(crate) local: bool,
+    /// The server id of the daemon this app runs itself, once it answered.
+    pub(crate) own_daemon: Option<String>,
     pub(crate) project: crate::sidebar_project_menu::ProjectActions,
     renames: BTreeMap<String, Rename>,
     reading: BTreeSet<String>,
