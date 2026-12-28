@@ -363,6 +363,17 @@ async fn admission_and_cors() {
         200,
     )
     .await;
+
+    let owner = crate::transport::owner_addr(&daemon).await;
+    let mut socket = TcpStream::connect(owner).await.unwrap();
+    let request = format!(
+        "POST /_internal/mcp/agents HTTP/1.1\r\nHost: {owner}\r\n{JSON}Content-Length: {}\r\n\r\n{ping}",
+        ping.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     daemon.shutdown().await.unwrap();
 }
 

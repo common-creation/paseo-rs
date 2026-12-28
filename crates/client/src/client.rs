@@ -3783,6 +3783,9 @@ fn resolve_proof(
     identity: &ClientIdentity,
     home: &Path,
 ) -> Result<Proof, ClientError> {
+    if crate::target::is_owner_endpoint(endpoint, home) {
+        return Ok(Proof::default());
+    }
     let invite = match &identity.entered {
         Some(Entered::Invite(invite)) => Some(invite.clone()),
         Some(Entered::Password(_)) => None,
@@ -3823,6 +3826,10 @@ pub(crate) fn resolve_auth(
     identity: &ClientIdentity,
     home: &Path,
 ) -> Option<HelloAuth> {
+    // The daemon knows its owner by where they connect.
+    if crate::target::is_owner_endpoint(endpoint, home) {
+        return None;
+    }
     match &identity.entered {
         Some(Entered::Password(password)) => {
             return Some(HelloAuth::Password {
@@ -3842,8 +3849,12 @@ pub(crate) fn resolve_auth(
             password: password.clone(),
         });
     }
-    let listen = crate::read_running_lock(home).ok()?.listen?;
-    if !crate::endpoint_matches_published_listen(endpoint, &listen) {
+    // Only a daemon before the owner endpoint takes the token of this machine.
+    let lock = crate::read_running_lock(home).ok()?;
+    let listen = lock.listen.filter(|_| lock.owner_endpoint.is_none())?;
+    if !endpoint.stays_on_this_machine()
+        || !crate::endpoint_matches_published_listen(endpoint, &listen)
+    {
         return None;
     }
     paseo_core::auth::read_local_credential(home).map(|token| HelloAuth::LocalCredential { token })

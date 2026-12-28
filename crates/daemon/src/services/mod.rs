@@ -99,7 +99,6 @@ pub(crate) struct LaunchState {
     /// IPv6 `::` dual-stack mode recorded right after the main listener bound.
     pub(crate) main_dual_stack: bool,
     pub(crate) password: Arc<password::PasswordStore>,
-    pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
     pub(crate) started_at: String,
     pub(crate) server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
@@ -141,10 +140,6 @@ pub(crate) struct DaemonServices {
 }
 
 impl DaemonServices {
-    pub(crate) fn matches_local_credential(&self, token: &str) -> bool {
-        paseo_core::auth::tokens_equal(&self.launch.local_credential, token)
-    }
-
     /// The link that pairs a client with this daemon. `None` while the relay is off.
     pub(crate) fn pairing_offer(&self) -> Result<Option<String>, String> {
         let Some(relay) = self.daemon_config.relay().filter(|relay| relay.enabled) else {

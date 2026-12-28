@@ -138,32 +138,25 @@ pub(crate) struct HttpRejection(
 );
 
 impl PasswordStore {
-    pub(crate) async fn authorize_http(
-        &self,
-        header: Option<&str>,
-        bypass: impl FnOnce(&str) -> bool,
-    ) -> Result<(), HttpRejection> {
+    pub(crate) async fn authorize_http(&self, header: Option<&str>) -> Result<(), HttpRejection> {
         use tokio_tungstenite::tungstenite::http::StatusCode;
         let hash = self.hash();
         if hash.is_none() && !self.access.is_protected() {
             return Ok(());
         }
         let mut parts = header.unwrap_or_default().split_ascii_whitespace();
-        if let (Some("Bearer"), Some(token), None) = (parts.next(), parts.next(), parts.next()) {
-            if bypass(token) {
-                return Ok(());
-            }
-            if let Some(hash) = &hash {
-                match self.verify(token.to_owned(), hash).await {
-                    Ok(true) => return Ok(()),
-                    Err(_) => {
-                        return Err(HttpRejection(
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "Too many authentication attempts",
-                        ));
-                    }
-                    Ok(false) => {}
+        if let (Some("Bearer"), Some(token), None) = (parts.next(), parts.next(), parts.next())
+            && let Some(hash) = &hash
+        {
+            match self.verify(token.to_owned(), hash).await {
+                Ok(true) => return Ok(()),
+                Err(_) => {
+                    return Err(HttpRejection(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many authentication attempts",
+                    ));
                 }
+                Ok(false) => {}
             }
         }
         Err(HttpRejection(StatusCode::UNAUTHORIZED, "Unauthorized"))

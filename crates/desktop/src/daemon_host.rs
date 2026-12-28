@@ -38,6 +38,8 @@ pub trait DaemonLauncher: fmt::Debug + Send + Sync {
 /// A daemon this process started and must shut down.
 pub trait OwnedDaemon: Send + Sync {
     fn listen_address(&self) -> String;
+    /// Where the programs of this user connect as the owner of the daemon.
+    fn owner_endpoint(&self) -> Option<String>;
     /// Listen address to reuse when the daemon is restarted.
     fn restart_listen(&self) -> String;
     /// Resolves when the daemon asks to be restarted.

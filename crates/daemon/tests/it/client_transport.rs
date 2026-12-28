@@ -50,7 +50,7 @@ async fn unix_socket_explicit_and_discovered_through_pid_lock() {
     };
     let target = resolve_connection_target_with_env(&instance, |_| None).unwrap();
     assert_eq!(target.client_home, home.path());
-    assert_eq!(target.listen, home.path().join("p.sock").to_str().unwrap());
+    assert_eq!(Some(target.listen.as_str()), handle.owner_endpoint());
     round_trip(connect(&target.listen, &home, &identity()).await.unwrap()).await;
     shutdown_cleanly(handle).await;
 }
@@ -84,14 +84,16 @@ async fn relative_unix_socket_discovery_and_download() {
         home: home.path().to_owned(),
     };
     let target = resolve_connection_target_with_env(&instance, |_| None).unwrap();
-    assert_eq!(target.listen, cwd.join("p.sock").to_str().unwrap());
-    let mut client = connect(&target.listen, &home, &identity()).await.unwrap();
+    assert_eq!(Some(target.listen.as_str()), handle.owner_endpoint());
+    let listen = handle.listen_address();
+    assert_eq!(listen, cwd.join("p.sock").to_str().unwrap());
+    let mut client = connect(&listen, &home, &identity()).await.unwrap();
     let reply = bounded(client.file_download_token(cwd.to_str().unwrap(), "test.txt"))
         .await
         .unwrap();
     let token = reply.token.0.unwrap();
     for status in [200, 403] {
-        let mut socket = bounded(tokio::net::UnixStream::connect(&target.listen))
+        let mut socket = bounded(tokio::net::UnixStream::connect(&listen))
             .await
             .unwrap();
         let request =
@@ -113,7 +115,7 @@ async fn relative_unix_socket_discovery_and_download() {
 }
 
 #[tokio::test]
-async fn password_admission_and_local_credential_precedence() {
+async fn password_admission_of_the_network_and_of_the_owner() {
     let home = tempfile::tempdir().unwrap();
     let hash = bcrypt_hash("let.me.in", 4).unwrap();
     fs::write(
@@ -125,14 +127,16 @@ async fn password_admission_and_local_credential_precedence() {
     let listen = handle.local_addr().to_string();
     let other = tempfile::tempdir().unwrap();
     let mut options = identity();
-    assert!(matches!(
-        connect(&listen, &other, &options).await,
-        Err(ClientError::PasswordRequired)
-    ));
-    round_trip(connect(&listen, &home, &options).await.unwrap()).await;
+    // A token left behind by an older release opens nothing.
+    fs::write(home.path().join("local-credential"), "t".repeat(43)).unwrap();
+    for home in [&home, &other] {
+        assert!(matches!(
+            connect(&listen, home, &options).await,
+            Err(ClientError::PasswordRequired)
+        ));
+    }
 
-    // Explicit passwords override the local credential. Exercise both an
-    // upgrade rejection and hello.rejected for a hello-only password.
+    // Exercise both an upgrade rejection and hello.rejected for a hello-only password.
     for wrong in ["wrong", "wrong password"] {
         options.password = Some(wrong.into());
         assert!(matches!(
@@ -142,6 +146,12 @@ async fn password_admission_and_local_credential_precedence() {
     }
     let endpoint = format!("tcp://{listen}?password=let.me.in");
     round_trip(connect(&endpoint, &other, &options).await.unwrap()).await;
+    // Where the owner connects no password is asked for or told.
+    options.password = Some("wrong".into());
+    let owner = handle.owner_endpoint().unwrap();
+    let client = connect(owner, &home, &options).await.unwrap();
+    assert_eq!(client.server_info().local_credential_auth, Some(true));
+    round_trip(client).await;
     options.password = Some("let.me.in".into());
     round_trip(connect(&listen, &other, &options).await.unwrap()).await;
     shutdown_cleanly(handle).await;

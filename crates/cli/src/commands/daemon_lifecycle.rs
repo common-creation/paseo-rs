@@ -535,7 +535,9 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
             // Shutdown removes the lock before startup republishes the listener.
             let listen = match &target {
                 DaemonTarget::Instance { home } => {
-                    let Some(address) = live_lock(home)?.and_then(|lock| lock.listen) else {
+                    let lock = live_lock(home)?;
+                    let address = lock.as_ref().and_then(paseo_client::connect_address);
+                    let Some(address) = address.map(str::to_owned) else {
                         sleep(POLL).await;
                         continue;
                     };
@@ -739,9 +741,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             ));
         }
         if keep_terminals {
-            let listen = record
-                .listen
-                .as_deref()
+            let listen = paseo_client::connect_address(record)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     CliError::new(
@@ -857,6 +857,7 @@ mod tests {
             hostname: "localhost".into(),
             uid: 501.0,
             listen: Some("127.0.0.1:1".into()),
+            owner_endpoint: None,
             server_id: None,
             desktop_managed: None,
             heartbeat: None,

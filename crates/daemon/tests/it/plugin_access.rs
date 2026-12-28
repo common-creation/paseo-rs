@@ -1,4 +1,5 @@
 //! Plugins that decide who may connect, and hear who did.
+use crate::transport::{connect_as_owner, owner_addr, valid_hello};
 use crate::workspace_rpc::{Client, offline};
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{
@@ -52,7 +53,7 @@ export default function contribute(server) {
 "#;
 
 struct Fixture {
-    home: TempDir,
+    _home: TempDir,
     daemon: DaemonHandle,
     client: Client,
 }
@@ -95,7 +96,7 @@ impl Fixture {
             .await;
         assert_eq!(reply["plugin"]["status"], "running", "{reply}");
         Self {
-            home,
+            _home: home,
             daemon,
             client,
         }
@@ -292,10 +293,8 @@ async fn plugins_refuse_connections() {
         )
     );
     assert_eq!(f.refused(json!({})).await.0, None);
-    // This computer's own credential stays a way in.
-    let token = paseo_core::auth::read_local_credential(f.home.path()).unwrap();
-    let auth = json!({"kind":"localCredential","token":token});
-    let mut socket = hello(&f.daemon, json!({"clientId":"local","auth":auth})).await;
+    // The owner at this computer still gets in.
+    let mut socket = connect_as_owner(&f.daemon, valid_hello()).await;
     let Message::Text(info) = socket.next().await.unwrap().unwrap() else {
         panic!("expected a frame");
     };
@@ -675,9 +674,7 @@ async fn sign_in(source: &str) {
         frame.unwrap()["message"],
         "Required access authenticator failed"
     );
-    let token = paseo_core::auth::read_local_credential(f.home.path()).unwrap();
-    let auth = json!({"kind":"localCredential","token":token});
-    let mut local = hello(&f.daemon, json!({"clientId":"local","auth":auth})).await;
+    let mut local = connect_as_owner(&f.daemon, valid_hello()).await;
     admitted(&mut local).await;
     f.shutdown().await;
 }
@@ -909,7 +906,7 @@ async fn decide_on_http(source: &str) {
 
     let mut f = Fixture::new(source).await;
     let address = f.daemon.local_addr();
-    let status = async |header: &str| {
+    let status_at = async |address: std::net::SocketAddr, header: &str| {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let request = format!("GET /api/status HTTP/1.1\r\nHost: {address}\r\n{header}\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -919,6 +916,7 @@ async fn decide_on_http(source: &str) {
         let code: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
         (code, serde_json::from_str::<Value>(body).unwrap())
     };
+    let status = async |header: &str| status_at(address, header).await;
     let (code, body) = status("X-User: new\r\n").await;
     let action = json!({"type":"open_url","url":"https://example.com/sign-in"});
     assert_eq!(
@@ -948,11 +946,8 @@ async fn decide_on_http(source: &str) {
     f.event(|event| event["request"]["authMethod"] == "unprotected")
         .await;
 
-    // The plugins rule on this computer's own credential too.
-    let token = paseo_core::auth::read_local_credential(f.home.path()).unwrap();
-    for (user, code) in [("X-User: bad\r\n", 403), ("", 200)] {
-        let own = format!("{user}Authorization: Bearer {token}\r\n");
-        assert_eq!(status(&own).await.0, code);
-    }
+    // The plugins have no say about the owner at this computer.
+    let owner = owner_addr(&f.daemon).await;
+    assert_eq!(status_at(owner, "X-User: bad\r\n").await.0, 200);
     f.shutdown().await;
 }

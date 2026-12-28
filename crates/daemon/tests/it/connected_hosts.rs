@@ -1194,6 +1194,7 @@ async fn routed_chunked_reply_over_protected_unix_carrier() {
     let mut identity = ClientIdentity::new(ClientType::Cli, "cli", "1", "unix-id");
     // Force the daemon to chunk the reply even though the repeated bytes compress well.
     identity.frame_codecs = Some(vec![]);
+    identity.password = Some("manager-password".into());
     let deadline = Duration::from_secs(10);
     let mut admin = DaemonClient::connect(&endpoint, ah.path(), deadline, &identity)
         .await

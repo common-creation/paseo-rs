@@ -95,6 +95,8 @@ impl Denied {
 
 /// What a hello offers besides the key of its device.
 pub(super) struct Offer {
+    /// It came in where only the owner can connect.
+    pub(super) owner: bool,
     /// The hash that the token of the upgrade request matched.
     pub(super) pre_admitted: Option<String>,
     pub(super) auth: Option<HelloAuth>,
@@ -216,7 +218,7 @@ pub(crate) async fn http(
         None => {
             let password = &services.password;
             password
-                .authorize_http(header, |token| services.matches_local_credential(token))
+                .authorize_http(header)
                 .await
                 .map_err(|HttpRejection(status, error)| (status, json!({"error": error})))?;
             let method = if password.configured() || password.access.is_protected() {
@@ -311,6 +313,7 @@ pub(super) async fn resolve(
     device: Option<Device>,
 ) -> Result<Admitted, Denied> {
     let Offer {
+        owner,
         pre_admitted,
         auth,
         invite,
@@ -323,17 +326,15 @@ pub(super) async fn resolve(
             hash,
         })
     };
+    if owner {
+        return admitted(AuthMethod::LocalCredential, Principal::owner(None), None);
+    }
     // A client may repeat the password in the hello to have its device enrolled.
     if let Some(hash) = pre_admitted
         && !(device.is_some() && matches!(auth, Some(HelloAuth::Password { .. })))
     {
         let owner = Principal::owner(device);
         return admitted(AuthMethod::HeaderBearer, owner, Some(hash));
-    }
-    if let Some(HelloAuth::LocalCredential { token }) = &auth
-        && services.matches_local_credential(token)
-    {
-        return admitted(AuthMethod::LocalCredential, Principal::owner(None), None);
     }
     if let Some(InviteToken(token)) = invite {
         return redeem(services, token, device).await;

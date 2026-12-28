@@ -620,7 +620,7 @@ async fn live_tailnet_listener_requires_daemon_password() {
         .unwrap();
     let identity = ClientIdentity::new(paseo_protocol::ClientType::Cli, "cli", "1", "tailnet-id");
     let mut admin = DaemonClient::connect(
-        &daemon.listen_address(),
+        daemon.owner_endpoint().unwrap(),
         home.path(),
         Duration::from_secs(10),
         &identity,

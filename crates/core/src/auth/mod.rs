@@ -19,24 +19,6 @@ pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
-    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(6));
-    let mut bits = 0;
-    let mut buffer = 0u16;
-    for &byte in bytes {
-        buffer = (buffer << 8) | u16::from(byte);
-        bits += 8;
-        while bits >= 6 {
-            bits -= 6;
-            out.push(alphabet[((buffer >> bits) & 63) as usize] as char);
-        }
-    }
-    if bits != 0 {
-        out.push(alphabet[((buffer << (6 - bits)) & 63) as usize] as char);
-    }
-    out
-}
-
 /// Passwords outside the HTTP token alphabet travel only in hello.auth.
 pub fn bearer_headers(password: Option<&str>) -> Option<[(&'static str, String); 2]> {
     let token = password.filter(|s| {

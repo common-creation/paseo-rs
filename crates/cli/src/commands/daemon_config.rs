@@ -149,7 +149,7 @@ async fn apply_saved(home: &Path) -> Result<Value, CliError> {
         })
     };
     let listen = match read_running_lock(home) {
-        Ok(lock) => lock.listen,
+        Ok(lock) => paseo_client::connect_address(&lock).map(str::to_owned),
         Err(e) if e.code == "DAEMON_NOT_RUNNING" => None,
         Err(e) => return Err(e),
     };

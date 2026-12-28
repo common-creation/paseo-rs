@@ -31,7 +31,7 @@ mod hub;
 pub(crate) mod listener;
 mod relay;
 mod rights;
-use listener::Listener;
+use listener::{Listener, Origin};
 use tokio::io::DuplexStream;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
@@ -255,6 +255,7 @@ pub struct DaemonHandle {
     signals: DaemonSignals,
     server_info: Arc<ServerInfoStatusPayload>,
     local_addr: Option<SocketAddr>,
+    owner_endpoint: Option<String>,
     restart_listen: String,
     runtime: Arc<DaemonRuntime>,
 }
@@ -318,6 +319,11 @@ impl DaemonHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
             .expect("local_addr requires a TCP main listener")
+    }
+
+    /// Where the programs of this user connect as the owner.
+    pub fn owner_endpoint(&self) -> Option<&str> {
+        self.owner_endpoint.as_deref()
     }
 
     /// The primary endpoint advertised in paseo.pid.
@@ -697,7 +703,7 @@ async fn start_daemon_internal(
         .take()
         .filter(|_| !options.desktop_managed);
     let acquisition_home = home.clone();
-    let (mut acquisition, password) = tokio::task::spawn_blocking(move || {
+    let (acquisition, password) = tokio::task::spawn_blocking(move || {
         let acquisition = acquire_daemon_lock(&acquisition_home, options.desktop_managed)?;
         match PasswordStore::load(&acquisition_home, password_env) {
             Ok(store) => Ok((acquisition, Arc::new(store))),
@@ -717,7 +723,27 @@ async fn start_daemon_internal(
         #[cfg(windows)]
         listener::Target::Pipe(_) => None,
     };
-    let listener = match Listener::bind(main).await {
+    let owner_only = listener::is_owner_target(&home, &main);
+    let owner_listener = match Listener::bind_owner(&home) {
+        Ok(listener) => Some(listener),
+        Err(source) if owner_only => {
+            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
+            return Err(DaemonError::Bind {
+                listen: config.listen,
+                source,
+            });
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Failed to start the local owner listener; continuing without it");
+            None
+        }
+    };
+    let owner_endpoint = owner_listener.as_ref().map(|owner| owner.address().0);
+    let (main, owner_listener) = match owner_listener {
+        Some(owner) if owner_only => (Ok(owner), None),
+        owner => (Listener::bind(main).await, owner),
+    };
+    let listener = match main {
         Ok(listener) => listener,
         Err(source) => {
             cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
@@ -761,7 +787,6 @@ async fn start_daemon_internal(
         main_tcp,
         main_dual_stack,
         password,
-        local_credential: std::mem::take(&mut acquisition.local_credential),
         options,
         started_at: acquisition.lock_started_at.clone(),
         server_info: server_info.clone(),
@@ -827,6 +852,7 @@ async fn start_daemon_internal(
     }
     let update_home = home.clone();
     let update_listen = services.bound_listen().to_owned();
+    let published_owner = owner_endpoint.clone();
     let incoming = services
         .network
         .start(&config.listen, extras, &services)
@@ -837,6 +863,7 @@ async fn start_daemon_internal(
             update_home,
             PidLockUpdate::Ready {
                 listen: update_listen,
+                owner_endpoint: published_owner,
                 server_id: update_server_id,
             },
             None,
@@ -936,8 +963,14 @@ async fn start_daemon_internal(
         websocket_config,
     };
     tasks.accept_tasks.spawn(hub.run());
+    let main_origin = if owner_only {
+        Origin::Owner
+    } else {
+        Origin::Anyone
+    };
     tasks.accept_tasks.spawn(accept_loop(
-        listener,
+        (listener, main_origin),
+        owner_listener,
         incoming,
         services.clone(),
         hello_timeout,
@@ -963,6 +996,7 @@ async fn start_daemon_internal(
         signals,
         server_info,
         local_addr,
+        owner_endpoint,
         restart_listen,
         runtime,
     })
@@ -1034,7 +1068,6 @@ pub(crate) async fn bind_extra(extra: &ExtraListener) -> Option<Listener> {
 }
 
 struct StartupLock {
-    local_credential: String,
     machine_kind: Option<&'static str>,
     lock_started_at: String,
     server_id: String,
@@ -1089,8 +1122,6 @@ fn acquire_daemon_lock(home: &Path, managed: bool) -> Result<StartupLock, Daemon
             })?;
         Ok::<_, DaemonError>(StartupLock {
             machine_kind: paseo_core::machine_kind::host_machine_kind(),
-            local_credential: paseo_core::auth::write_local_credential(home)
-                .map_err(|source| DaemonError::PidLockIo { source })?,
             lock_started_at: lock.started_at,
             server_id: get_or_create_server_id(home),
             hostname,
@@ -1108,11 +1139,6 @@ fn acquire_daemon_lock(home: &Path, managed: bool) -> Result<StartupLock, Daemon
 }
 
 fn cleanup_daemon_lock(home: &Path, started_at: Option<&str>) {
-    if let Ok(Some(lock)) = get_pid_lock_info(home)
-        && Some(lock.started_at.as_str()) == started_at
-    {
-        paseo_core::auth::remove_local_credential(home);
-    }
     release_pid_lock(home, None, started_at);
 }
 
@@ -1424,7 +1450,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         desktop_managed: Some(startup.desktop_managed),
         password_configured: Some(false),
         password_managed_by_env: Some(false),
-        local_credential_auth: Some(true),
+        local_credential_auth: Some(false),
         capabilities: Some(paseo_protocol::ServerCapabilities {
             voice: None,
             pull_request_writes: Some(
@@ -1639,6 +1665,7 @@ fn permission_ceiling(
 
 fn encode_server_info(
     base: &ServerInfoStatusPayload,
+    local_credential: bool,
     effective_permissions: &[DaemonPermission],
     configured: bool,
     source: Option<String>,
@@ -1647,6 +1674,7 @@ fn encode_server_info(
     let mut payload = base.clone();
     payload.extra.extend(account);
     payload.password_configured = Some(configured);
+    payload.local_credential_auth = Some(local_credential);
     payload.source_id = source;
     payload.permissions = Some(effective_permissions.to_vec());
     let message = WSOutboundMessage::Session {
@@ -1670,8 +1698,10 @@ fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig
 pub(crate) mod admission;
 use admission::{Challenge, Denied, Offer};
 
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
-    listener: Listener,
+    (listener, main_origin): (Listener, Origin),
+    owner_listener: Option<Listener>,
     mut extras: mpsc::Receiver<crate::services::network_tunnel::listeners::Accepted>,
     services: Arc<DaemonServices>,
     hello_timeout: Duration,
@@ -1680,21 +1710,29 @@ async fn accept_loop(
     websocket_config: WebSocketConfig,
 ) {
     loop {
-        let (stream, removed) = tokio::select! {
+        let owner = async {
+            match &owner_listener {
+                Some(listener) => listener.accept().await,
+                None => std::future::pending().await,
+            }
+        };
+        let (accepted, origin) = tokio::select! {
             _ = signals.shutdown.changed() => break,
-            Some((stream, removed)) = extras.recv() => (stream, Some(removed)),
-            result = listener.accept() => match result {
-                Ok(stream) => (stream, None),
-                Err(_) => {
-                    time::sleep(Duration::from_millis(10)).await;
-                    continue;
-                }
-            },
+            Some((stream, removed)) = extras.recv() => {
+                (Ok((stream, Some(removed))), Origin::Anyone)
+            }
+            result = owner => (result.map(|stream| (stream, None)), Origin::Owner),
+            result = listener.accept() => (result.map(|stream| (stream, None)), main_origin),
+        };
+        let Ok((stream, removed)) = accepted else {
+            time::sleep(Duration::from_millis(10)).await;
+            continue;
         };
         let mut tasks = connections.lock().await;
         while tasks.try_join_next().is_some() {}
         tasks.spawn(run_connection(
             stream,
+            origin,
             removed,
             services.shared_server_info(),
             services.clone(),
@@ -1705,8 +1743,10 @@ async fn accept_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_connection(
     stream: listener::Incoming,
+    origin: Origin,
     removed: Option<watch::Receiver<()>>,
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
@@ -1729,7 +1769,7 @@ async fn run_connection(
         listener::Incoming::Pipe(_) => Peer::LocalIpc,
     };
     let mut headers = BTreeMap::new();
-    let Some(stream) = stream.websocket(&services).await else {
+    let Some(stream) = stream.websocket(&services, origin).await else {
         return;
     };
     let mut bearer = None;
@@ -1779,25 +1819,27 @@ async fn run_connection(
         Err(_) => return,
     };
 
-    let pre_admitted = if let (Some(token), Some(hash)) = (bearer, services.password.hash()) {
-        let result = services.password.verify(token, &hash).await;
-        if !matches!(result, Ok(true)) {
-            let (code, reason) = match result {
-                Err(_) => admission::THROTTLED,
-                _ => (admission::AUTH_FAILED, "Incorrect password"),
-            };
-            let _ = websocket
-                .close(Some(CloseFrame {
-                    code: CloseCode::from(code),
-                    reason: reason.into(),
-                }))
-                .await;
-            return;
-        }
-        Some(hash)
-    } else {
-        None
-    };
+    let owner = origin == Origin::Owner;
+    let pre_admitted =
+        if let (Some(token), Some(hash), false) = (bearer, services.password.hash(), owner) {
+            let result = services.password.verify(token, &hash).await;
+            if !matches!(result, Ok(true)) {
+                let (code, reason) = match result {
+                    Err(_) => admission::THROTTLED,
+                    _ => (admission::AUTH_FAILED, "Incorrect password"),
+                };
+                let _ = websocket
+                    .close(Some(CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.into(),
+                    }))
+                    .await;
+                return;
+            }
+            Some(hash)
+        } else {
+            None
+        };
     let (writer, reader) = websocket.split();
     // Only runtime removal ends the reader. Daemon shutdown must send the 1001 close.
     let reader = Box::pin(reader.take_until(async move {
@@ -1816,6 +1858,7 @@ async fn run_connection(
         signals,
         hello_timeout,
         SessionAdmission {
+            owner,
             pre_admitted,
             peer,
             headers,
@@ -1827,6 +1870,8 @@ async fn run_connection(
 
 #[derive(Default)]
 pub(crate) struct SessionAdmission {
+    /// It came in where only the owner of the daemon can connect.
+    owner: bool,
     plugin_id: Option<PluginId>,
     pre_admitted: Option<String>,
     peer: Peer,
@@ -2354,16 +2399,14 @@ async fn receive_hello(
         && ctx.plugin_id.is_none()
         && connection.admission.hub.is_none()
         && connection.admission.parent.is_none()
+        && !connection.admission.owner
         && connection.admission.pre_admitted.is_none();
     let asks_plugins = unknown
         && match auth {
             Some(HelloAuth::Plugin { .. }) => true,
             Some(HelloAuth::Password { .. }) => false,
-            // This computer's own credential stays a way in, whatever the plugins say.
-            Some(HelloAuth::LocalCredential { token }) => {
-                invite.is_none() && !services.matches_local_credential(token)
-            }
-            None => invite.is_none(),
+            // A daemon before the owner listener took the token. This one does not.
+            Some(HelloAuth::LocalCredential { .. }) | None => invite.is_none(),
         };
     let mut authenticated = None;
     if asks_plugins {
@@ -2389,7 +2432,7 @@ async fn receive_hello(
             || connection.admission.parent.is_some()
             || connection.admission.hub.is_some()
             || ctx.plugin_id.is_some()
-            || matches!(auth, Some(HelloAuth::LocalCredential { .. })) =>
+            || connection.admission.owner =>
         {
             None
         }
@@ -2471,6 +2514,7 @@ async fn receive_hello(
                 Ok(admitted)
             } else {
                 let offer = Offer {
+                    owner: connection.admission.owner,
                     pre_admitted: connection.admission.pre_admitted.take(),
                     auth,
                     invite,
@@ -2594,6 +2638,7 @@ async fn receive_hello(
     };
     let server_info = encode_server_info(
         server_info,
+        method == AuthMethod::LocalCredential,
         &negotiated_permissions,
         services.password.configured(),
         ctx.hosts.hello(&info, routed, producer),
@@ -2959,7 +3004,6 @@ mod tests {
         #[test]
         fn server_advertises_tea_writes() {
             let info = build_server_info(&StartupLock {
-                local_credential: String::new(),
                 machine_kind: None,
                 lock_started_at: String::new(),
                 server_id: "test".into(),
@@ -2976,7 +3020,6 @@ mod tests {
     #[test]
     fn server_advertises_nested_provider_subagents() {
         let info = build_server_info(&StartupLock {
-            local_credential: String::new(),
             machine_kind: None,
             lock_started_at: String::new(),
             server_id: "test".into(),
@@ -2991,7 +3034,6 @@ mod tests {
     #[test]
     fn agent_send_negotiates_provenance_and_active_turn_behaviors() {
         let info = build_server_info(&StartupLock {
-            local_credential: String::new(),
             machine_kind: None,
             lock_started_at: String::new(),
             server_id: "test".into(),

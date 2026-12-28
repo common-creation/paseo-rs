@@ -117,14 +117,24 @@ pub(crate) async fn token(
     .await;
 }
 
+/// Which requests a connection may make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Routes {
+    All,
+    /// All of them, as the owner of the daemon.
+    Owner,
+    /// Just those that agents on this machine make.
+    Agents,
+}
+
 // Read only enough to classify the route, then replay the bytes for either
 // parser. Unlike TCP peek, this also works on fragmented Unix socket requests.
-// `peer` is the TCP client. `agents_only` leaves just the routes local agents call.
+// `peer` is the TCP client.
 pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     (mut reader, mut writer): (R, W),
     services: &DaemonServices,
     peer: Option<std::net::IpAddr>,
-    agents_only: bool,
+    routes: Routes,
 ) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
     let policy = peer.map(|_| &services.daemon_config.policy);
     const PREFIX: &[u8] = b"GET /api/files/download";
@@ -179,10 +189,11 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if mcp.iter().any(|route| selects(route)) {
         let mut reader = BufReader::new(reader);
         let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
-        super::mcp_http::serve(reader, writer, services, policy.is_some(), &head).await?;
+        let from = (policy.is_some(), routes == Routes::Owner);
+        super::mcp_http::serve(reader, writer, services, from, &head).await?;
         return Ok(None);
     }
-    if agents_only {
+    if routes == Routes::Agents {
         // Closing with the request unread would reset the reply.
         tokio::time::timeout_at(deadline, read_head(BufReader::new(reader))).await??;
         reject(&mut writer, "404 Not Found", "Not found").await?;
@@ -253,12 +264,11 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Ok(None);
         }
         let allowed = match peer {
+            _ if routes == Routes::Owner => Ok(()),
             Some(peer) => Box::pin(crate::transport::admission::http(services, peer, &head)).await,
             None => services
                 .password
-                .authorize_http(header("Authorization"), |token| {
-                    services.matches_local_credential(token)
-                })
+                .authorize_http(header("Authorization"))
                 .await
                 .map_err(|super::password::HttpRejection(status, error)| {
                     (status, serde_json::json!({"error": error}))

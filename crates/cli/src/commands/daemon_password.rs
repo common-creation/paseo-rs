@@ -2,9 +2,7 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use paseo_client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, running_daemon_listen};
-use paseo_core::auth::{
-    DAEMON_PASSWORD_COST, MAX_PASSWORD_BYTES, bcrypt_hash, read_local_credential,
-};
+use paseo_core::auth::{DAEMON_PASSWORD_COST, MAX_PASSWORD_BYTES, bcrypt_hash};
 use paseo_core::config::{
     default_persisted_config, parse_persisted_config_str, read_persisted_config_document,
 };
@@ -139,12 +137,12 @@ pub async fn run(remove: bool, global: &GlobalOptions) -> Result<(), CliError> {
         "appliedLive": false, "disconnectedSessionCount": 0,
     });
     let running = match running_daemon_listen(&home) {
-        Ok((_, listen)) => {
-            let mut identity = cli_identity();
-            // Suppress the environment password so hello selects the local token.
-            if read_local_credential(&home).is_some() {
-                identity.password = None;
-            }
+        Ok((lock, listen)) => {
+            let identity = cli_identity();
+            // Older daemons call everyone the local owner, but still ask for the password.
+            let current = identity.password.clone();
+            let current = current.filter(|_| lock.owner_endpoint.is_none());
+            let listen = lock.owner_endpoint.unwrap_or(listen);
             let mut client =
                 DaemonClient::connect(&listen, &home, DEFAULT_REQUEST_TIMEOUT, &identity).await?;
             if client
@@ -154,9 +152,7 @@ pub async fn run(remove: bool, global: &GlobalOptions) -> Result<(), CliError> {
                 .and_then(|f| f.daemon_password_management)
                 == Some(true)
             {
-                let result = client
-                    .set_daemon_password(password, identity.password)
-                    .await;
+                let result = client.set_daemon_password(password, current).await;
                 client.close().await;
                 let response = result.map_err(|e| {
                     let mut err = CliError::from(e);

@@ -121,7 +121,7 @@ async fn assert_reachable(home: &TempDir, host: Option<&str>) {
 }
 
 #[tokio::test]
-async fn live_change_requires_password_but_accepts_home_credential() {
+async fn live_change_requires_password_except_from_the_owner() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start_test_daemon(&home).await;
     let result = success(run(cli(&home, None).arg("set-password"), "new-password\n").await);
@@ -151,7 +151,7 @@ async fn live_change_requires_password_but_accepts_home_credential() {
     assert_eq!(rejection["type"], "hello.rejected");
     assert_eq!(rejection["reason"], "password_required");
 
-    // Password management must prefer the local credential even with a stale environment.
+    // The owner needs no password, so that a stale environment does not matter.
     let removed = success(
         run(
             cli(&home, None)
@@ -163,6 +163,109 @@ async fn live_change_requires_password_but_accepts_home_credential() {
     );
     assert_eq!(removed["appliedLive"], true);
     assert_eq!(removed["passwordConfigured"], false);
+    shutdown_test_daemon(daemon).await;
+}
+
+/// Rewrites what the daemon published.
+fn publish(home: &TempDir, owner_endpoint: Option<&str>, listen: String) {
+    let path = home.path().join("paseo.pid");
+    let mut lock: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let lock_fields = lock.as_object_mut().unwrap();
+    lock_fields
+        .remove("ownerEndpoint")
+        .expect("an owner endpoint");
+    lock_fields.insert("listen".into(), json!(listen));
+    if let Some(endpoint) = owner_endpoint {
+        lock_fields.insert("ownerEndpoint".into(), json!(endpoint));
+    }
+    fs::write(path, lock.to_string()).unwrap();
+}
+
+/// Speaks for the daemon like a release that called every client the local owner.
+async fn older_release(daemon: std::net::SocketAddr) -> std::net::SocketAddr {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let agree = |request: &Request, mut response: Response| {
+                    const PROTOCOL: &str = "Sec-WebSocket-Protocol";
+                    if let Some(protocol) = request.headers().get(PROTOCOL) {
+                        response.headers_mut().insert(PROTOCOL, protocol.clone());
+                    }
+                    Ok(response)
+                };
+                let client = tokio_tungstenite::accept_hdr_async(stream, agree)
+                    .await
+                    .unwrap();
+                let (daemon, _) = connect_async(format!("ws://{daemon}/ws")).await.unwrap();
+                let (to_client, from_client) = client.split();
+                let (to_daemon, from_daemon) = daemon.split();
+                let from_daemon = from_daemon.map(|message| {
+                    let message = message?;
+                    Ok(match message.to_text() {
+                        Ok(text) if message.is_text() => Message::text(text.replace(
+                            r#""localCredentialAuth":false"#,
+                            r#""localCredentialAuth":true"#,
+                        )),
+                        _ => message,
+                    })
+                });
+                let _ = tokio::join!(
+                    from_client.forward(to_daemon),
+                    from_daemon.forward(to_client)
+                );
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn older_daemon_takes_the_password_of_the_environment() {
+    let home = tempfile::tempdir().unwrap();
+    let hash = bcrypt_hash("correct", 4).unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({"daemon":{"auth":{"password":hash}}}).to_string(),
+    )
+    .unwrap();
+    let daemon = start_test_daemon(&home).await;
+    let listen = older_release(daemon.local_addr()).await;
+    publish(&home, None, listen.to_string());
+    fs::write(home.path().join("local-credential"), "t".repeat(43)).unwrap();
+    let remove = async |password: &str| {
+        let mut cmd = cli(&home, None);
+        cmd.env("PASEO_PASSWORD", password)
+            .args(["set-password", "--remove"]);
+        run(&mut cmd, "").await
+    };
+    assert_error(remove("wrong").await, "INCORRECT_PASSWORD");
+    let removed = success(remove("correct").await);
+    assert_eq!(removed["appliedLive"], true);
+    assert_eq!(removed["passwordConfigured"], false);
+    shutdown_test_daemon(daemon).await;
+}
+
+#[tokio::test]
+async fn owner_endpoint_failure_does_not_fall_back_to_the_network() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start_test_daemon(&home).await;
+    let missing = if cfg!(windows) {
+        r"\\.\pipe\paseo-owner-missing".to_owned()
+    } else {
+        let socket = home.path().join("missing.sock");
+        socket.to_str().unwrap().to_owned()
+    };
+    publish(&home, Some(&missing), daemon.listen_address());
+    let before = fs::read(home.path().join("config.json")).ok();
+    let output = run(cli(&home, None).arg("set-password"), "new-password\n").await;
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(fs::read(home.path().join("config.json")).ok(), before);
+    let host = daemon.local_addr().to_string();
+    assert_reachable(&home, Some(&host)).await;
     shutdown_test_daemon(daemon).await;
 }
 

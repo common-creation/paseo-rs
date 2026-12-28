@@ -204,6 +204,33 @@ pub fn read_running_lock(home: &Path) -> Result<PidLockInfo, TargetError> {
     }
 }
 
+impl DaemonEndpoint {
+    /// Whether nothing sent there leaves this machine. Connecting to a wildcard address does not.
+    pub(crate) fn stays_on_this_machine(&self) -> bool {
+        self.local
+            || matches!(&self.transport, DaemonTransport::Tcp { authority, tls, .. }
+                if listener_key(authority, *tls).is_some_and(|(host, _)| host == "localhost"))
+    }
+}
+
+/// Where a program of this user connects to the daemon that `lock` names: as its owner where it
+/// offers that. There is no second way in, so that a failure is never retried over the network.
+pub fn connect_address(lock: &PidLockInfo) -> Option<&str> {
+    let listen = lock.listen.as_deref()?;
+    Some(lock.owner_endpoint.as_deref().unwrap_or(listen))
+}
+
+/// Whether `endpoint` is where the owner of the daemon of `home` connects.
+pub(crate) fn is_owner_endpoint(endpoint: &DaemonEndpoint, home: &Path) -> bool {
+    matches!(
+        endpoint.transport,
+        DaemonTransport::Unix { .. } | DaemonTransport::Pipe { .. }
+    ) && read_running_lock(home)
+        .ok()
+        .and_then(|lock| lock.owner_endpoint)
+        .is_some_and(|owner| endpoint_matches_published_listen(endpoint, &owner))
+}
+
 pub fn running_daemon_listen(home: &Path) -> Result<(PidLockInfo, String), TargetError> {
     let deadline = Instant::now() + DAEMON_CONNECT_TIMEOUT;
     let mut expected_instance: Option<PidLockInfo> = None;
@@ -257,9 +284,9 @@ pub fn resolve_connection_target_with_env(
             client_home: resolve_home(env_var("PASEO_HOME").as_deref()),
         }),
         DaemonTarget::Instance { home } => {
-            let (_info, listen) = running_daemon_listen(home)?;
+            let (info, listen) = running_daemon_listen(home)?;
             Ok(DaemonConnectionTarget {
-                listen,
+                listen: info.owner_endpoint.unwrap_or(listen),
                 client_home: home.clone(),
             })
         }
@@ -1036,5 +1063,22 @@ mod tests {
                 socket_path: "relative".into()
             }
         );
+    }
+
+    #[test]
+    fn only_loopback_wildcard_and_ipc_stay_on_this_machine() {
+        for (raw, stays) in [
+            ("127.0.0.1:6767", true),
+            ("0.0.0.0:6767", true),
+            ("[::]:6767", true),
+            ("unix:///tmp/p.sock", true),
+            (r"\\.\pipe\paseo", true),
+            ("192.168.0.2:6767", false),
+            ("host.example:6767", false),
+            ("ssh://user@localhost", false),
+        ] {
+            let endpoint = parse_daemon_endpoint(raw).unwrap();
+            assert_eq!(endpoint.stays_on_this_machine(), stays, "{raw}");
+        }
     }
 }

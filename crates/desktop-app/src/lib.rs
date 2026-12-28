@@ -86,6 +86,9 @@ impl OwnedDaemon for InProcessDaemon {
     fn listen_address(&self) -> String {
         self.0.listen_address()
     }
+    fn owner_endpoint(&self) -> Option<String> {
+        self.0.owner_endpoint().map(str::to_owned)
+    }
     fn restart_listen(&self) -> String {
         self.0.restart_listen()
     }

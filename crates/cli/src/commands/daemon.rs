@@ -304,8 +304,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
             if let Some(Some(id)) = record.and_then(|r| r.server_id.as_ref()) {
                 data["serverId"] = json!(id);
             }
-            if let Some(listen) = listen {
-                match probe(listen, home, &mut data).await {
+            if let Some(address) = listen.and(record).and_then(paseo_client::connect_address) {
+                match probe(address, home, &mut data).await {
                     Err(error) => {
                         data["connectedDaemon"] = json!("unreachable");
                         data["note"] = json!(error.message);

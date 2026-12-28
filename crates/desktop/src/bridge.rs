@@ -7338,11 +7338,36 @@ async fn wait_backoff(
     }
 }
 
-async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<String>, String> {
+/// The daemon of this machine.
+struct LocalDaemon {
+    /// Where this app connects: as the owner where the daemon offers that.
+    connect: String,
+    listen: String,
+}
+
+impl LocalDaemon {
+    fn owned(daemon: &dyn crate::daemon_host::OwnedDaemon) -> Self {
+        let listen = daemon.listen_address();
+        Self {
+            connect: daemon.owner_endpoint().unwrap_or_else(|| listen.clone()),
+            listen,
+        }
+    }
+}
+
+async fn published_listen(
+    lang: &LangHandle,
+    home: PathBuf,
+) -> Result<Option<LocalDaemon>, String> {
     let result = tokio::task::spawn_blocking(move || match read_running_lock(&home) {
         Ok(info) => match info.listen {
             Some(listen) => normalize_host_target(&listen)
-                .map(Some)
+                .map(|listen| {
+                    Some(LocalDaemon {
+                        connect: info.owner_endpoint.unwrap_or_else(|| listen.clone()),
+                        listen,
+                    })
+                })
                 .map_err(|error| error.message),
             None => Ok(None),
         },
@@ -7364,7 +7389,7 @@ async fn wait_for_published_listen(
     lang: &LangHandle,
     home: PathBuf,
     timeout: Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<LocalDaemon>, String> {
     let deadline = time::Instant::now() + timeout;
     loop {
         if let Some(listen) = published_listen(lang, home.clone()).await? {
@@ -7389,23 +7414,23 @@ fn configured_listen(lang: Lang, home: &std::path::Path) -> Result<String, Strin
     Ok(paseo_core::config::resolve_managed_listen_address(&config))
 }
 
-/// Returns the actual listen address and whether it belongs to a daemon on this Mac.
+/// The daemon of this Mac, started if need be.
 async fn resolve_endpoint(
     lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
-) -> Result<(String, bool), ConnectFailure> {
-    if let Some(handle) = daemon.owned.as_ref() {
+) -> Result<LocalDaemon, ConnectFailure> {
+    if let Some(handle) = daemon.owned.as_deref() {
         // Launched by this desktop process, so it always runs on this Mac.
-        return Ok((handle.listen_address(), true));
+        return Ok(LocalDaemon::owned(handle));
     }
 
     let home = options.home.clone();
     match published_listen(lang, home.clone()).await {
         // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
-        Ok(Some(listen)) => {
+        Ok(Some(running)) => {
             daemon.stopped = None;
-            return Ok((listen, true));
+            return Ok(running);
         }
         Ok(None) => {}
         Err(message) => return Err(ConnectFailure::unreachable(message)),
@@ -7442,16 +7467,16 @@ async fn resolve_endpoint(
         .await
     {
         Ok(handle) => {
-            let endpoint = handle.listen_address();
+            let started = LocalDaemon::owned(handle.as_ref());
             daemon.owned = Some(handle);
             daemon.restart_listen = None;
             // Started by this desktop process, so it runs on this Mac.
-            Ok((endpoint, true))
+            Ok(started)
         }
         Err(DaemonStartError::AlreadyRunning) => {
             match wait_for_published_listen(lang, home, options.connect_timeout).await {
                 // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
-                Ok(Some(listen)) => Ok((listen, true)),
+                Ok(Some(running)) => Ok(running),
                 Ok(None) => Err(ConnectFailure::unreachable(tr(
                     lang.get(),
                     "別のプロセスがデーモンを起動中です。まだ接続できません",
@@ -7475,9 +7500,12 @@ async fn establish_session(
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
-    let (endpoint, local_daemon) = resolve_endpoint(lang, options, daemon).await?;
+    let LocalDaemon {
+        connect: endpoint,
+        listen,
+    } = resolve_endpoint(lang, options, daemon).await?;
     // Keep query credentials out of connection events and server identity.
-    let display_endpoint = paseo_client::describe_target(&endpoint);
+    let display_endpoint = paseo_client::describe_target(&listen);
     let _ = emit(
         events,
         waker,
@@ -7555,7 +7583,7 @@ async fn establish_session(
     Ok(Box::new(ConnectedSession {
         composer_connector,
         connect_listen: ConnectListen::new(endpoint),
-        local_daemon: local_daemon && host.is_none(),
+        local_daemon: host.is_none(),
         host,
         endpoint: display_endpoint,
         home: options.home.clone(),
