@@ -676,7 +676,7 @@ impl ClaudeCliLauncher {
         &self.program
     }
 
-    /// Build argv in the order and encoding of Claude Agent SDK 0.3.326's
+    /// Build argv in the order and encoding of Claude Agent SDK 0.3.354's
     /// `ProcessTransport.initialize`: option flags use its `--flag=value`
     /// encoder, and `settings` is appended last through the extra-args encoder
     /// (`--settings <json>`).
@@ -777,6 +777,15 @@ impl ClaudeCliLauncher {
             "true".into(),
         );
         env.extend(options.env.clone());
+        // The SDK turns Bun's crash reports off unless the user set where they go.
+        const CRASH_REPORTING: &str = "BUN_ENABLE_CRASH_REPORTING";
+        let set = |name: &str| match env.get(name) {
+            Some(value) => !value.is_empty(),
+            None => std::env::var_os(name).is_some_and(|value| !value.is_empty()),
+        };
+        if !set(CRASH_REPORTING) && !set("BUN_CRASH_REPORT_URL") {
+            env.insert(CRASH_REPORTING.into(), "0".into());
+        }
 
         Ok(ClaudeCommandSpec {
             program: self.program.clone(),
@@ -804,12 +813,12 @@ impl ClaudeCliLauncher {
     }
 }
 
-/// SDK option encoder (`rt` in sdk.mjs 0.3.326): always one argv item.
+/// SDK option encoder (`rt` in sdk.mjs 0.3.354): always one argv item.
 fn joined_flag(flag: &str, value: &str) -> String {
     format!("{flag}={value}")
 }
 
-/// SDK extra-args encoder (`eb` in sdk.mjs 0.3.326): values longer than one
+/// SDK extra-args encoder (`eb` in sdk.mjs 0.3.354): values longer than one
 /// character that begin with '-' are joined as `--flag=value`; other values
 /// use two argv items.
 fn push_extra_arg(args: &mut Vec<String>, flag: &str, value: &str) {
@@ -830,6 +839,29 @@ mod tests {
             .build_spec(options)
             .expect("spec")
             .args
+    }
+
+    #[test]
+    fn bun_crash_reports_are_off_unless_the_user_routes_them() {
+        // Both names are given, because this process may have inherited either one.
+        let env = |reporting: &str, url: &str| {
+            let options = ClaudeSessionOptions {
+                cwd: PathBuf::from("/tmp"),
+                env: BTreeMap::from([
+                    (
+                        "BUN_ENABLE_CRASH_REPORTING".to_owned(),
+                        reporting.to_owned(),
+                    ),
+                    ("BUN_CRASH_REPORT_URL".to_owned(), url.to_owned()),
+                ]),
+                ..Default::default()
+            };
+            let spec = ClaudeCliLauncher::new("/bin/claude").build_spec(&options);
+            spec.unwrap().env.remove("BUN_ENABLE_CRASH_REPORTING")
+        };
+        assert_eq!(env("", "").as_deref(), Some("0"));
+        assert_eq!(env("1", "").as_deref(), Some("1"));
+        assert_eq!(env("", "https://example.com").as_deref(), Some(""));
     }
 
     #[test]

@@ -15,7 +15,7 @@ Each status covers only the surface named in its row. `implemented` does **not**
 | Rust toolchain | `1.99.1` | Implementation toolchain |
 | Boa | `0.22.0` | JavaScript execution engine |
 | Oxc crates | `0.161.0` | TypeScript/TSX/JSX transformation |
-| Claude provider protocol | Claude Agent SDK `0.3.326` / Claude Code `2.1.326` | stream-json/control protocol implemented by `paseo-agent` |
+| Claude provider protocol | Claude Agent SDK `0.3.354` / Claude Code `2.1.354` | stream-json/control protocol implemented by `paseo-agent` |
 | Representative plugins | `plugin-examples/local-plugin`, `paseo-harness`, and upstream bundled plugins at the fixed Paseo revision | Plugin compatibility targets |
 
 The daemon checks a plugin's `requirements.paseo` range against compatibility version `0.22.0` (the fixture requires `>=0.8.0`). `PASEO_PLUGIN_COMPATIBILITY_VERSION` overrides that version at runtime. A legacy manifest without `requirements.paseo` is accepted and runs when its entry points compile; it is no longer rejected during manifest validation.
@@ -189,7 +189,7 @@ All nine requests require `automation.manage`, including reads. Success replies 
 
 ## Claude Code CLI control protocol
 
-`paseo-agent` speaks the stream-json protocol of Claude Agent SDK `0.3.326` directly, without the SDK. The request shapes below were read from that SDK's `sdk.mjs` (`Query.setPermissionMode`, `setModel`, `applyFlagSettings` and `ProcessTransport.initialize`) and match how upstream Paseo's Claude provider (`providers/claude/agent.ts`, `model-manifest.ts`, `feature-definitions.ts`) uses them.
+`paseo-agent` speaks the stream-json protocol of Claude Agent SDK `0.3.354` directly, without the SDK. The request shapes below were read from that SDK's `sdk.mjs` (`Query.setPermissionMode`, `setModel`, `applyFlagSettings` and `ProcessTransport.initialize`) and match how upstream Paseo's Claude provider (`providers/claude/agent.ts`, `model-manifest.ts`, `feature-definitions.ts`) uses them.
 
 | Operation | Host → CLI frame | API |
 | --- | --- | --- |

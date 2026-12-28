@@ -306,7 +306,16 @@ impl Sources {
                         owners.insert(id.to_owned(), state.id.clone());
                     }
                 }
-                observe(&mut state, rows, outcome, session, images, &mut children);
+                let finished = meta["finished"] == true;
+                observe(
+                    &mut state,
+                    rows,
+                    outcome,
+                    finished,
+                    session,
+                    images,
+                    &mut children,
+                );
             }
             if self.agents.len() == before {
                 break;
@@ -368,6 +377,7 @@ fn observe(
     state: &mut ProviderSubagentState,
     rows: Vec<Value>,
     outcome: Option<Status>,
+    finished: bool,
     session: &str,
     images: Option<&crate::ProviderImageStore>,
     out: &mut Vec<ChildHistoryEntry>,
@@ -386,6 +396,9 @@ fn observe(
     let mut effort = None;
     let mut tokens = None;
     let mut terminal = None;
+    // An auto-mode child ends its run on a `SubagentHandback` call, never on `end_turn`: the call
+    // while it is the child's last act, and whether its result came back without an error.
+    let mut handback: Option<(&str, bool)> = None;
     for row in &rows {
         let msg = &row["message"];
         if row["type"] == "assistant" {
@@ -404,6 +417,10 @@ fn observe(
             .reduce(u64::saturating_add)
             .or(tokens);
             terminal = (msg["stop_reason"] == "end_turn").then_some(Status::Completed);
+            handback = blocks(row)
+                .filter(|_| terminal.is_none())
+                .find(|b| b["type"] == "tool_use" && b["name"] == "SubagentHandback")
+                .and_then(|b| Some((b["id"].as_str()?, false)));
         } else if row["type"] == "user" {
             let mut texts = msg["content"]
                 .as_str()
@@ -421,8 +438,18 @@ fn observe(
                             && s.trim().ends_with(']')
                     })
                     .then_some(Status::Canceled);
+                handback = None;
+            } else if let Some((call, delivered)) = &mut handback
+                && let Some(result) =
+                    blocks(row).find(|b| b["type"] == "tool_result" && b["tool_use_id"] == *call)
+            {
+                *delivered = result["is_error"] != true;
             }
         }
+    }
+    // The parent has no notification when its session ended before Claude wrote it.
+    if finished && handback.is_some_and(|(_, delivered)| delivered) {
+        terminal = Some(Status::Completed);
     }
     if model.is_some() || effort.is_some() || tokens.unwrap_or_default() > 0 {
         state.subtitle = subtitle(

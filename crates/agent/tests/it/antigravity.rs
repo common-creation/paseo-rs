@@ -21,6 +21,12 @@ LEVELS = {"flash": ["low", "high"], "pro": ["max"], "orchestrator": []}
 model = "flash"
 level = "high"
 
+def rest(seconds):
+    # macOS can hold a sleep back for longer than the silence that ends a replay.
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pass
+
 def send(*messages):
     sys.stdout.write("".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages))
     sys.stdout.flush()
@@ -54,7 +60,7 @@ for line in sys.stdin:
         # What follows the answer comes in the same write, so that it is there at once.
         if version == "1.5.14":
             send(say("old"), answer, say("late"))
-            time.sleep(0.1)
+            rest(0.1)
             if "FAKE_CRASH" in os.environ:
                 sys.exit("out of luck")
             # In parts, which together take longer than the silence at the end.
@@ -62,8 +68,8 @@ for line in sys.stdin:
             for at in range(0, len(whole), 60):
                 sys.stdout.write(whole[at:at + 60])
                 sys.stdout.flush()
-                time.sleep(0.12)
-            time.sleep(0.4)
+                rest(0.12)
+            rest(0.4)
             send(say("live"))
         else:
             call = update("tool_call", toolCallId="mcp", name="mcp_paseo_list_agents", title="MCP", status="completed")

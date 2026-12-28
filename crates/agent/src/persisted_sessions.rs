@@ -312,7 +312,9 @@ fn descriptor(
         match row["type"].as_str() {
             Some("custom-title") => custom = trimmed(&row["customTitle"]),
             Some("ai-title") => ai = trimmed(&row["aiTitle"]),
-            Some("user") => {
+            // Claude writes notifications as user messages. The origin tells them from a prompt
+            // that quotes the same XML.
+            Some("user") if row["origin"]["kind"] != "task-notification" => {
                 let message = &row["message"];
                 let content = &message["content"];
                 let text = content
@@ -620,6 +622,33 @@ mod tests {
         let b = list_persisted_sessions(root, Some(Path::new("/b")), 1, None).unwrap();
         assert_eq!(b[0].title, "Claude session 12345678");
         assert!(b[0].first_prompt_preview.is_none());
+    }
+
+    #[test]
+    fn notifications_are_not_prompts_but_quoted_ones_are() {
+        let temp = tempfile::tempdir().unwrap();
+        let note = "<task-notification><task-id>t</task-id></task-notification>";
+        let row = |text: &str, kind: Option<&str>| {
+            let mut row =
+                json!({"sessionId":"n","cwd":"/a","type":"user","message":{"content":text}});
+            if let Some(kind) = kind {
+                row["origin"] = json!({"kind":kind});
+            }
+            row.to_string()
+        };
+        let notified = Some("task-notification");
+        let quoted = format!("why did {note} appear?");
+        let rows = [
+            row(note, notified),
+            row("start", Some("human")),
+            row(&quoted, None),
+            row(note, notified),
+        ];
+        fixture(temp.path(), "/a", "n", &rows.join("\n"));
+        let listed = list_persisted_sessions(temp.path(), None, 1, None).unwrap();
+        assert_eq!(listed[0].title, "start");
+        assert_eq!(listed[0].first_prompt_preview.as_deref(), Some("start"));
+        assert_eq!(listed[0].last_prompt_preview, Some(quoted));
     }
 
     #[cfg(unix)]

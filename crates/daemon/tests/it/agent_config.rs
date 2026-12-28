@@ -845,9 +845,9 @@ async fn provider_catalogue_lists_claude_models_modes_and_controls() {
     let models = claude["models"].as_array().expect("models");
     let opus = models
         .iter()
-        .find(|model| model["id"] == "claude-opus-5-5")
-        .expect("Opus 5.5 is listed");
-    assert_eq!(opus["label"], "Opus 5.5");
+        .find(|model| model["id"] == "claude-opus-5-6")
+        .expect("Opus 5.6 is listed");
+    assert_eq!(opus["label"], "Opus 5.6");
     assert_eq!(opus["isDefault"], true);
     assert_eq!(opus["defaultThinkingOptionId"], "medium");
     let thinking_ids: Vec<&str> = opus["thinkingOptions"]
@@ -1733,7 +1733,7 @@ async fn create_without_a_model_uses_the_catalogue_default_and_reports_usage() {
         .await;
     let agent_id = agent["id"].as_str().expect("agent id").to_owned();
     // Upstream resolves the default before applying the provider settings, so Fast stays on.
-    assert_eq!(agent["model"], "claude-opus-5-5", "{agent}");
+    assert_eq!(agent["model"], "claude-opus-5-6", "{agent}");
     assert_eq!(agent["options"]["fast_mode"], true, "{agent}");
     let argv = wait_until(|| {
         let argv = recorded_argv(&fixture.record_dir());
@@ -1741,10 +1741,10 @@ async fn create_without_a_model_uses_the_catalogue_default_and_reports_usage() {
     })
     .await;
     assert!(
-        argv.iter().any(|arg| arg == "--model=claude-opus-5-5")
+        argv.iter().any(|arg| arg == "--model=claude-opus-5-6")
             || argv
                 .windows(2)
-                .any(|pair| pair[0] == "--model" && pair[1] == "claude-opus-5-5"),
+                .any(|pair| pair[0] == "--model" && pair[1] == "claude-opus-5-6"),
         "{argv:?}"
     );
 

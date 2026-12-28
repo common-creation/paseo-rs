@@ -128,7 +128,7 @@ fn run() -> Result<(), String> {
     }
     if initial_script == "version-delayed-writer" {
         std::thread::sleep(Duration::from_millis(80));
-        println!("2.1.326 (Claude Code)");
+        println!("2.1.354 (Claude Code)");
         return Ok(());
     }
     if initial_script == "version-cancel-writer" {
@@ -203,7 +203,7 @@ fn run() -> Result<(), String> {
             spawn_stdio_holding_descendant()?;
             std::process::exit(7);
         } else {
-            println!("2.1.326 (Claude Code)");
+            println!("2.1.354 (Claude Code)");
             if initial_script == "version-descendant-hold"
                 || executable_name.contains("version-descendant-hold")
             {
@@ -1362,7 +1362,7 @@ impl FakeMcp {
             McpPhase::Initialize,
             json!({
                 "protocolVersion":"2025-03-26","capabilities":{},
-                "clientInfo":{"name":"fake-claude","version":"2.1.326"}
+                "clientInfo":{"name":"fake-claude","version":"2.1.354"}
             }),
         )
     }
@@ -1974,7 +1974,7 @@ fn emit_system_init_for(
     });
     emit(
         json!({
-            "type":"system","subtype":"init","uuid":"system-init","session_id":session_id,"claude_code_version":"2.1.326","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":tools,"mcp_servers":servers,"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
+            "type":"system","subtype":"init","uuid":"system-init","session_id":session_id,"claude_code_version":"2.1.354","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":tools,"mcp_servers":servers,"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
             "user_message_uuid":user_uuid
         }),
         false,
@@ -2228,7 +2228,7 @@ fn initialize_response(initialize_id: &str) -> Value {
         "response":{
             "subtype":"success",
             "request_id":initialize_id,
-            "response":{"commands":[],"agents":[],"output_style":"default","available_output_styles":["default"],"models":[],"account":{},"claude_code_version":"2.1.326"}
+            "response":{"commands":[],"agents":[],"output_style":"default","available_output_styles":["default"],"models":[],"account":{},"claude_code_version":"2.1.354"}
         }
     })
 }

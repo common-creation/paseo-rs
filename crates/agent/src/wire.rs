@@ -10,8 +10,8 @@ pub const FIXED_STREAMING_ARGV_PREFIX: [&str; 5] = [
     "--input-format",
     "stream-json",
 ];
-pub const CLAUDE_AGENT_SDK_VERSION: &str = "0.3.326";
-pub const CLAUDE_CODE_VERSION_PIN: &str = "2.1.326";
+pub const CLAUDE_AGENT_SDK_VERSION: &str = "0.3.354";
+pub const CLAUDE_CODE_VERSION_PIN: &str = "2.1.354";
 pub const DEFAULT_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub type JsonMap = Map<String, Value>;
