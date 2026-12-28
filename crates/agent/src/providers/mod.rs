@@ -2,6 +2,7 @@
 //! bundled provider suite.
 
 pub mod acp;
+mod antigravity;
 pub mod codex;
 pub mod common;
 mod extension_file;

@@ -396,6 +396,7 @@ impl CodexAgentSession {
                     JsonRpcIncoming::ServerRequest { id, method, params } => {
                         handle_codex_request(&provider_bg, id, method, params, &shared_bg, &tx_bg);
                     }
+                    JsonRpcIncoming::Answered => {}
                     JsonRpcIncoming::Exited { exit_code, .. } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if !matches!(st.process_state, ClaudeProcessState::Closing) {

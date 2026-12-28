@@ -35,6 +35,8 @@ struct Probe {
     incoming: mpsc::UnboundedReceiver<JsonRpcIncoming>,
     capabilities: Value,
     flavor: AcpFlavor,
+    /// Whether the agent goes on with the replay after its answer.
+    late_replay: bool,
 }
 
 impl Probe {
@@ -68,6 +70,7 @@ impl Probe {
             rpc,
             incoming,
             capabilities: response["agentCapabilities"].take(),
+            late_replay: replays_late(acp_flavor(provider.kind), &response),
             flavor: acp_flavor(provider.kind),
         })
     }
@@ -92,14 +95,15 @@ impl Probe {
         let params = json!({ "sessionId": id, "cwd": cwd, "mcpServers": [] });
         let response = self
             .rpc
-            .request("session/load", params, timeout)
+            .request_in_order("session/load", params, timeout)
             .await
             .map_err(|error| request_error(self.flavor, "session/load", error))?;
         let mut conversation = Conversation {
             flavor: self.flavor,
             ..Conversation::default()
         };
-        while let Ok(message) = self.incoming.try_recv() {
+        let replay = take_replay(&self.rpc, &mut self.incoming, self.late_replay).await?;
+        for message in replay {
             if let JsonRpcIncoming::Notification { method, params } = message
                 && method == "session/update"
                 && params["sessionId"] == id
@@ -281,7 +285,8 @@ struct Conversation {
     rows: Vec<AgentTimelineItem>,
     /// The kind and message id of the chunks the last row is made of.
     open: Option<(String, Option<String>)>,
-    tools: HashMap<String, (usize, Value)>,
+    /// The calls so far and their rows, if they have one.
+    tools: HashMap<String, (Option<usize>, Value)>,
     title: Option<String>,
     mode: Option<String>,
 }
@@ -346,17 +351,18 @@ impl Conversation {
         let Some(id) = update["toolCallId"].as_str() else {
             return;
         };
-        let (index, mut merged) = self
-            .tools
-            .remove(id)
-            .unwrap_or_else(|| (self.rows.len(), json!({})));
+        let (index, mut merged) = self.tools.remove(id).unwrap_or_else(|| (None, json!({})));
         merge_tool_call(self.flavor, &mut merged, update);
-        let Some(item) = tool_item(self.flavor, &merged) else {
-            return;
-        };
-        match self.rows.get_mut(index) {
-            Some(row) => *row = item,
-            None => self.rows.push(item),
+        let mut index = index;
+        let mcp = mcp_tool(self.flavor, &merged, &merged, &[]);
+        if let Some(item) = tool_item(self.flavor, &merged, mcp) {
+            match index {
+                Some(index) => self.rows[index] = item,
+                None => {
+                    index = Some(self.rows.len());
+                    self.rows.push(item);
+                }
+            }
         }
         self.tools.insert(id.to_owned(), (index, merged));
     }

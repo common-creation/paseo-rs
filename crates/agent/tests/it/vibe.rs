@@ -68,6 +68,7 @@ for line in sys.stdin:
             continue
         if params.get("value") == "large":
             options.append(select("effort", "thought_level", "off"))
+            options[-1]["options"] = [{"value": "off", "name": "Off"}, {"value": "high", "name": "High"}]
         next(option for option in options if option["id"] == params["configId"])["currentValue"] = params["value"]
         result = {"configOptions": options}
     elif method == "session/prompt":

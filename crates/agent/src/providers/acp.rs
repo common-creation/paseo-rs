@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use paseo_protocol::{
-    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentPermissionResponse,
-    AgentSelectOption, AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, McpToolIdentity,
-    PermissionRequestKind, SlashCommandKind, ToolCallStatus,
+    AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentOptionControl,
+    AgentPermissionResponse, AgentSelectOption, AgentSlashCommand, AgentStreamEvent,
+    AgentTimelineItem, McpToolIdentity, PermissionRequestKind, ProviderSessionConfig,
+    SlashCommandKind, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -28,14 +29,15 @@ use super::common::{
 };
 use super::manifest::{
     ANTIGRAVITY_MODES, AUTO_ACCEPT, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID,
-    COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES, VIBE_MODES, auto_accept,
+    COPILOT_AUTOPILOT_MODE_ID, COPILOT_MODES, VIBE_MODES, acp_option_controls, auto_accept,
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{assistant_chunk, merge_update};
-use super::vibe;
+use super::{antigravity, vibe};
 
 pub(super) mod import;
+mod thinking;
 mod tool_detail;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,6 +45,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a new Vibe session gets to name its commands, which are listed only once.
 const INITIAL_COMMANDS_TIMEOUT: Duration = Duration::from_secs(1);
+/// The silence that ends a replay which goes on after the answer.
+const REPLAY_QUIET: Duration = Duration::from_millis(200);
 
 const ANTIGRAVITY_BUILTIN_COMMANDS: &[&str] = &[
     "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
@@ -72,6 +76,9 @@ struct AcpSharedState {
     commands: Option<Vec<AgentSlashCommand>>,
     pending_permissions: HashMap<String, PendingAcpPermission>,
     config_options: Vec<Value>,
+    thinking: Option<String>,
+    /// Whether a replay may still go on, so that the conversation is not news before a prompt.
+    replaying: bool,
     /// The whole reply of the turn.
     assistant_text: String,
     /// Names the current message of an agent that does not.
@@ -173,7 +180,7 @@ impl AcpAgentSession {
             };
             let mut params = session_params;
             params["sessionId"] = Value::String(resume_id.to_owned());
-            match rpc.request(method, params, INIT_TIMEOUT).await {
+            match rpc.request_in_order(method, params, INIT_TIMEOUT).await {
                 Ok(res) => {
                     let mut out = res;
                     if out.get("sessionId").is_none() {
@@ -226,6 +233,10 @@ impl AcpAgentSession {
             });
 
         let modes = parse_acp_catalog(&spec.provider_id, flavor, &open_result).modes;
+        let current_model = open_result["models"]["currentModelId"].as_str();
+        let current_model = current_model
+            .map(str::to_owned)
+            .or_else(|| current_value(&config_options, &["model"]));
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(AcpSharedState {
@@ -236,7 +247,9 @@ impl AcpAgentSession {
             current_mode_id: initial_mode.clone(),
             commands: None,
             pending_permissions: HashMap::new(),
+            thinking: thinking::current(&config_options),
             config_options,
+            replaying: spec.resume_session_id.is_some() && replays_late(flavor, &init_result),
             assistant_text: String::new(),
             message_id: None,
             tool_calls: HashMap::new(),
@@ -253,16 +266,15 @@ impl AcpAgentSession {
         // Loading a session replays the conversation the timeline already has.
         let mut queued = VecDeque::new();
         if spec.resume_session_id.is_some() {
-            while let Ok(message) = incoming_rx.try_recv() {
-                let replayed = matches!(
-                    &message,
-                    JsonRpcIncoming::Notification { method, params }
-                        if method == "session/update" && is_conversation_update(params)
-                );
-                if !replayed {
-                    queued.push_back(message);
+            let late = replays_late(flavor, &init_result);
+            let replay = match take_replay(&rpc, &mut incoming_rx, late).await {
+                Ok(replay) => replay,
+                Err(error) => {
+                    rpc.close().await;
+                    return Err(error);
                 }
-            }
+            };
+            queued.extend(replay.into_iter().filter(|message| !is_history(message)));
         }
         let bg_task = tokio::spawn(async move {
             loop {
@@ -303,6 +315,7 @@ impl AcpAgentSession {
                                 .await;
                         }
                     }
+                    JsonRpcIncoming::Answered => {}
                     JsonRpcIncoming::Exited { exit_code, stderr } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if !matches!(st.process_state, ClaudeProcessState::Closing) {
@@ -355,34 +368,59 @@ impl AcpAgentSession {
         }
 
         // Apply initial model / mode / thinking selection when specified.
-        let selected = session.select(&spec).await;
-        if let Err(error) = selected
-            && flavor == AcpFlavor::MistralVibe
-        {
-            let _ = session.close().await;
-            return Err(error.to_string());
+        let selected = session.select(&spec, current_model).await;
+        if let Err(error) = selected {
+            let level = matches!(
+                &error,
+                ClaudeError::Unsupported {
+                    feature: "set_thinking",
+                    ..
+                }
+            );
+            if level || flavor == AcpFlavor::MistralVibe {
+                let _ = session.close().await;
+                return Err(error.to_string());
+            }
         }
 
         Ok(session)
     }
 
-    /// Fails when the mode or the model was refused. The model may not have an old thinking level.
-    async fn select(&mut self, spec: &ProviderLaunchSpec) -> Result<(), ClaudeError> {
+    /// Fails when a choice was refused, except for an old thinking level that the model does not
+    /// have. That one gives way to the level of the agent.
+    async fn select(
+        &mut self,
+        spec: &ProviderLaunchSpec,
+        current_model: Option<String>,
+    ) -> Result<(), ClaudeError> {
         let mode = match spec.mode_id.as_deref() {
             Some(mode_id) => self.set_mode(mode_id).await,
             None => Ok(()),
         };
         let model = self.set_model(spec.model.as_deref()).await;
-        let _ = self.set_thinking(spec.thinking_option_id.as_deref()).await;
+        let thinking = spec.thinking_option_id.as_deref();
+        // Only another model or an older session explains a level that is not on offer.
+        let switched = spec.model.is_some() && spec.model != current_model;
+        let explained = switched || spec.resume_session_id.is_some();
+        let (offered, is_set) = {
+            let state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let offered = thinking::is_offered(&state.config_options, thinking);
+            (offered, state.thinking.as_deref() == thinking)
+        };
+        if !is_set && (offered || !explained) {
+            self.set_thinking(thinking).await?;
+        }
+        let state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let known = state.thinking.is_some() || names_all_settings(self.flavor);
+        if thinking.is_some() && known && state.thinking.as_deref() != thinking {
+            self.report_config(None, state.thinking.clone());
+        }
+        drop(state);
         mode.and(model)
     }
 
     pub fn provider_id(&self) -> &str {
         &self.provider_id
-    }
-
-    pub(super) fn flavor(&self) -> AcpFlavor {
-        self.flavor
     }
 
     pub fn process_state(&self) -> ClaudeProcessState {
@@ -447,6 +485,7 @@ impl AcpAgentSession {
             };
             st.assistant_text.clear();
             st.message_id = None;
+            st.replaying = false;
         }
         let _ = self
             .events_tx
@@ -694,11 +733,27 @@ impl AcpAgentSession {
             expected: "active ACP session",
             actual: "missing session_id".to_owned(),
         })?;
-        if let Some(config_id) = self.config_id(&["thought_level", "reasoning_effort"]) {
+        let config_id = {
+            let state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let option = thinking::option_of_session(&state.config_options, Some(thinking));
+            option.and_then(|option| option["id"].as_str().map(str::to_owned))
+        };
+        if let Some(config_id) = config_id {
             self.set_config_option(&session_id, &config_id, thinking, "set_thinking")
                 .await?;
         }
         Ok(())
+    }
+
+    /// The options that the composer can change.
+    pub(super) fn option_controls(&self) -> Vec<AgentOptionControl> {
+        option_controls(self.flavor)
+    }
+
+    /// Tells the daemon, which keeps the settings, what the agent changed by itself.
+    fn report_config(&self, model: Option<String>, thinking: Option<String>) {
+        let event = config_changed(&self.provider_id, self.flavor, model, thinking);
+        let _ = self.events_tx.send(event);
     }
 
     fn config_id(&self, categories: &[&str]) -> Option<String> {
@@ -727,6 +782,18 @@ impl AcpAgentSession {
         if let Some(options) = answer["configOptions"].as_array() {
             let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             state.config_options.clone_from(options);
+            let level = if feature == "set_thinking" {
+                let set = options.iter().find(|option| option["id"] == config_id);
+                let set = set.and_then(|option| option["currentValue"].as_str());
+                Some(set.unwrap_or(value).to_owned())
+            } else {
+                thinking::current(options)
+            };
+            let clears = feature == "set_model" || names_all_settings(self.flavor);
+            if level != state.thinking && (level.is_some() || clears) {
+                state.thinking.clone_from(&level);
+                self.report_config(None, level);
+            }
         }
         Ok(())
     }
@@ -812,15 +879,51 @@ pub async fn discover_acp_catalog(
             .await
             .map_err(|e| error_text(flavor, e))?;
 
-        Ok::<Value, String>(session)
+        let mut catalog = parse_acp_catalog(provider_id, flavor, &session);
+        if flavor == AcpFlavor::Antigravity {
+            read_own_levels(&rpc, &session, &mut catalog.models).await?;
+        }
+        Ok::<_, String>(catalog)
     }
     .await;
 
     rpc.close().await;
     drain.abort();
 
-    let session = result?;
-    Ok(parse_acp_catalog(provider_id, flavor, &session))
+    result
+}
+
+/// Reads the thinking levels of every model, which Antigravity names only for the selected one.
+async fn read_own_levels(
+    rpc: &JsonRpcProcess,
+    session: &Value,
+    models: &mut [AgentModelDefinition],
+) -> Result<(), String> {
+    let Some(mut options) = session["configOptions"].as_array().cloned() else {
+        return Ok(());
+    };
+    let Some(config_id) =
+        config_option(&options, &["model"]).and_then(|option| option["id"].as_str())
+    else {
+        return Ok(());
+    };
+    let config_id = config_id.to_owned();
+    for model in models {
+        if current_value(&options, &["model"]).as_deref() != Some(&model.id) {
+            let params = json!({
+                "sessionId": session["sessionId"], "configId": config_id, "value": model.id,
+            });
+            let answer = rpc.request("session/set_config_option", params, CATALOG_TIMEOUT);
+            let mut answer = answer.await.map_err(|error| error.message)?;
+            if let Value::Array(changed) = answer["configOptions"].take() {
+                options = changed;
+            }
+        }
+        let own = thinking::of_session(&options);
+        model.thinking_options = own.options;
+        model.default_thinking_option_id = own.default;
+    }
+    Ok(())
 }
 
 fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> ProviderCatalogData {
@@ -830,25 +933,7 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
         .cloned()
         .unwrap_or_default();
 
-    let thinking_options: Option<Vec<AgentSelectOption>> = config_options
-        .iter()
-        .find(|o| {
-            matches!(
-                o.get("category").and_then(Value::as_str),
-                Some("thought_level" | "reasoning_effort")
-            )
-        })
-        .map(|o| parse_select_options(o.get("options")));
-    let default_thinking_id = config_options
-        .iter()
-        .find(|o| {
-            matches!(
-                o.get("category").and_then(Value::as_str),
-                Some("thought_level" | "reasoning_effort")
-            )
-        })
-        .and_then(|o| o.get("currentValue").and_then(Value::as_str))
-        .map(str::to_owned);
+    let session_thinking = thinking::of_session(&config_options);
 
     let mut models = Vec::new();
     if let Some(available) = session
@@ -884,8 +969,8 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
                 is_default: (current == Some(id)).then_some(true),
                 metadata: json_to_map(m["_meta"].clone()),
                 context_window_max_tokens: None,
-                thinking_options: thinking_options.clone(),
-                default_thinking_option_id: default_thinking_id.clone(),
+                thinking_options: None,
+                default_thinking_option_id: None,
                 legacy: None,
             });
         }
@@ -906,17 +991,18 @@ fn parse_acp_catalog(provider_id: &str, flavor: AcpFlavor, session: &Value) -> P
                 is_default,
                 metadata: opt.metadata,
                 context_window_max_tokens: None,
-                thinking_options: thinking_options.clone(),
-                default_thinking_option_id: default_thinking_id.clone(),
+                thinking_options: None,
+                default_thinking_option_id: None,
                 legacy: None,
             });
         }
     }
 
-    if flavor == AcpFlavor::MistralVibe {
-        for model in &mut models {
-            vibe::apply_thinking_levels(model, default_thinking_id.as_deref());
-        }
+    for model in &mut models {
+        let is_current = model.is_default == Some(true);
+        let own = thinking::of_model(model.metadata.as_ref(), is_current, &session_thinking);
+        model.thinking_options = own.options;
+        model.default_thinking_option_id = own.default;
     }
 
     let mut modes = Vec::new();
@@ -1017,9 +1103,43 @@ fn config_option<'a>(options: &'a [Value], categories: &[&str]) -> Option<&'a Va
     })
 }
 
+fn current_value(options: &[Value], categories: &[&str]) -> Option<String> {
+    let option = config_option(options, categories)?;
+    option["currentValue"].as_str().map(str::to_owned)
+}
+
 fn current_mode(options: &[Value]) -> Option<String> {
-    let mode = config_option(options, &["mode"])?;
-    mode["currentValue"].as_str().map(str::to_owned)
+    current_value(options, &["mode"])
+}
+
+/// Whether a thinking level that is missing from the options is gone. Upstream reads it like that
+/// for the agents that it runs as plugins.
+fn names_all_settings(flavor: AcpFlavor) -> bool {
+    matches!(flavor, AcpFlavor::Antigravity | AcpFlavor::MistralVibe)
+}
+
+fn option_controls(flavor: AcpFlavor) -> Vec<AgentOptionControl> {
+    match flavor {
+        AcpFlavor::MistralVibe => Vec::new(),
+        _ => acp_option_controls(),
+    }
+}
+
+fn config_changed(
+    provider: &str,
+    flavor: AcpFlavor,
+    model: Option<String>,
+    thinking: Option<String>,
+) -> AgentStreamEvent {
+    AgentStreamEvent::SessionConfigChanged {
+        provider: provider.to_owned(),
+        config: Box::new(ProviderSessionConfig {
+            model,
+            thinking_option_id: thinking,
+            controls: option_controls(flavor),
+            ..ProviderSessionConfig::default()
+        }),
+    }
 }
 
 fn decorate_mode(
@@ -1170,16 +1290,30 @@ fn merge_tool_call(flavor: AcpFlavor, call: &mut Value, update: &Value) {
     vibe::join_shell_output(call, previous, update);
 }
 
-fn tool_item(flavor: AcpFlavor, update: &Value) -> Option<AgentTimelineItem> {
+fn tool_item(
+    flavor: AcpFlavor,
+    update: &Value,
+    mcp: Option<McpToolIdentity>,
+) -> Option<AgentTimelineItem> {
     let call_id = update["toolCallId"].as_str().unwrap_or("tool");
     if flavor == AcpFlavor::Antigravity && is_relayed_subagent_tool_call(call_id) {
         return None;
     }
-    let name = update
-        .get("title")
-        .or_else(|| update.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("tool");
+    if flavor == AcpFlavor::Antigravity
+        && let Some(list) = antigravity::todo_list(update)
+    {
+        return list;
+    }
+    let named = [&update["name"], &update["title"], &update["kind"]];
+    // The others name a row by its title.
+    let named = &named[usize::from(flavor != AcpFlavor::Antigravity)..];
+    let name = named.iter().find_map(|name| name.as_str());
+    let mut name = name.unwrap_or("tool").to_owned();
+    if let Some(McpToolIdentity { server, tool }) = &mcp
+        && flavor == AcpFlavor::Antigravity
+    {
+        name = format!("{server}.{tool}");
+    }
     let status = match update["status"].as_str() {
         Some("completed") => ToolCallStatus::Completed,
         Some("failed") => ToolCallStatus::Failed,
@@ -1192,19 +1326,25 @@ fn tool_item(flavor: AcpFlavor, update: &Value) -> Option<AgentTimelineItem> {
         Value::Null => None,
         other => Some(other.to_string()),
     });
-    let detail = if flavor == AcpFlavor::MistralVibe {
-        tool_detail::standard_detail(update)
-    } else {
-        map_tool_detail(name, &input, output.as_deref())
+    let detail = match flavor {
+        AcpFlavor::MistralVibe => tool_detail::standard_detail(update),
+        AcpFlavor::Antigravity => {
+            antigravity::tool_detail(update).unwrap_or_else(|| tool_detail::standard_detail(update))
+        }
+        _ => map_tool_detail(&name, &input, output.as_deref()),
     };
     let error = output.filter(|_| status == ToolCallStatus::Failed);
-    Some(tool_call_item(
-        call_id.to_owned(),
-        name.to_owned(),
-        status,
-        detail,
-        error,
-    ))
+    let mut item = tool_call_item(call_id.to_owned(), name, status, detail, error);
+    if let AgentTimelineItem::ToolCall { error, .. } = &mut item
+        && status == ToolCallStatus::Failed
+        && matches!(flavor, AcpFlavor::Antigravity | AcpFlavor::MistralVibe)
+    {
+        let output = update["rawOutput"].clone();
+        *error = Some(output)
+            .filter(|output| !output.is_null())
+            .unwrap_or_else(|| json!({"message": "Tool failed"}));
+    }
+    Some(with_mcp(item, mcp))
 }
 
 /// The MCP tool behind a call, from the name the agent gives in `update` or, for Copilot, from
@@ -1221,6 +1361,11 @@ fn mcp_tool(
         .find(|name| !name.is_empty());
     if let Some(found) = name.and_then(|name| parse_mcp_tool_name(name, servers)) {
         return Some(found);
+    }
+    if flavor == AcpFlavor::Antigravity {
+        // A replay can name Paseo's own server when it is not configured.
+        let own = name.and_then(|name| parse_mcp_tool_name(name, &["paseo".to_owned()]));
+        return own.or_else(|| antigravity::wrapped_mcp(call).map(|(tool, _)| tool));
     }
     // Upstream `transformCopilotToolSnapshot`: `<server>-<tool>`.
     if flavor != AcpFlavor::Copilot || call["kind"] != "other" {
@@ -1253,6 +1398,63 @@ fn plan_item(update: &Value) -> AgentTimelineItem {
 }
 
 /// Whether an update belongs to the conversation that `session/load` replays.
+fn is_history(message: &JsonRpcIncoming) -> bool {
+    matches!(
+        message,
+        JsonRpcIncoming::Notification { method, params }
+            if method == "session/update" && is_conversation_update(params)
+    )
+}
+
+/// Whether an agent with this answer to `initialize` replays a session after it answered.
+fn replays_late(flavor: AcpFlavor, initialized: &Value) -> bool {
+    flavor == AcpFlavor::Antigravity
+        && !antigravity::replay_ends_at_answer(&initialized["agentInfo"])
+}
+
+/// What came while the agent loaded a session. Later updates are news. `late` tells that the
+/// replay goes on after the answer, until the agent is silent for a while.
+async fn take_replay(
+    rpc: &JsonRpcProcess,
+    incoming: &mut mpsc::UnboundedReceiver<JsonRpcIncoming>,
+    late: bool,
+) -> Result<Vec<JsonRpcIncoming>, String> {
+    let mut taken = Vec::new();
+    while let Ok(message) = incoming.try_recv() {
+        if matches!(message, JsonRpcIncoming::Answered) {
+            break;
+        }
+        taken.push(message);
+    }
+    let mut end = tokio::time::Instant::now() + REPLAY_QUIET;
+    if !late {
+        return Ok(taken);
+    }
+    loop {
+        let message = match tokio::time::timeout_at(end, incoming.recv()).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            // A long message arrives in parts.
+            Err(_) => match rpc.part_read().map(|read| read + REPLAY_QUIET) {
+                Some(later) if later > end => {
+                    end = later;
+                    continue;
+                }
+                _ => break,
+            },
+        };
+        if is_history(&message) {
+            end = tokio::time::Instant::now() + REPLAY_QUIET;
+        }
+        if let JsonRpcIncoming::Exited { stderr, .. } = &message {
+            let error = format!("ACP process exited while it loaded the session: {stderr}");
+            return Err(error.trim_end_matches([':', ' ']).to_owned());
+        }
+        taken.push(message);
+    }
+    Ok(taken)
+}
+
 fn is_conversation_update(params: &Value) -> bool {
     matches!(
         params["update"]["sessionUpdate"].as_str(),
@@ -1277,6 +1479,10 @@ fn handle_session_update(
     let Some(update) = params.get("update") else {
         return;
     };
+    if is_conversation_update(params) && shared.lock().unwrap_or_else(|e| e.into_inner()).replaying
+    {
+        return;
+    }
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -1340,8 +1546,8 @@ fn handle_session_update(
                 }
                 (call.clone(), st.mcp_calls.get(id).cloned())
             };
-            if let Some(item) = tool_item(flavor, &call) {
-                let _ = tx.send(timeline_event(provider, with_mcp(item, mcp)));
+            if let Some(item) = tool_item(flavor, &call, mcp) {
+                let _ = tx.send(timeline_event(provider, item));
             }
         }
         "plan" => {
@@ -1397,6 +1603,16 @@ fn handle_session_update(
         "config_option_update" => {
             if let Some(opts) = update.get("configOptions").and_then(Value::as_array) {
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let before = current_value(&state.config_options, &["model"]);
+                let model =
+                    current_value(opts, &["model"]).filter(|now| before.as_ref() != Some(now));
+                let kept = state.thinking.clone();
+                let kept = kept.filter(|_| !names_all_settings(flavor));
+                let level = thinking::current(opts).or(kept);
+                if model.is_some() || level != state.thinking {
+                    state.thinking.clone_from(&level);
+                    let _ = tx.send(config_changed(provider, flavor, model, level));
+                }
                 state.config_options.clone_from(opts);
                 let mode = current_mode(opts).filter(|_| flavor == AcpFlavor::MistralVibe);
                 if mode.is_some() {

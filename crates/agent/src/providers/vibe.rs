@@ -1,11 +1,10 @@
 //! What Mistral Vibe does differently from other ACP agents, and whether it can run
 //! (upstream `plugins/mistral-vibe-provider`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use paseo_protocol::{AgentModelDefinition, AgentSelectOption};
 use serde_json::{Value, json};
 
 use super::manifest::{ResolvedProviderConfig, cli_version_output, locate_executable};
@@ -155,41 +154,6 @@ async fn auth_status(
 /// What the user reads instead of the bare code with which Vibe asks for a sign-in.
 pub(super) fn sign_in_message(error: &JsonRpcError) -> Option<&'static str> {
     (error.code == Some(AUTH_REQUIRED)).then_some(SIGN_IN_MESSAGE)
-}
-
-/// Vibe names the thinking levels that each of its models has.
-pub(super) fn apply_thinking_levels(model: &mut AgentModelDefinition, current: Option<&str>) {
-    let levels = model.metadata.as_ref();
-    let Some(levels) = levels.and_then(|metadata| metadata.get("thinking_levels")) else {
-        return;
-    };
-    let Some(levels) = levels.as_array().and_then(|levels| {
-        let levels = levels.iter().map(Value::as_str);
-        levels.collect::<Option<Vec<&str>>>()
-    }) else {
-        return;
-    };
-    let distinct: HashSet<&str> = levels.iter().copied().collect();
-    if distinct.contains("") || distinct.len() != levels.len() {
-        return;
-    }
-    let default = current.filter(|current| distinct.contains(current));
-    let options = levels.iter().map(|level| AgentSelectOption {
-        id: (*level).to_owned(),
-        label: capitalize(level),
-        description: None,
-        is_default: (default == Some(*level)).then_some(true),
-        metadata: None,
-    });
-    let options = options.collect();
-    model.default_thinking_option_id = default.map(str::to_owned);
-    model.thinking_options = Some(options);
-}
-
-fn capitalize(text: &str) -> String {
-    let mut characters = text.chars();
-    let first = characters.next().map(char::to_uppercase);
-    first.into_iter().flatten().chain(characters).collect()
 }
 
 /// Restores the whole output of a command in `call`, which `update` was merged into. Vibe sends

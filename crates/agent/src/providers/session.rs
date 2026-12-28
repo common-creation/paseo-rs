@@ -24,9 +24,7 @@ use crate::translator::ObservedUsageWindow;
 use super::acp::{AcpAgentSession, AcpFlavor};
 use super::codex::CodexAgentSession;
 use super::common::rewrite_event_provider;
-use super::manifest::{
-    ProviderKind, acp_option_controls, codex_option_controls, opencode_option_controls,
-};
+use super::manifest::{ProviderKind, codex_option_controls, opencode_option_controls};
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
 use super::opencode;
@@ -323,8 +321,7 @@ impl ProviderSession {
         match self {
             Self::Codex(_) => codex_option_controls(),
             Self::OpenCode(_) | Self::OpenCode2(_) => opencode_option_controls(),
-            Self::Acp(s) if s.flavor() == AcpFlavor::MistralVibe => Vec::new(),
-            Self::Acp(_) => acp_option_controls(),
+            Self::Acp(s) => s.option_controls(),
             _ => Vec::new(),
         }
     }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::manifest::apply_merged_env;
 
@@ -31,6 +32,8 @@ pub enum JsonRpcIncoming {
         method: String,
         params: Value,
     },
+    /// Everything before this came before the answer to [`JsonRpcProcess::request_in_order`].
+    Answered,
     Exited {
         exit_code: Option<i32>,
         stderr: String,
@@ -98,6 +101,10 @@ pub struct JsonRpcProcess {
     child: Mutex<Option<Child>>,
     next_id: AtomicU64,
     pending: Arc<PendingMap<Value>>,
+    /// The request whose answer is marked among the incoming messages.
+    marked: Arc<Mutex<Option<String>>>,
+    /// When a part of a line was read last.
+    part_read: Arc<Mutex<Option<Instant>>>,
     stderr_tail: Arc<Mutex<String>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -165,6 +172,10 @@ impl JsonRpcProcess {
         });
 
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let marked = Arc::new(Mutex::new(None::<String>));
+        let marked_clone = marked.clone();
+        let part_read = Arc::new(Mutex::new(None));
+        let part_read_clone = part_read.clone();
         let pending = Arc::new(PendingMap::default());
         let pending_clone = pending.clone();
         let stderr_for_exit = stderr_tail.clone();
@@ -174,7 +185,12 @@ impl JsonRpcProcess {
             let mut line_buf = Vec::new();
             loop {
                 line_buf.clear();
-                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES).await {
+                let on_part = || {
+                    let mut read = part_read_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    *read = Some(Instant::now());
+                };
+                let line = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES, on_part);
+                match line.await {
                     Ok(0) => break,
                     Ok(_) => {
                         let text = String::from_utf8_lossy(&line_buf);
@@ -202,6 +218,12 @@ impl JsonRpcProcess {
                         } else if let Some(id) = frame.get("id") {
                             let key = id_key(id);
                             if let Some(tx) = pending_clone.take(&key) {
+                                let mut marked =
+                                    marked_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                if marked.take_if(|marked| *marked == key).is_some() {
+                                    let _ = incoming_tx.send(JsonRpcIncoming::Answered);
+                                }
+                                drop(marked);
                                 if let Some(err) = frame.get("error").filter(|v| !v.is_null()) {
                                     let message = err
                                         .get("message")
@@ -257,6 +279,8 @@ impl JsonRpcProcess {
                 child: Mutex::new(Some(child)),
                 next_id: AtomicU64::new(1),
                 pending,
+                marked,
+                part_read,
                 stderr_tail,
                 reader_task: Some(reader_task),
                 stderr_task: Some(stderr_task),
@@ -264,6 +288,10 @@ impl JsonRpcProcess {
             },
             incoming_rx,
         ))
+    }
+
+    pub(super) fn part_read(&self) -> Option<Instant> {
+        *self.part_read.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -306,6 +334,29 @@ impl JsonRpcProcess {
         timeout: Duration,
     ) -> Result<Value, JsonRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_as(id, method, params, timeout).await
+    }
+
+    /// Like [`Self::request`], and marks the answer among the incoming messages, to tell what
+    /// came before it from what came after.
+    pub(super) async fn request_in_order(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, JsonRpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        *self.marked.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+        self.request_as(id, method, params, timeout).await
+    }
+
+    async fn request_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, JsonRpcError> {
         let key = id.to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.insert(key.clone(), tx);
@@ -574,7 +625,7 @@ impl JsonlRpcProcess {
             let mut line_buf = Vec::new();
             loop {
                 line_buf.clear();
-                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES).await {
+                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES, || {}).await {
                     Ok(0) => break,
                     Ok(_) => {
                         let text = String::from_utf8_lossy(&line_buf);
@@ -780,6 +831,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     limit: usize,
+    on_part: impl Fn(),
 ) -> std::io::Result<usize> {
     let mut total = 0usize;
     loop {
@@ -809,5 +861,6 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         buf.extend_from_slice(available);
         reader.consume(len);
         total += len;
+        on_part();
     }
 }
