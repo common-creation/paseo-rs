@@ -447,16 +447,26 @@ impl Process {
         }
     }
 
-    /// The sources with the process generation that registered them.
+    /// The sources with the process generation that registered them. Only a plugin that registers
+    /// a provider itself owns its launch, which may carry secrets.
     pub(super) fn usage_sources(&self) -> Vec<(u64, PluginUsageSourceMetadata)> {
         match &*self.phase.borrow() {
             Phase::Ready {
                 generation,
+                providers,
                 usage_sources,
                 ..
             } => usage_sources
                 .iter()
-                .map(|source| (*generation, source.clone()))
+                .map(|source| {
+                    let mut source = source.clone();
+                    if let Some(id) = source.provider.take() {
+                        source.providers.get_or_insert_with(|| vec![id.clone()]);
+                        let owns = providers.iter().any(|provider| provider.id == id);
+                        source.provider = owns.then_some(id);
+                    }
+                    (*generation, source)
+                })
                 .collect(),
             _ => Vec::new(),
         }

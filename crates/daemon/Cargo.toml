@@ -50,3 +50,4 @@ unicode-normalization = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
+yaml_serde = { workspace = true }

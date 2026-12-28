@@ -6,7 +6,9 @@ use crate::workspace_rpc::Client;
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonIntegrations,
-    integrations::{OfflineCommitMessageGenerator, UsageHost},
+    integrations::{
+        OfflineCommitMessageGenerator, UsageCommand, UsageCommandOutput, UsageHost, UsageRequest,
+    },
     start_daemon_with_integrations,
 };
 use serde_json::{Value, json};
@@ -139,14 +141,18 @@ impl UsageHost for MistralHost {
         None
     }
 
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String> {
-        assert_eq!(url, "https://api.mistral.ai/v1/billing/budget");
-        assert_eq!(headers[0], ("Authorization", "Bearer test-key"));
+    fn send(&self, request: &UsageRequest) -> Result<ClaudeHttpResponse, String> {
+        assert_eq!(request.url, "https://api.mistral.ai/v1/billing/budget");
+        assert_eq!(request.headers[0], ("Authorization", "Bearer test-key"));
         Ok(ClaudeHttpResponse {
             status: 200,
             retry_after: None,
             body: json!({"vibe_budget": {"usage_percentage": 42}}).to_string(),
         })
+    }
+
+    fn run(&self, _: &UsageCommand) -> std::io::Result<UsageCommandOutput> {
+        Err(std::io::ErrorKind::NotFound.into())
     }
 }
 
@@ -653,9 +659,8 @@ async fn exercise_provider_logins() {
     assert_eq!(reports[4]["loginErrors"][0]["harness"], "Claude /work");
     let owner = scope(&reports[7]);
     assert_eq!(owner["env"], covers["env"]);
-    assert_eq!(owner["launch"]["command"], json!(stock));
-    assert_eq!(owner["launch"]["args"], json!(["--chrome"]));
-    assert_eq!(owner["launch"]["env"]["ACME_TOKEN"], "secret");
+    // The plugin does not register Claude, so its secrets stay hidden.
+    assert_eq!(owner["launch"], Value::Null);
 
     // Agents see the accounts their profiles would run under, without waiting for a slow source.
     let fetches = backend.fetches.load(Ordering::SeqCst);
@@ -938,6 +943,19 @@ async fn the_vibe_login_is_reported_without_a_plugin() {
         ..Backend::default()
     };
     backend.scenario.store(5, Ordering::SeqCst);
+    // Its launch has the environment of the daemon, which may have a login of the developer.
+    let env = json!({"HOME": home.path(), "MISTRAL_API_KEY": "test-key"});
+    fs::write(
+        home.path().join("config.json"),
+        json!({"version": 1, "agents": {"providers": {
+            "antigravity": {"enabled": false},
+            "codex": {"enabled": false},
+            "omp": {"enabled": false},
+            "mistral-vibe": {"env": env},
+        }}})
+        .to_string(),
+    )
+    .unwrap();
     let config = DaemonConfig {
         paseo_home: home.path().into(),
         listen: "0".into(),

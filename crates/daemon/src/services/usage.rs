@@ -9,10 +9,26 @@
 //! The login and the HTTP calls go through [`ClaudeUsageBackend`], so tests
 //! inject a fake and never read real credentials or reach the network.
 
+mod antigravity;
 pub(crate) mod builtin;
+mod codex;
+mod copilot;
+mod cursor;
+mod grok;
+mod key_store;
+mod kimi;
+mod launches;
+mod minimax;
 mod mistral_vibe;
+mod omp;
+mod opencode_go;
+mod openrouter;
 pub(crate) mod plugin_sources;
 mod targets;
+#[cfg(test)]
+mod testing;
+mod vendor;
+mod zai;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;

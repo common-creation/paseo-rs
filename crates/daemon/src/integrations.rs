@@ -11,10 +11,13 @@ use futures_util::future::BoxFuture;
 use paseo_protocol::{TunnelAvailability, TunnelStability, TunnelTarget};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use paseo_core::bounded_command::run_bounded_capturing_output;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -477,12 +480,38 @@ pub trait UsageHost: Send + Sync + 'static {
     fn now_ms(&self) -> i64;
     /// The secret stored for `account` under `service`.
     fn read_keyring(&self, service: &str, account: &str) -> Option<String>;
-    /// `GET <url>` without following redirects. The error may repeat a header.
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String>;
+    /// Sends the request without following redirects. The error may repeat a header.
+    fn send(&self, request: &UsageRequest) -> Result<ClaudeHttpResponse, String>;
+    /// Runs the command to its end. One that takes too long is killed with what it started, and
+    /// fails with [`io::ErrorKind::TimedOut`]; a missing one with [`io::ErrorKind::NotFound`].
+    fn run(&self, command: &UsageCommand) -> io::Result<UsageCommandOutput>;
+}
+
+pub struct UsageRequest<'a> {
+    pub url: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    /// What to `POST`. It is a `GET` without one.
+    pub body: Option<&'a str>,
+    pub timeout: Duration,
+}
+
+pub struct UsageCommand<'a> {
+    pub program: &'a str,
+    pub args: &'a [String],
+    /// The whole environment.
+    pub env: &'a BTreeMap<String, String>,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageCommandOutput {
+    /// `None` when a signal ended it.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 const USAGE_KEYRING_TIMEOUT: Duration = Duration::from_secs(2);
-const USAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct SystemUsageHost;
 
@@ -528,21 +557,44 @@ impl UsageHost for SystemUsageHost {
         (output.success && !secret.is_empty()).then(|| secret.to_owned())
     }
 
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String> {
-        let mut config = String::new();
-        for (name, value) in headers {
-            let quoted = value.replace('\\', "\\\\").replace('"', "\\\"");
-            if value.chars().any(char::is_control) {
-                return Err(format!("The {name} header has an unexpected shape"));
-            }
-            config.push_str(&format!("header = \"{name}: {quoted}\"\n"));
-        }
-        curl_get(url, &config, USAGE_HTTP_TIMEOUT)
+    fn send(&self, request: &UsageRequest) -> Result<ClaudeHttpResponse, String> {
+        curl(request.url, &curl_config(request)?, request.timeout)
+    }
+
+    fn run(&self, command: &UsageCommand) -> io::Result<UsageCommandOutput> {
+        let program = Path::new(command.program);
+        let program = paseo_agent::providers::locate_executable(program, command.env)
+            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
+        let mut process = Command::new(program);
+        process.args(command.args).current_dir("/");
+        process.env_clear().envs(command.env);
+        let output = run_bounded_capturing_output(&mut process, None, command.timeout)?;
+        Ok(UsageCommandOutput {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 
-/// `GET <url>` with `config`, whose headers travel on stdin (`--config -`), never in argv.
-fn curl_get(url: &str, config: &str, timeout: Duration) -> Result<ClaudeHttpResponse, String> {
+/// The headers and the body as lines of a curl config file.
+fn curl_config(request: &UsageRequest) -> Result<String, String> {
+    let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut config = String::new();
+    for (name, value) in request.headers {
+        if value.chars().any(char::is_control) {
+            return Err(format!("The {name} header has an unexpected shape"));
+        }
+        config.push_str(&format!("header = \"{name}: {}\"\n", quote(value)));
+    }
+    if let Some(body) = request.body {
+        config.push_str(&format!("data-raw = \"{}\"\n", quote(body)));
+    }
+    Ok(config)
+}
+
+/// Asks for `url` with `config`, which travels on stdin (`--config -`), never in argv.
+fn curl(url: &str, config: &str, timeout: Duration) -> Result<ClaudeHttpResponse, String> {
     let max_time = timeout.as_secs().to_string();
     let output = run_bounded(
         Path::new("curl"),
@@ -601,7 +653,7 @@ impl ClaudeUsageBackend for SystemClaudeUsageBackend {
             "header = \"Authorization: Bearer {access_token}\"\nheader = \"Accept: application/json\"\nheader = \"anthropic-beta: {CLAUDE_OAUTH_BETA}\"\n"
         );
         let url = format!("https://api.anthropic.com/api/oauth/{path}");
-        curl_get(&url, &config, CLAUDE_OAUTH_TIMEOUT)
+        curl(&url, &config, CLAUDE_OAUTH_TIMEOUT)
             .map_err(|error| format!("Claude usage request failed: {error}"))
     }
 
@@ -926,6 +978,45 @@ mod tests {
         let args = claude_usage_curl_args("https://api.anthropic.com/api/oauth/usage", "30");
         assert_eq!(args.first().copied(), Some("-q"));
         assert!(args.windows(2).any(|pair| pair == ["--config", "-"]));
+    }
+
+    #[test]
+    fn a_usage_request_is_a_curl_config() {
+        let request = |value| {
+            curl_config(&UsageRequest {
+                url: "https://example.test",
+                headers: &[("Authorization", value)],
+                body: Some(r#"{"a":1}"#),
+                timeout: Duration::from_secs(1),
+            })
+        };
+        let expected = "header = \"Authorization: a\\\\b\\\"\"\ndata-raw = \"{\\\"a\\\":1}\"\n";
+        assert_eq!(request(r#"a\b""#).as_deref(), Ok(expected));
+        assert!(request("a\nurl = x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_usage_command_has_only_its_own_environment() {
+        let run = |program: &str, script: &str, timeout| {
+            SystemUsageHost.run(&UsageCommand {
+                program,
+                args: &["-c".to_owned(), script.to_owned()],
+                env: &BTreeMap::from([("OWN".to_owned(), "1".to_owned())]),
+                timeout: Duration::from_millis(timeout),
+            })
+        };
+        let output = run("/bin/sh", "echo $OWN$HOME; echo no >&2; exit 3", 10_000).unwrap();
+        let expected = UsageCommandOutput {
+            code: Some(3),
+            stdout: "1\n".to_owned(),
+            stderr: "no\n".to_owned(),
+        };
+        assert_eq!(output, expected);
+        let missing = run("/nonexistent/omp", "", 10_000).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        let slow = run("/bin/sh", "sleep 5", 50).unwrap_err();
+        assert_eq!(slow.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

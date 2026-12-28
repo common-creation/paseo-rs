@@ -123,7 +123,7 @@ fn credits(raw: &Value) -> Option<UsageBalance> {
 }
 
 /// JavaScript's `encodeURIComponent`, which the plugin builds the same ids with.
-fn encode_uri_component(text: &str) -> String {
+pub fn encode_uri_component(text: &str) -> String {
     use std::fmt::Write;
     text.bytes().fold(String::new(), |mut encoded, byte| {
         if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {

@@ -43,6 +43,8 @@ mod rate_limit_usage;
 mod rewind;
 mod subagents;
 
+pub use rate_limit_usage::encode_uri_component;
+
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(90);

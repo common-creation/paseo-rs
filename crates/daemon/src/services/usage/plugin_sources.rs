@@ -287,14 +287,20 @@ struct Discovery {
 }
 
 /// Upstream `resolveHostScopes`: the host's own logins, then those of each configured provider
-/// the source covers.
+/// the source covers. `owned` is the enabled provider of the source, whose launch says where the
+/// host's own login is.
 fn host_scopes(
     source: &PluginUsageSource,
+    owned: Option<&ProviderUsageEnvironment>,
     environments: &[ProviderUsageEnvironment],
 ) -> Vec<Discovery> {
+    let mut global = json!({"kind": "global"});
+    if let Some(owned) = owned.filter(|owned| !owned.launch.command.is_empty()) {
+        global["launch"] = launch_scope(&owned.launch, &owned.env);
+    }
     let mut scopes = vec![Discovery {
         key: ScopeKey::Host,
-        scope: json!({"kind": "global"}),
+        scope: global,
         harness: None,
     }];
     for environment in environments {
@@ -1330,13 +1336,19 @@ impl PluginUsageService {
         on_report: &impl Fn(UsageReportEntry),
     ) {
         let agents = &self.inner.agents;
-        let (environments, active) = tokio::join!(
+        let owned = join_all(sources.iter().map(|source| async {
+            let provider = source.metadata.provider.as_deref()?;
+            agents.target_usage_environment(provider).await
+        }));
+        let (environments, active, owned) = tokio::join!(
             agents.provider_usage_environments(),
-            agents.active_usage_providers()
+            agents.active_usage_providers(),
+            owned
         );
         let discoveries: Vec<_> = sources
             .iter()
-            .map(|source| host_scopes(source, &environments))
+            .zip(&owned)
+            .map(|(source, owned)| host_scopes(source, owned.as_ref(), &environments))
             .collect();
         {
             let keys: Vec<_> = discoveries.iter().flatten().map(|d| &d.key).collect();
@@ -1781,6 +1793,32 @@ mod tests {
             report: error_report("busy".into()),
             login_errors: Some(login_errors),
         }
+    }
+
+    #[test]
+    fn the_host_login_is_found_through_the_launch_of_the_owned_provider() {
+        let owned = |command: &str| ProviderUsageEnvironment {
+            provider: "acme".into(),
+            label: "Acme".into(),
+            env: BTreeMap::from([("ACME_TOKEN".into(), "secret".into())]),
+            configured_env_keys: Vec::new(),
+            launch: UsageLaunch {
+                command: command.into(),
+                args: vec!["acp".into()],
+            },
+        };
+        let source = known(None, &[]).source;
+        let global = |owned: Option<&ProviderUsageEnvironment>| {
+            host_scopes(&source, owned, &[]).remove(0).scope
+        };
+        let launch = json!({"command": "acme", "args": ["acp"], "env": {"ACME_TOKEN": "secret"}});
+        assert_eq!(
+            global(Some(&owned("acme"))),
+            json!({"kind": "global", "launch": launch})
+        );
+        // Without its command or while it is disabled.
+        assert_eq!(global(Some(&owned(""))), json!({"kind": "global"}));
+        assert_eq!(global(None), json!({"kind": "global"}));
     }
 
     #[test]

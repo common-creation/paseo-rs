@@ -10,11 +10,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::builtin::{LoginScope, UsageHost, get_json, is_wrapper_launch, unavailable};
+use super::builtin::{LoginScope, UsageHost, claims, get_json, is_wrapper_launch, unavailable};
 use super::tone_from_used_pct;
 use crate::integrations::sha256_hex;
 use crate::router::iso8601_utc_from_unix_ms;
-use crate::services::workspace::cursor::base64url_decode;
 use crate::services::workspace::iso8601_to_unix_ms;
 
 const PROVIDER: &str = "mistral-vibe";
@@ -130,13 +129,12 @@ struct PersistedMechanism {
 }
 
 /// The accounts of `scope`: the one login that Vibe would use.
-pub(super) fn discover(host: &dyn UsageHost, scope: &Value) -> Value {
-    let scope = LoginScope::read(host, scope);
+pub(super) fn discover(host: &dyn UsageHost, scope: &LoginScope) -> Value {
     let own = scope.provider.as_deref().is_none_or(|id| id == PROVIDER);
-    if !own || is_wrapper_launch(scope.command.as_deref(), "vibe-acp") {
+    if !own || is_wrapper_launch(scope.launch.as_ref(), "vibe-acp", &[]) {
         return json!([]);
     }
-    discover_login(host, &scope).into_iter().collect()
+    discover_login(host, scope).into_iter().collect()
 }
 
 fn discover_login(host: &dyn UsageHost, scope: &LoginScope) -> Option<Value> {
@@ -442,17 +440,6 @@ fn decode_hex(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// The claims in a JSON web token, `Null` when it has none.
-fn claims(token: &str) -> Value {
-    let parts: Vec<&str> = token.split('.').collect();
-    let [_, payload, _] = parts[..] else {
-        return Value::Null;
-    };
-    base64url_decode(payload.trim_end_matches('='))
-        .and_then(|payload| serde_json::from_slice(&payload).ok())
-        .unwrap_or_default()
-}
-
 /// The newer of two logins, the first one when neither is.
 fn fresher(first: Option<Tokens>, second: Option<Tokens>) -> Option<Tokens> {
     let (Some(one), Some(other)) = (&first, &second) else {
@@ -734,62 +721,21 @@ fn read_budget(budget: &Value) -> Option<(f64, Option<String>, Option<bool>)> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
+    use super::super::builtin::BuiltinSource;
+    use super::super::testing::{Machine, NOW};
     use super::*;
-    use crate::integrations::ClaudeHttpResponse;
     use crate::services::workspace::cursor::base64url_encode;
 
-    const NOW: i64 = 1_800_000_000;
     const BUDGET_URL: &str = "https://api.mistral.ai/v1/billing/budget";
 
-    type Request = (String, BTreeMap<String, String>);
-    type Answer = Box<dyn Fn(&str) -> Result<(u16, Value), String> + Send + Sync>;
-
-    /// A machine of its own, so that a developer's login never takes part.
-    struct Machine {
-        home: tempfile::TempDir,
-        variables: BTreeMap<String, String>,
-        keyring: BTreeMap<(&'static str, &'static str), String>,
-        os: &'static str,
-        answer: Answer,
-        requests: Mutex<Vec<Request>>,
-    }
-
     impl Machine {
-        fn new() -> Self {
-            Self {
-                home: tempfile::tempdir().unwrap(),
-                variables: BTreeMap::new(),
-                keyring: BTreeMap::new(),
-                os: "macos",
-                answer: Box::new(|_| Err("offline".into())),
-                requests: Mutex::default(),
-            }
-        }
-
-        fn set(&mut self, name: &str, value: &str) -> &mut Self {
-            self.variables.insert(name.into(), value.into());
-            self
-        }
-
-        fn write(&self, name: &str, content: &str) {
-            let path = self.home.path().join(".vibe").join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        }
-
         fn write_tokens(&self, entries: &[(&str, &Value)]) {
             let entries: BTreeMap<_, _> = entries
                 .iter()
                 .map(|(name, tokens)| (*name, tokens.to_string()))
                 .collect();
             let file = json!({"version": 1, "entries": entries});
-            self.write("oidc_tokens.json", &file.to_string());
-        }
-
-        fn answers(&mut self, status: u16, body: Value) {
-            self.answer = Box::new(move |_| Ok((status, body.clone())));
+            self.write(".vibe/oidc_tokens.json", &file.to_string());
         }
 
         /// The one account of the host, as (store, label).
@@ -808,52 +754,11 @@ mod tests {
         }
 
         fn account(&self) -> Option<Value> {
-            let accounts = discover(self, &json!({"kind": "global"}));
-            accounts.as_array().unwrap().first().cloned()
+            self.accounts(BuiltinSource::MistralVibe).first().cloned()
         }
 
         fn report(&self) -> Result<Value, String> {
             fetch(self, self.account().expect("an account")["input"].clone())
-        }
-
-        fn requests(&self) -> Vec<Request> {
-            std::mem::take(&mut self.requests.lock().unwrap())
-        }
-    }
-
-    impl UsageHost for Machine {
-        fn variables(&self) -> BTreeMap<String, String> {
-            self.variables.clone()
-        }
-
-        fn home_dir(&self) -> Option<PathBuf> {
-            Some(self.home.path().to_path_buf())
-        }
-
-        fn os(&self) -> &str {
-            self.os
-        }
-
-        fn now_ms(&self) -> i64 {
-            NOW * 1000
-        }
-
-        fn read_keyring(&self, service: &str, account: &str) -> Option<String> {
-            let mut entries = self.keyring.iter();
-            entries
-                .find(|((s, a), _)| (*s, *a) == (service, account))
-                .map(|(_, secret)| secret.clone())
-        }
-
-        fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<ClaudeHttpResponse, String> {
-            let headers = headers.iter().map(|(k, v)| ((*k).into(), (*v).into()));
-            let request = (url.to_owned(), headers.collect());
-            self.requests.lock().unwrap().push(request);
-            (self.answer)(url).map(|(status, body)| ClaudeHttpResponse {
-                status,
-                retry_after: None,
-                body: body.to_string(),
-            })
         }
     }
 
@@ -894,7 +799,7 @@ mod tests {
         assert_eq!(machine.store().as_deref(), Some("keychain"));
         machine.set("VIBE_TEST_DISABLE_KEYRING", "1");
         assert_eq!(machine.store(), None);
-        machine.write(".env", "OTHER=1\nMISTRAL_API_KEY=file-key\n");
+        machine.write(".vibe/.env", "OTHER=1\nMISTRAL_API_KEY=file-key\n");
         assert_eq!(machine.store().as_deref(), Some("dotenv"));
         machine.set(API_KEY_ENV, "env-key");
         assert_eq!(machine.store().as_deref(), Some("env"));
@@ -932,7 +837,7 @@ mod tests {
             ("# MISTRAL_API_KEY=off", None),
             ("MISTRAL_API_KEY_OLD=other", None),
         ] {
-            machine.write(".env", content);
+            machine.write(".vibe/.env", content);
             assert_eq!(dotenv_key(&path).as_deref(), key, "{content:?}");
         }
     }
@@ -977,12 +882,12 @@ mod tests {
             (false, None, vec![], Some("dotenv")),
         ] {
             let mut machine = Machine::new();
-            machine.write(".env", "MISTRAL_API_KEY=file-key");
+            machine.write(".vibe/.env", "MISTRAL_API_KEY=file-key");
             if signed_in {
                 machine.write_tokens(&[(TOKENS, &tokens("alice", NOW))]);
             }
             if let Some(choice) = choice {
-                machine.write("auth_mechanism.json", &choice.to_string());
+                machine.write(".vibe/auth_mechanism.json", &choice.to_string());
             }
             for variable in &variables {
                 let (name, value) = variable.split_once('=').unwrap();
@@ -1164,7 +1069,7 @@ mod tests {
         std::fs::write(work.join("oidc_tokens.json"), file.to_string()).unwrap();
 
         let labels = |scope: Value| {
-            let accounts = discover(&machine, &scope);
+            let accounts = discover(&machine, &LoginScope::read(&machine, &scope));
             let accounts = accounts.as_array().unwrap().iter();
             accounts.map(|a| a["label"].clone()).collect::<Vec<_>>()
         };

@@ -1061,10 +1061,10 @@ impl AgentService {
             | ProviderKind::OpenCode
             | ProviderKind::Pi
             | ProviderKind::Omp
+            | ProviderKind::Antigravity
             | ProviderKind::MistralVibe => resolved.kind.as_str(),
             ProviderKind::GenericAcp if base == "cursor" => "cursor",
             ProviderKind::Copilot
-            | ProviderKind::Antigravity
             | ProviderKind::Muse
             | ProviderKind::GenericAcp
             | ProviderKind::Plugin => return None,
