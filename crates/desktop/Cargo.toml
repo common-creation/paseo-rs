@@ -13,6 +13,11 @@ path = "src/lib.rs"
 
 [dependencies]
 base64 = "0.23"
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_span = { workspace = true }
 paseo-client = { version = "0.1.0", path = "../client" }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-plugin-compiler = { version = "0.1.0", path = "../plugin-compiler" }

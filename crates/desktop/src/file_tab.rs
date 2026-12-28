@@ -1162,6 +1162,22 @@ impl State {
         self.publish_unsaved();
     }
 
+    /// Comments the selected lines of the file `key` out, or back in.
+    pub(crate) fn toggle_file_comment(&mut self, key: &(String, String)) {
+        let vim = self.settings.vim_keybindings;
+        let Some(file) = self.files.get_mut(key) else {
+            return;
+        };
+        if !crate::code_comments::toggle(&mut file.edit, &key.1) {
+            return;
+        }
+        if vim {
+            file.vim.changed(&file.edit);
+        }
+        file.edited = true;
+        self.publish_unsaved();
+    }
+
     fn answer_vim(&mut self, key: &(String, String), answer: Answer, tx: &mut Tx) {
         let Some(file) = self.files.get_mut(key) else {
             return;
@@ -2277,6 +2293,75 @@ mod tests {
             });
             press(&mut rt, Key::Function(1), false);
             assert_eq!(x(&rt), first);
+        }
+    }
+
+    #[test]
+    fn a_shortcut_comments_the_source_out() {
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        for vim in [false, true] {
+            let mut s = State::default();
+            crate::scenes::explorer_files(&mut s);
+            crate::state::update_settings(&mut s, |s| s.vim_keybindings = vim);
+            let (tx, rx) = channel();
+            s.bridge_commands = Some(tx);
+            s.live_mode = true;
+            let spec = crate::spec();
+            let mut rt = Runtime::new(s, spec.view, spec.size, Env::new(true, 1.0));
+            rt.on_key = spec.on_key;
+            rt.poll = spec.poll;
+            rt.frame(0.);
+            rt.click("explorer-row-src/main.rs");
+            let open = request(&rx);
+            rt.update(|s, _| content(s, &open, "one\n  two\n"));
+            rt.frame(0.);
+            rt.click("file-editor");
+            let mut now = 2.;
+            let mut press = |rt: &mut Runtime<State>, key: Key, shortcut: bool| {
+                let mac = cfg!(target_os = "macos");
+                let mods = Mods {
+                    cmd: shortcut && mac,
+                    ctrl: shortcut && !mac,
+                    ..Default::default()
+                };
+                rt.key(KeyEvent { key, mods });
+                for _ in 0..3 {
+                    now += 0.02;
+                    rt.frame(now);
+                }
+            };
+            let text = |rt: &Runtime<State>| rt.state.file_tab(PATH).unwrap().edit.text.clone();
+            let slash = || Key::Command('/');
+            rt.update(|s, _| {
+                let file = s.files.values_mut().next().unwrap();
+                file.edit.set_caret(6);
+            });
+            rt.frame(1.);
+            press(&mut rt, slash(), true);
+            assert_eq!(text(&rt), "one\n  // two\n", "{vim}");
+            assert!(rt.state.file_tab(PATH).unwrap().dirty());
+            assert_eq!(rt.state.open_menu, None);
+            if vim {
+                // The cursor stays on its character, also while typing.
+                for key in ["x", "i", "y"] {
+                    press(&mut rt, Key::Text(key.into()), false);
+                }
+                assert_eq!(text(&rt), "one\n  // ywo\n");
+                press(&mut rt, slash(), true);
+                press(&mut rt, Key::Text("z".into()), false);
+                press(&mut rt, Key::Escape, false);
+                assert_eq!(text(&rt), "one\n  yzwo\n");
+                for key in ["u", "u"] {
+                    press(&mut rt, Key::Text(key.into()), false);
+                }
+                assert_eq!(text(&rt), "one\n  // two\n");
+                continue;
+            }
+            press(&mut rt, slash(), true);
+            assert_eq!(text(&rt), "one\n  two\n");
+            press(&mut rt, Key::Command('z'), true);
+            assert_eq!(text(&rt), "one\n  // two\n");
         }
     }
 

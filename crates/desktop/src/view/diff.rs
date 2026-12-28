@@ -1,7 +1,7 @@
 //! Unified and split working-tree diff shared with the Changes list.
 use crate::{
     State,
-    explorer::{ChangesSurface, ExplorerTab, PendingDiscard},
+    explorer::{ChangesSurface, DiffMenu, DiffSource, ExplorerTab, Model, PendingDiscard},
     i18n::{Lang, tr},
     icons,
     preferences::DiffLayout,
@@ -9,9 +9,12 @@ use crate::{
 };
 use paseo_protocol::ReviewCommentSide;
 use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType, ParsedDiffFile};
-use rune::{El, ScrollSpec, Span, col, icon, row, spacer, text};
+use rune::{
+    El, PointerButton, PointerEvent, PointerPress, ScrollSpec, SelectedText, Span, Tx, col, icon,
+    row, spacer, text,
+};
 use rune_kit::{
-    Kit,
+    Kit, MenuItem, context_menu,
     syntax::{Syntax, SyntaxTheme},
 };
 
@@ -76,18 +79,198 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .w_full()
         .child(toolbar)
         .children(error.map(|error| error_row(lang, error, t)))
-        .child(document(state, layout, t, kit))
+        .child(document(state, layout, t, kit, layer))
         .children(feedback(state, t, kit, layer))
 }
 
-fn document(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El {
-    document_body(state, layout, t, kit).with_scroll_bar(t)
+fn document(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let split = layout == DiffLayout::Split;
+    let side = state.explorer_model().and_then(|model| model.diff_side);
+    let side = side.filter(|_| split);
+    let document = document_body(state, layout, t, kit)
+        .selection_group(true)
+        .selection_copy(move |selection| copied(selection.texts(), side))
+        // Rune would put both sides in the HTML.
+        .selection_copy_html(|_| None)
+        .on_any_press(move |state: &mut State, button, at, tx| {
+            let model = state.explorer_model_mut();
+            if split && button == PointerButton::Primary {
+                model.diff_drag = side_at(at);
+                show_side(model, Some(side_at(at)), tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_pointer_move_local(move |state: &mut State, at, tx| {
+            let model = state.explorer_model_mut();
+            if split && at.pressing {
+                let side = Some(model.diff_drag).filter(|side| *side == side_at(at));
+                show_side(model, side, tx);
+            } else {
+                tx.live_only();
+            }
+        })
+        .on_secondary_press(|state: &mut State, point, tx| open_menu(state, point, None, tx))
+        .with_scroll_bar(t);
+    source_menu(state, layout, document, kit, layer)
+}
+
+/// The keys of the source of a line, by the side of a split diff it is on.
+const OLD_SOURCE: &str = "diff-source-old";
+const NEW_SOURCE: &str = "diff-source-new";
+/// The key of a line of a unified diff.
+const SOURCE: &str = "diff-source";
+
+fn source_side(source: &SelectedText) -> Option<ReviewCommentSide> {
+    match source.key() {
+        Some(OLD_SOURCE) => Some(ReviewCommentSide::Old),
+        Some(NEW_SOURCE) => Some(ReviewCommentSide::New),
+        _ => None,
+    }
+}
+
+/// Shows the selection on `side` of a split diff, or on both.
+fn show_side(model: &mut Model, side: Option<ReviewCommentSide>, tx: &mut Tx) {
+    if std::mem::replace(&mut model.diff_side, side) == side {
+        tx.live_only();
+    }
+}
+
+/// The side of a split diff the pointer is on.
+fn side_at(at: PointerEvent) -> ReviewCommentSide {
+    if at.x < at.w / 2. {
+        ReviewCommentSide::Old
+    } else {
+        ReviewCommentSide::New
+    }
+}
+
+/// The selected source, of the given side in a split diff. Rune would join it without the empty lines.
+fn copied(texts: &[SelectedText], side: Option<ReviewCommentSide>) -> Option<String> {
+    let source = |text: &&SelectedText| match side {
+        Some(side) => source_side(text) == Some(side),
+        None => text.key() == Some(SOURCE) || source_side(text).is_some(),
+    };
+    // With only the other side in between, the line break of two lines is selected.
+    let mut selected = texts.iter().filter(|text| text.is_selected());
+    let any = selected.any(|text| side.is_some() && source_side(text).is_some());
+    let texts: Vec<_> = texts.iter().filter(source).collect();
+    let Some(first) = texts.iter().position(|text| text.is_selected()) else {
+        return any.then(|| "\n".to_owned());
+    };
+    let last = texts.iter().rposition(|text| text.is_selected())?;
+    let lines: Vec<_> = texts[first..=last].iter().map(|text| text.text()).collect();
+    Some(lines.join("\n"))
+}
+
+fn open_menu(state: &mut State, point: PointerPress, line: Option<DiffSource>, tx: &Tx) {
+    let split = state.prefs.diff_layout() == DiffLayout::Split;
+    let model = state.explorer_model_mut();
+    let side = model.diff_side.filter(|_| split);
+    let selected = tx.text_selection();
+    let selected = selected.and_then(|selection| copied(selection.texts(), side));
+    model.diff_menu = Some(DiffMenu {
+        point,
+        selected,
+        line,
+    });
+}
+
+/// The menu of the source (upstream `git/diff-document/source-context-menu`).
+fn source_menu(
+    state: &State,
+    layout: DiffLayout,
+    document: El,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let lang = state.settings.lang();
+    let key = document_key(state);
+    let open = state
+        .explorer_model()
+        .and_then(|model| model.diff_menu.as_ref());
+    let copy = |key: &str, label: &'static str, source: Option<String>| {
+        MenuItem::new(tr(lang, label).to_owned())
+            .key(key)
+            .disabled(source.is_none())
+            .on_select_tx(move |state: &mut State, tx| {
+                state.explorer_model_mut().diff_menu = None;
+                if let Some(source) = source.clone() {
+                    tx.copy(source);
+                    let message = tr(state.settings.lang(), "コピーしました");
+                    crate::sidebar_archive::toast(state, message);
+                }
+            })
+    };
+    let line = open.and_then(|menu| menu.line.as_ref());
+    // Beside the lines, the side where the selection ends.
+    let side = match line {
+        Some(line) => line.side,
+        None => open.and_then(|open| {
+            let model = state.explorer_model()?;
+            open.selected.as_ref()?;
+            Some(model.diff_side.unwrap_or(match model.diff_drag {
+                ReviewCommentSide::Old => ReviewCommentSide::New,
+                ReviewCommentSide::New => ReviewCommentSide::Old,
+            }))
+        }),
+    };
+    let line = line.map(|line| line.content.clone());
+    // The line stands in for a selection, as in upstream's GPUI surface.
+    let selected = open.and_then(|menu| menu.selected.clone());
+    let selected = selected.or_else(|| line.clone());
+    context_menu("diff-source-menu", document, open.map(|menu| menu.point))
+        .label(tr(lang, "ソースの操作"))
+        .item(copy("diff-source-copy", "コピー", selected))
+        .item(copy("diff-source-copy-line", "行をコピー", line))
+        .separator()
+        .item(
+            MenuItem::new(tr(lang, "すべて選択").to_owned())
+                .key("diff-source-select-all")
+                .on_select_tx(move |state: &mut State, tx| {
+                    let model = state.explorer_model_mut();
+                    model.diff_menu = None;
+                    if layout == DiffLayout::Split {
+                        let shown = side.unwrap_or_else(|| shown_side(model));
+                        model.diff_side = Some(shown);
+                    }
+                    tx.select_all_text(key.clone());
+                }),
+        )
+        .on_close(|state: &mut State| state.explorer_model_mut().diff_menu = None)
+        .build(kit, layer)
+}
+
+/// The side to select all of when no line says which: the new one, unless it is empty.
+fn shown_side(model: &Model) -> ReviewCommentSide {
+    let files = model.changes.iter().flatten().flatten();
+    let shown = files.filter(|file| !model.collapsed_diffs.contains(&file.path));
+    let mut lines = shown.flat_map(|file| &file.hunks).flat_map(|h| &h.lines);
+    if lines.any(|line| matches!(line.r#type, DiffLineType::Add | DiffLineType::Context)) {
+        ReviewCommentSide::New
+    } else {
+        ReviewCommentSide::Old
+    }
+}
+
+fn document_key(state: &State) -> String {
+    format!("working-diff-{}", state.selected_workspace)
+}
+
+fn line_menu(row: El, side: Option<ReviewCommentSide>, content: &str) -> El {
+    let line = DiffSource {
+        side,
+        content: content.to_owned(),
+    };
+    row.on_secondary_press(move |state: &mut State, point, tx| {
+        open_menu(state, point, Some(line.clone()), tx)
+    })
 }
 
 fn document_body(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El {
     let lang = state.settings.lang();
     let mut document = col()
-        .key(format!("working-diff-{}", state.selected_workspace))
+        .key(document_key(state))
         .grow(1.)
         .shrink()
         .min_h(0.)
@@ -139,7 +322,14 @@ fn document_body(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El 
                     kit,
                 };
                 for hunk in &file.hunks {
-                    append_hunk(&mut document, hunk, layout, &review, &palette);
+                    append_hunk(
+                        &mut document,
+                        hunk,
+                        layout,
+                        model.diff_side,
+                        &review,
+                        &palette,
+                    );
                 }
             }
         }
@@ -247,6 +437,7 @@ fn append_hunk(
     document: &mut El,
     hunk: &DiffHunk,
     layout: DiffLayout,
+    selected: Option<ReviewCommentSide>,
     review: &FileReview<'_>,
     palette: &SyntaxTheme,
 ) {
@@ -254,16 +445,22 @@ fn append_hunk(
     let code = type_scale::code();
     let mut old = hunk.old_start as u64;
     let mut new = hunk.new_start as u64;
-    document.push_child(
-        text(crate::review::hunk_header(hunk))
-            .font(code)
-            .w_full()
-            .px(12.)
-            .py(3.)
-            .fill(t.surface2)
-            .color(t.foreground_muted)
-            .truncate(),
-    );
+    let title = crate::review::hunk_header(hunk);
+    let header = text(title.clone())
+        .font(code)
+        .w_full()
+        .px(12.)
+        .py(3.)
+        .fill(t.surface2)
+        .color(t.foreground_muted)
+        .truncate()
+        .selectable(true);
+    // A split diff has it on the old side only, as upstream.
+    let header = match layout {
+        DiffLayout::Unified => header.key(SOURCE),
+        DiffLayout::Split => side_source(header, ReviewCommentSide::Old, selected, t),
+    };
+    document.push_child(line_menu(header, None, &title));
     if layout == DiffLayout::Split {
         for (left, right) in split_rows(&hunk.lines) {
             use ReviewCommentSide::{New, Old};
@@ -274,9 +471,9 @@ fn append_hunk(
             document.push_child(
                 row()
                     .w_full()
-                    .child(split_cell(left, Old, &mut old, review, palette))
+                    .child(split_cell(left, Old, selected, &mut old, review, palette))
                     .child(
-                        split_cell(right, New, &mut new, review, palette)
+                        split_cell(right, New, selected, &mut new, review, palette)
                             .border_sides([0., 0., 0., 1.], t.border),
                     ),
             );
@@ -302,7 +499,9 @@ fn append_hunk(
         old += u64::from(line.r#type != DiffLineType::Add);
         new += u64::from(line.r#type != DiffLineType::Remove);
         let gutter = review.gutter(numbers, code.size * 7., side, number);
-        document.push_child(line_cell(line, gutter, t, palette).w_full());
+        let source = source_text(line, t, palette).key(SOURCE);
+        let cell = line_cell(line, gutter, source, t).w_full();
+        document.push_child(line_menu(cell, Some(side), &line.content));
         if let Some(thread) = review.thread(side, number) {
             document.push_child(thread);
         }
@@ -312,6 +511,7 @@ fn append_hunk(
 fn split_cell(
     line: Option<&DiffLine>,
     side: ReviewCommentSide,
+    selected: Option<ReviewCommentSide>,
     number: &mut u64,
     review: &FileReview<'_>,
     palette: &SyntaxTheme,
@@ -321,14 +521,56 @@ fn split_cell(
             let width = type_scale::code().size * 3.5;
             let gutter = review.gutter(format!("{number:>5}"), width, side, *number);
             *number += 1;
-            line_cell(line, gutter, review.t, palette)
+            let source = source_text(line, review.t, palette);
+            let source = side_source(source, side, selected, review.t);
+            line_menu(
+                line_cell(line, gutter, source, review.t),
+                Some(side),
+                &line.content,
+            )
         }
         None => row().px(8.),
     };
     cell.w(0.).grow(1.).min_w(0.)
 }
 
-fn line_cell(line: &DiffLine, gutter: El, t: &Theme, palette: &SyntaxTheme) -> El {
+/// The source on one side of a split diff.
+fn side_source(
+    source: El,
+    side: ReviewCommentSide,
+    selected: Option<ReviewCommentSide>,
+    t: &Theme,
+) -> El {
+    let source = source.key(match side {
+        ReviewCommentSide::Old => OLD_SOURCE,
+        ReviewCommentSide::New => NEW_SOURCE,
+    });
+    // A selection goes through both sides, but is of one.
+    if selected.is_none_or(|selected| side == selected) {
+        source
+    } else {
+        source.selection_color(t.foreground.alpha(0.))
+    }
+}
+
+fn source_text(line: &DiffLine, t: &Theme, palette: &SyntaxTheme) -> El {
+    // An empty text cannot be selected.
+    let source = if line.content.is_empty() {
+        text(" ").uncopied(0..1)
+    } else {
+        text(line.content.clone())
+    };
+    source
+        .font(type_scale::code())
+        .grow(1.)
+        .min_w(0.)
+        .color(t.foreground)
+        .spans(line_spans(line, palette, t.dark))
+        .wrap()
+        .selectable(true)
+}
+
+fn line_cell(line: &DiffLine, gutter: El, source: El, t: &Theme) -> El {
     let code = type_scale::code();
     let (marker, color) = match line.r#type {
         DiffLineType::Add => ("+", t.diff_addition),
@@ -341,15 +583,7 @@ fn line_cell(line: &DiffLine, gutter: El, t: &Theme, palette: &SyntaxTheme) -> E
     }
     item.child(gutter)
         .child(text(marker).w(code.size).font(code).color(color))
-        .child(
-            text(line.content.clone())
-                .font(code)
-                .grow(1.)
-                .min_w(0.)
-                .color(t.foreground)
-                .spans(line_spans(line, palette, t.dark))
-                .wrap(),
-        )
+        .child(source)
 }
 
 fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {

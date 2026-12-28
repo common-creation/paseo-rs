@@ -15,10 +15,11 @@ use crate::{
     vim::Notice,
 };
 use rune::{
-    Color, El, KeyEvent, ScrollSpec, SelectionStyle, Span, SurfaceFit, col, el, icon, row, text,
+    Chord, Color, El, KeyEvent, ScrollSpec, SelectionStyle, Span, SurfaceFit, Tx, col, el, icon,
+    row, text,
 };
 use rune_kit::{Kit, SegmentedControl, TextArea, TextAreaMetrics, syntax};
-use std::{borrow::Cow, fmt::Write as _, ops::Range};
+use std::{borrow::Cow, fmt::Write as _, ops::Range, sync::LazyLock};
 
 /// Padding beside the line numbers.
 const GUTTER_PADDING: f32 = 10.;
@@ -162,6 +163,12 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             let Some(file) = s.files.get_mut(&typed) else {
                 return false;
             };
+            if comments(event, tx) {
+                if !read_only {
+                    s.toggle_file_comment(&typed);
+                }
+                return true;
+            }
             let mut indents = !read_only;
             let language = code_keys::language(&typed.1);
             if vim {
@@ -308,6 +315,12 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         over.push_child(find_panel(state, file, lang, t));
     }
     body.child(over)
+}
+
+/// Whether the key comments lines out, as in CodeMirror's default keys.
+fn comments(event: &KeyEvent, tx: &Tx) -> bool {
+    static KEY: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+/").expect("a valid chord"));
+    !event.mods.shift && KEY.matches_tx(event, tx)
 }
 
 /// The number of each line, at the first of the rows it takes.

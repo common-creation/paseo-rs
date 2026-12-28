@@ -1445,3 +1445,185 @@ fn revealing_a_file_reads_its_folders_again() {
     listed.sort();
     assert_eq!(listed, [ROOT, "src", "src/deep"]);
 }
+
+#[test]
+fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
+    use paseo_protocol::ReviewCommentSide::{New, Old};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    s.explorer_open = false;
+    let Some(Ok(files)) = &mut s.explorer_model_mut().changes else {
+        unreachable!()
+    };
+    files.retain(|file| file.path == "src/main.rs");
+    files[0].hunks.remove(0);
+    // An empty line in between.
+    let mut empty = files[0].hunks[0].lines[1].clone();
+    empty.content.clear();
+    files[0].hunks[0].lines.insert(2, empty);
+    let mut rt = Runtime::new(s, crate::view, (1280., 800.), Env::new(true, 1.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.);
+    let mut now = 0.;
+    let mut settle = |rt: &mut Runtime<State>| {
+        for _ in 0..3 {
+            now += 0.2;
+            rt.frame(now);
+        }
+    };
+    let texts = |rt: &Runtime<State>, key: &str| -> Vec<[f32; 4]> {
+        let found = rt.elements().into_iter();
+        let found = found.filter(|found| found.key.as_deref() == Some(key));
+        found.map(|found| found.rect).collect()
+    };
+    let press = |rt: &mut Runtime<State>, [x, y, _, h]: [f32; 4]| {
+        rt.pointer_move(x + 20., y + h / 2.);
+        rt.secondary_down(x + 20., y + h / 2.);
+        rt.secondary_up(x + 20., y + h / 2.);
+    };
+    let copied = || clipboard.text().map(|text| text.to_string());
+
+    let lines = texts(&rt, "diff-source");
+    assert_eq!(lines.len(), 6);
+    // The line under the pointer, with nothing selected.
+    press(&mut rt, lines[3]);
+    settle(&mut rt);
+    let menu = rt
+        .state
+        .explorer_model()
+        .unwrap()
+        .diff_menu
+        .clone()
+        .unwrap();
+    assert_eq!(menu.selected, None);
+    rt.click("diff-source-copy");
+    settle(&mut rt);
+    assert_eq!(copied().as_deref(), Some("    serve(3000);"));
+    press(&mut rt, lines[4]);
+    settle(&mut rt);
+    rt.click("diff-source-copy-line");
+    settle(&mut rt);
+    assert_eq!(copied().as_deref(), Some("    serve(PORT);"));
+    press(&mut rt, lines[3]);
+    settle(&mut rt);
+    rt.click("diff-source-copy-line");
+    settle(&mut rt);
+    assert_eq!(copied().as_deref(), Some("    serve(3000);"));
+    assert!(rt.state.explorer_model().unwrap().diff_menu.is_none());
+    // A press beside the lines has none.
+    let header = texts(&rt, "working-diff-header-src/main.rs")[0];
+    press(&mut rt, header);
+    settle(&mut rt);
+    let menu = rt
+        .state
+        .explorer_model()
+        .unwrap()
+        .diff_menu
+        .clone()
+        .unwrap();
+    assert!(menu.line.is_none() && menu.selected.is_none());
+    rt.click("diff-source-select-all");
+    settle(&mut rt);
+    press(&mut rt, lines[1]);
+    settle(&mut rt);
+    rt.click("diff-source-copy");
+    settle(&mut rt);
+    let all = "@@ -24,3 +24,3 @@\nfn main() {\n\n    serve(3000);\n    serve(PORT);\n}";
+    assert_eq!(copied().as_deref(), Some(all));
+    let drag = |rt: &mut Runtime<State>, from: [f32; 4], to: [f32; 4]| {
+        rt.pointer_move(from[0] + 1., from[1] + from[3] / 2.);
+        rt.pointer_down(from[0] + 1., from[1] + from[3] / 2.);
+        rt.frame(20.);
+        rt.pointer_move(to[0] + to[2] - 2., to[1] + to[3] / 2.);
+        rt.frame(20.1);
+        rt.pointer_up(to[0] + to[2] - 2., to[1] + to[3] / 2.);
+        rt.frame(20.2);
+    };
+    let copy = |rt: &mut Runtime<State>| {
+        let mac = cfg!(target_os = "macos");
+        rt.key(KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                cmd: mac,
+                ctrl: !mac,
+                ..Default::default()
+            },
+        });
+        rt.frame(20.3);
+    };
+    drag(&mut rt, lines[1], lines[3]);
+    copy(&mut rt);
+    let part = "fn main() {\n\n    serve(3000);";
+    assert_eq!(copied().as_deref(), Some(part));
+
+    // Of a split diff, one side.
+    rt.update(|s, _| s.prefs.toggle_diff_layout());
+    rt.frame(21.);
+    rt.frame(21.2);
+    let (old, new) = (texts(&rt, "diff-source-old"), texts(&rt, "diff-source-new"));
+    assert_eq!((old.len(), new.len()), (5, 4));
+    drag(&mut rt, old[1], old[3]);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_side, Some(Old));
+    copy(&mut rt);
+    assert_eq!(copied().as_deref(), Some(part));
+    drag(&mut rt, new[0], new[2]);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_side, Some(New));
+    copy(&mut rt);
+    let part = "fn main() {\n\n    serve(PORT);";
+    assert_eq!(copied().as_deref(), Some(part));
+    assert!(clipboard.content().unwrap().html().is_none());
+    // Up to the start of the next line.
+    let start = [old[2][0], old[2][1], 3., old[2][3]];
+    drag(&mut rt, old[1], start);
+    copy(&mut rt);
+    assert_eq!(copied().as_deref(), Some("fn main() {"));
+    let end = [old[1][0] + old[1][2] - 3., old[1][1], 0., old[1][3]];
+    drag(&mut rt, end, start);
+    copy(&mut rt);
+    assert_eq!(copied().as_deref(), Some("\n"));
+    // Beside the lines, all of the side that is selected in.
+    drag(&mut rt, old[1], old[3]);
+    let header = texts(&rt, "working-diff-header-src/main.rs")[0];
+    press(&mut rt, header);
+    rt.frame(21.4);
+    rt.frame(21.6);
+    rt.click("diff-source-select-all");
+    rt.frame(21.7);
+    copy(&mut rt);
+    let all = "@@ -24,3 +24,3 @@\nfn main() {\n\n    serve(3000);\n}";
+    assert_eq!(copied().as_deref(), Some(all));
+    // Or both, when it goes from one to the other.
+    drag(&mut rt, old[3], new[2]);
+    copy(&mut rt);
+    let both = "    serve(3000);\n    serve(PORT);";
+    assert_eq!(copied().as_deref(), Some(both));
+    // And beside the lines all of the side where that ends.
+    press(&mut rt, header);
+    rt.frame(21.8);
+    rt.frame(21.9);
+    rt.click("diff-source-select-all");
+    rt.frame(21.95);
+    copy(&mut rt);
+    let all = "fn main() {\n\n    serve(PORT);\n}";
+    assert_eq!(copied().as_deref(), Some(all));
+    for (line, all) in [
+        (
+            old[2],
+            "@@ -24,3 +24,3 @@\nfn main() {\n\n    serve(3000);\n}",
+        ),
+        (new[1], "fn main() {\n\n    serve(PORT);\n}"),
+        (old[0], "fn main() {\n\n    serve(PORT);\n}"),
+    ] {
+        press(&mut rt, line);
+        rt.frame(22.);
+        rt.frame(22.5);
+        rt.click("diff-source-select-all");
+        rt.frame(23.);
+        rt.frame(23.5);
+        copy(&mut rt);
+        assert_eq!(copied().as_deref(), Some(all));
+    }
+}

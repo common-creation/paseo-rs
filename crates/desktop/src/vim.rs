@@ -1539,6 +1539,14 @@ impl Vim {
         }
     }
 
+    /// The editor changed the text itself, as a shortcut asked.
+    pub(crate) fn changed(&mut self, edit: &TextEdit) {
+        if self.mode == Mode::Insert {
+            self.start_over(edit, 0);
+        }
+        self.keep(edit, false);
+    }
+
     fn leave_insert(&mut self, edit: &mut TextEdit) -> bool {
         self.mode = Mode::Normal;
         self.over = false;

@@ -102,6 +102,22 @@ struct ExplorerSheet {
 const NO_BASE: &str =
     "比較元のブランチがありません。「未コミット」を選ぶと保留中の変更を表示できます。";
 
+/// A line of a diff.
+#[derive(Clone, Debug)]
+pub(crate) struct DiffSource {
+    /// `None` for the header of a hunk.
+    pub(crate) side: Option<paseo_protocol::ReviewCommentSide>,
+    pub(crate) content: String,
+}
+
+/// The menu of a diff's source, and what was under the pointer when it opened.
+#[derive(Clone, Debug)]
+pub(crate) struct DiffMenu {
+    pub(crate) point: rune::PointerPress,
+    pub(crate) selected: Option<String>,
+    pub(crate) line: Option<DiffSource>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Model {
     sheet: Option<ExplorerSheet>,
@@ -117,6 +133,12 @@ pub(crate) struct Model {
     pub(crate) comparison: CheckoutDiffMode,
     pub(crate) comparison_open: Option<ChangesSurface>,
     pub(crate) collapsed_diffs: BTreeSet<String>,
+    /// The open menu of the diff's source.
+    pub(crate) diff_menu: Option<DiffMenu>,
+    /// The side of a split diff that is selected in, or `None` for both.
+    pub(crate) diff_side: Option<paseo_protocol::ReviewCommentSide>,
+    /// The side of a split diff that was pressed last.
+    pub(crate) diff_drag: paseo_protocol::ReviewCommentSide,
     pub(crate) changes: Option<Result<Vec<paseo_protocol::checkout::ParsedDiffFile>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
@@ -156,6 +178,9 @@ impl Default for Model {
             comparison_open: None,
             pending_discard: None,
             collapsed_diffs: BTreeSet::new(),
+            diff_menu: None,
+            diff_side: Some(paseo_protocol::ReviewCommentSide::New),
+            diff_drag: paseo_protocol::ReviewCommentSide::New,
             changes: None,
             expanded: BTreeSet::new(),
             selected: None,
