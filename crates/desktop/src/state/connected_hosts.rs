@@ -353,7 +353,8 @@ pub(crate) fn apply_connected_hosts(
     match result {
         Ok(directory) => {
             let was_online = state.settings_online();
-            state.connected_hosts = directory.hosts;
+            let before = std::mem::replace(&mut state.connected_hosts, directory.hosts);
+            crate::host_route::hosts_changed(state, &before);
             state.connected_hosts_known = true;
             let manager = host_id(state).map(str::to_owned);
             let connected = state.connected_hosts.clone();

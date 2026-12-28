@@ -756,6 +756,13 @@ fn add_host_link_scene(state: &mut State) {
 fn host_picker_scene(state: &mut State) {
     connected_hosts_scene(state);
     state.host_management.picker_open = true;
+    for (id, millis) in [
+        (state.connected_hosts[0].server_id.0.clone(), 48),
+        (crate::state::host_id(state).map(str::to_owned), 2),
+    ] {
+        let latency = std::time::Duration::from_millis(millis);
+        state.host_latency.insert(id.unwrap_or_default(), latency);
+    }
 }
 
 pub(crate) fn provider_detail_scene(state: &mut State) {

@@ -68,6 +68,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
     state.enter_live_mode();
     state.attention.enable_os_notifications();
+    state.attention.track_permission(waker.clone());
     let role = if state.initial_project.is_some() {
         WindowRole::Project
     } else {
@@ -219,6 +220,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     state.prune_workspace_browsers(true);
     let mut changed = composer::poll_lightbox(&mut state.compose);
     changed |= crate::notifications::drain_click(state, tx);
+    changed |= crate::notifications::poll_permission(state);
     let (expired, next_load) = state.poll_browser_loads();
     changed |= expired;
     if let Some(remaining) = next_load {
@@ -453,6 +455,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::ActivityLog { server_id, payload } => {
                 state.support.activity(&server_id, *payload);
+            }
+            BridgeEvent::HostLatency { server_id, latency } => {
+                match latency {
+                    Some(latency) => state.host_latency.insert(server_id, latency),
+                    None => state.host_latency.remove(&server_id),
+                };
             }
             BridgeEvent::DiagnosticsLatency {
                 server_id,
@@ -939,8 +947,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 // A new session opens its own terminal connection.
                 crate::terminal::disconnected(state);
+                if let ConnectionStatus::Connected { endpoint }
+                | ConnectionStatus::Connecting { endpoint } = &status
+                {
+                    state.last_endpoint = Some(endpoint.clone());
+                }
                 state.connection = status;
                 if !connected {
+                    state.host_latency.clear();
                     state.remote_settings = Default::default();
                     state.mcp_disconnected();
                     state.remote_agent_disconnected();
@@ -953,6 +967,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     use crate::state::SettingsSection;
                     crate::state::confirm_daemon_restart(state);
+                    if crate::host_route::picker_open(state) {
+                        crate::host_route::measure(state);
+                    }
                     if state.page == crate::state::Page::Settings
                         && state.settings_section == SettingsSection::Providers
                     {

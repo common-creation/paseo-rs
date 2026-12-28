@@ -612,6 +612,23 @@ async fn probe_diagnostics_host(
     events
 }
 
+/// Times a ping on the host's own connection, so that nothing the window is doing holds it up.
+async fn measure_host_latency(connector: &ComposerConnector, server_id: &str) -> Option<Duration> {
+    let mut client = host_client(connector, server_id).await.ok()?;
+    let request_id = new_request_id();
+    let ping = SessionInboundMessage::Ping {
+        request_id: request_id.clone(),
+        client_sent_at: None,
+    };
+    let started = time::Instant::now();
+    let answer = client
+        .request_with_timeout(ping, &request_id, PING_TIMEOUT)
+        .await;
+    let latency = started.elapsed();
+    client.completed();
+    matches!(answer, Ok(SessionOutboundMessage::Pong { .. })).then_some(latency)
+}
+
 fn diagnostics_error(lang: &LangHandle, error: paseo_client::ClientError) -> String {
     match error {
         paseo_client::ClientError::Timeout { .. } => {
@@ -847,6 +864,10 @@ pub enum BridgeCommand {
         server_id: String,
         request_id: String,
         supported: bool,
+    },
+    /// Times one round trip to a host, answered with `HostLatency`.
+    MeasureLatency {
+        server_id: String,
     },
     Track(TrackCommand),
     Terminal(TerminalCommand),
@@ -1845,6 +1866,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .finish(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
+            Self::MeasureLatency { .. } => formatter.write_str("MeasureLatency(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
             Self::FetchHistory | Self::FetchHistoryPage(_) => formatter.write_str("FetchHistory"),
             Self::RefreshUsage { force } => formatter
@@ -3322,6 +3344,11 @@ pub enum BridgeEvent {
     ActivityLog {
         server_id: String,
         payload: Box<paseo_protocol::session::ActivityLogPayload>,
+    },
+    /// `None` when the host did not answer in time.
+    HostLatency {
+        server_id: String,
+        latency: Option<Duration>,
     },
     DiagnosticsLatency {
         server_id: String,
@@ -7108,7 +7135,7 @@ fn drain_disconnected_commands(
                 waker();
             }
             // ConnectionChanged already cancelled any in-flight probe in the UI.
-            Ok(BridgeCommand::CollectDiagnostics { .. }) => {}
+            Ok(BridgeCommand::CollectDiagnostics { .. } | BridgeCommand::MeasureLatency { .. }) => {}
             Ok(BridgeCommand::SearchFiles { reply, .. }) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
@@ -10912,6 +10939,19 @@ async fn run_connected(
                                             break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                         }
                                     }
+                                }
+                                Ok(BridgeCommand::MeasureLatency { server_id }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let latency = measure_host_latency(&connector, &server_id).await;
+                                        let _ = emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::HostLatency { server_id, latency },
+                                        );
+                                    });
                                 }
                                 Ok(BridgeCommand::SearchFiles { request_id, cwd, query, reply }) => {
                                     let message = SessionInboundMessage::DirectorySuggestions(Box::new(

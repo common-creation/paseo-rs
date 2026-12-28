@@ -2,8 +2,8 @@ use super::*;
 use crate::state::{PasswordEditor, send_host_command};
 use crate::view::action_button;
 use paseo_protocol::{
-    ClientType, DaemonSessionSummary, DaemonSessionTransport, TailscaleLockedBy, TailscaleState,
-    TailscaleStatus,
+    ClientType, DaemonPermission, DaemonSessionSummary, DaemonSessionTransport, TailscaleLockedBy,
+    TailscaleState, TailscaleStatus,
 };
 use rune::TextEdit;
 use rune_kit::{Dialog, Kit, TextInput};
@@ -564,6 +564,25 @@ fn pairing(state: &State, t: &Theme) -> El {
     )
 }
 
+/// What a client may do on the host, in a word: everything, only reading, or how many scopes.
+fn scope_summary(permissions: &[DaemonPermission], lang: Lang) -> String {
+    let unique = |i: &usize| !permissions[..*i].contains(&permissions[*i]);
+    let count = (0..permissions.len()).filter(unique).count();
+    let read_only = permissions.iter().all(|permission| {
+        matches!(
+            permission,
+            DaemonPermission::DaemonRead | DaemonPermission::WorkspaceRead
+        )
+    });
+    match count {
+        0 => tr(lang, "なし").into(),
+        n if n >= DaemonPermission::ALL.len() => tr(lang, "フルアクセス").into(),
+        _ if read_only => tr(lang, "読み取り専用").into(),
+        1 => tr(lang, "1 スコープ").into(),
+        n => trf(lang, "{0} スコープ", &[&n.to_string()]),
+    }
+}
+
 pub(super) fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t: &Theme) -> El {
     let transport = match session.transport {
         DaemonSessionTransport::LocalIpc | DaemonSessionTransport::Local => tr(lang, "ローカル"),
@@ -618,17 +637,44 @@ pub(super) fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ");
-    let badge = session.is_current_session.then(|| {
-        text(tr(lang, "このデバイス"))
-            .key("devices-current")
+    let pill = |label: String, ink| {
+        text(label)
             .font(type_scale::sm())
-            .color(t.foreground)
+            .color(ink)
             .px(8.0)
             .py(4.0)
             .radius(8.0)
             .fill(t.surface3)
-    });
-    setting_row(name, Some(details), badge, t).key(format!("devices-client-{}", session.session_id))
+    };
+    let badges =
+        row()
+            .gap(6.0)
+            .center_y()
+            .children(session.is_current_session.then(|| {
+                pill(tr(lang, "このデバイス").into(), t.foreground).key("devices-current")
+            }))
+            // One that is reconnecting may do nothing for now.
+            .children((session.socket_count > 0).then(|| {
+                let scopes = session
+                    .permissions
+                    .iter()
+                    .filter_map(|permission| serde_json::to_value(permission).ok())
+                    .filter_map(|permission| permission.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pill = pill(
+                    scope_summary(&session.permissions, lang),
+                    t.foreground_muted,
+                )
+                .key(format!("devices-scopes-{}", session.session_id));
+                if scopes.is_empty() {
+                    pill
+                } else {
+                    pill.help(scopes)
+                }
+            }));
+    setting_row(name, Some(details), Some(badges), t)
+        .key(format!("devices-client-{}", session.session_id))
 }
 
 pub(in crate::view) fn confirm_dialog(
@@ -948,6 +994,34 @@ mod tests {
             "socketCount":1,"connectedAt":"2026-12-10T12:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_client_says_what_it_may_do() {
+        let all = DaemonPermission::ALL;
+        let read = [
+            DaemonPermission::DaemonRead,
+            DaemonPermission::WorkspaceRead,
+        ];
+        for (permissions, expected) in [
+            (&all[..], "Full access"),
+            (&read, "Read-only"),
+            (&[read[0], read[0]], "Read-only"),
+            (&[DaemonPermission::WorkspaceWrite], "1 scope"),
+            (&[read[0], DaemonPermission::WorkspaceWrite], "2 scopes"),
+            (&[], "None"),
+        ] {
+            assert_eq!(scope_summary(permissions, Lang::En), expected);
+        }
+        let (mut rt, _rx) = devices();
+        rt.update(|s, _| {
+            let mut away = session(false, "password");
+            away.socket_count = 0;
+            s.remote_settings.devices.clients = vec![away, session(true, "password")];
+        });
+        rt.frame(0.);
+        assert!(rt.find("devices-scopes-current").is_some());
+        assert!(rt.find("devices-scopes-other").is_none());
     }
 
     #[test]

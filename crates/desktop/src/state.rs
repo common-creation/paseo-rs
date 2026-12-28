@@ -2741,6 +2741,10 @@ pub struct State {
     pub(crate) account: Option<Account>,
     pub(crate) account_views: u64,
     pub(crate) host_management: HostManagement,
+    /// How long each host took to answer when a host picker last opened.
+    pub(crate) host_latency: BTreeMap<String, std::time::Duration>,
+    /// Where the window last connected to, which stays while the connection is down.
+    pub(crate) last_endpoint: Option<String>,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
@@ -3259,6 +3263,8 @@ impl Default for State {
             account: None,
             account_views: 0,
             host_management: HostManagement::default(),
+            host_latency: BTreeMap::new(),
+            last_endpoint: None,
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,

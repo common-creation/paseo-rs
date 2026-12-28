@@ -3163,6 +3163,9 @@ pub(crate) fn open_hosts(state: &mut State) {
     let open = state.open_menu == Some(ShellMenu::Hosts);
     state.sidebar_host_search = rune::TextEdit::new("");
     crate::state::set_open_menu(state, (!open).then_some(ShellMenu::Hosts));
+    if !open {
+        crate::host_route::measure(state);
+    }
 }
 
 pub(crate) fn manage_hosts(state: &mut State) {

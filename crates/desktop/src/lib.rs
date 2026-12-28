@@ -46,6 +46,7 @@ mod find;
 mod forge_url;
 mod front_matter;
 mod host_appearance;
+mod host_route;
 pub mod i18n;
 pub mod icons;
 mod import_session;

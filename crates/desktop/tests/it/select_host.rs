@@ -1047,7 +1047,31 @@ fn routed_host_diagnostics_include_the_manager() {
     let remote = tokio.block_on(start_host(remote_home.path()));
     let remote_address = remote.local_addr().to_string();
     let handle = spawn_test_bridge(manager_home.path());
-    let (manager_id, _) = select_routed_peer(&handle, &remote_address);
+    let (manager_id, remote_id) = select_routed_peer(&handle, &remote_address);
+
+    for server_id in [&manager_id, &remote_id] {
+        handle
+            .commands
+            .send(BridgeCommand::MeasureLatency {
+                server_id: server_id.clone(),
+            })
+            .expect("measure a host");
+        let deadline = Instant::now() + WAIT;
+        let latency = loop {
+            match handle
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("a latency")
+            {
+                BridgeEvent::HostLatency {
+                    server_id: measured,
+                    latency,
+                } if measured == *server_id => break latency,
+                _ => {}
+            }
+        };
+        assert!(latency.is_some(), "{server_id} should answer");
+    }
 
     handle
         .commands

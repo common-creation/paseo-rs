@@ -235,7 +235,104 @@ struct FocusedAgent {
     remote: bool,
 }
 
+/// Whether the system lets the app post notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum Permission {
+    Granted,
+    Denied,
+    NotAsked,
+}
+
+/// Where the answer about the permission goes, from whichever thread the system answers on.
+#[derive(Clone)]
+pub(crate) struct PermissionReply {
+    sender: std::sync::mpsc::Sender<Permission>,
+    waker: Option<rune::Waker>,
+}
+
+impl PermissionReply {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn send(&self, permission: Permission) {
+        let _ = self.sender.send(permission);
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PermissionCheck {
+    /// Only reads the current answer.
+    Refresh,
+    /// Shows the system's prompt first, when it was not answered before.
+    Request,
+}
+
+pub(crate) type PermissionSource = fn(PermissionCheck, PermissionReply);
+
+/// The system's notification permission, on a platform that has one.
+pub(crate) struct SystemPermission {
+    source: PermissionSource,
+    waker: Option<rune::Waker>,
+    pub(crate) current: Option<Permission>,
+    pending: Option<(PermissionCheck, std::sync::mpsc::Receiver<Permission>)>,
+}
+
+impl SystemPermission {
+    pub(crate) fn new(source: PermissionSource, waker: Option<rune::Waker>) -> Self {
+        Self {
+            source,
+            waker,
+            current: None,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn pending(&self) -> Option<PermissionCheck> {
+        self.pending.as_ref().map(|(check, _)| *check)
+    }
+
+    pub(crate) fn check(&mut self, check: PermissionCheck) {
+        // A request takes over from a refresh, whose answer it brings as well.
+        if check == PermissionCheck::Refresh && self.pending.is_some()
+            || self.pending() == Some(PermissionCheck::Request)
+        {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.pending = Some((check, receiver));
+        let waker = self.waker.clone();
+        (self.source)(check, PermissionReply { sender, waker });
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some((_, receiver)) = &self.pending else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(permission) => self.current = Some(permission),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            // Dropped without an answer: keep what was known.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pending = None;
+        true
+    }
+}
+
+/// Takes the system's answer about the notification permission.
+pub(crate) fn poll_permission(state: &mut State) -> bool {
+    state
+        .attention
+        .permission
+        .as_mut()
+        .is_some_and(SystemPermission::poll)
+}
+
 pub(crate) struct Attention {
+    /// None where the system has no permission to show.
+    pub(crate) permission: Option<SystemPermission>,
     visible: bool,
     visibility_changed: String,
     last_activity: String,
@@ -258,6 +355,7 @@ impl Default for Attention {
     fn default() -> Self {
         let now = iso8601_now();
         Self {
+            permission: None,
             visible: true,
             visibility_changed: now.clone(),
             last_activity: now,
@@ -281,6 +379,14 @@ impl Attention {
         self.sink = Sink::Targeted(post);
         #[cfg(all(target_os = "macos", not(test)))]
         macos::prepare();
+    }
+    /// Lets the settings show the system's permission. Only a bundled macOS app has one of its own.
+    #[cfg_attr(any(not(target_os = "macos"), test), allow(unused_variables))]
+    pub(crate) fn track_permission(&mut self, waker: rune::Waker) {
+        #[cfg(all(target_os = "macos", not(test)))]
+        if macos::bundled() {
+            self.permission = Some(SystemPermission::new(macos::check_permission, Some(waker)));
+        }
     }
     pub(crate) fn activity(&mut self) {
         self.last_activity = iso8601_now();

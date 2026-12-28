@@ -648,6 +648,7 @@ mod tests {
                         | BridgeCommand::WatchMcpServers(_)
                         | BridgeCommand::RunHostPlugins(_)
                         | BridgeCommand::ListCommands(_)
+                        | BridgeCommand::MeasureLatency { .. }
                 )
             })
         };
