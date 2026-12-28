@@ -881,6 +881,10 @@ pub struct MessageImage {
     pub file_name: String,
     /// Daemon path used for the thumbnail download and as its session cache key.
     pub path: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 impl TimelineEntry {

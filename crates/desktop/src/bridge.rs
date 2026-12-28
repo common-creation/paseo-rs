@@ -16900,6 +16900,8 @@ fn timeline_entry(
                     id: image.id.clone(),
                     file_name: image.file_name.clone(),
                     path: image.path.clone(),
+                    mime_type: image.mime_type.clone(),
+                    size: image.size,
                 })
                 .collect();
             (

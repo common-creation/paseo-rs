@@ -920,6 +920,7 @@ pub(crate) struct RemotePendingRewind {
     pub(crate) request_id: u64,
     pub(crate) mode: paseo_protocol::AgentRewindMode,
     pub(crate) text: String,
+    pub(crate) attachments: Vec<composer::ComposerAttachment>,
     /// See `PendingRewind::announced`.
     pub(crate) announced: bool,
 }
@@ -5293,21 +5294,19 @@ impl State {
             composer::provider_switch::delivered(self, &sent.key, sent.queued);
         }
         if sent.queued {
-            // A queued send already cleared the composer; newer input stays. Its sent
-            // attachments are gone from the composer too, so drop their thumbnails (#585).
-            for attachment in &sent.queued_attachments {
-                self.compose.thumbnails.remove(&attachment.id);
-            }
+            // A queued send already cleared the composer; newer input stays.
+            self.compose
+                .record_attachments(sent.message_id, sent.queued_attachments);
         } else {
-            if let Some(attachments) = self.compose.attachments.get_mut(&sent.key) {
-                attachments.retain(|item| !sent.attachments.contains(&item.id));
-                if attachments.is_empty() {
-                    self.compose.attachments.remove(&sent.key);
-                }
+            let held = self.compose.attachments.remove(&sent.key);
+            let (delivered, newer): (Vec<_>, Vec<_>) = held
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|item| sent.attachments.contains(&item.id));
+            if !newer.is_empty() {
+                self.compose.attachments.insert(sent.key.clone(), newer);
             }
-            for id in &sent.attachments {
-                self.compose.thumbnails.remove(id);
-            }
+            self.compose.record_attachments(sent.message_id, delivered);
             // An edit made while the send was in flight is newer than the reply.
             if self.composer_text(&sent.key) == sent.raw_text {
                 self.parked_composers.remove(&sent.key);

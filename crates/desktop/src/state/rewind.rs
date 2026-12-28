@@ -5,6 +5,8 @@ use super::{
     TimelineEntry, TimelineKind, TimelineLoad, TimelinePage, VisibleError,
     turn_overlay::TurnOverlay,
 };
+use crate::composer::ComposerAttachment;
+use crate::composer::queue::{put_back_rewound, sent_with};
 use crate::i18n::tr;
 use paseo_protocol::AgentRewindMode;
 use rune::Tx;
@@ -15,11 +17,19 @@ pub(crate) struct PendingRewind {
     pub(crate) mode: AgentRewindMode,
     key: ComposerDraftKey,
     text: String,
+    attachments: Vec<ComposerAttachment>,
     /// Whether a notice says so until the host answers, for one started away from the prompt.
     pub(crate) announced: bool,
 }
 
 impl State {
+    fn prompt_is_empty(&self, entry: &TimelineEntry) -> bool {
+        let recorded = &self.compose.recorded_attachments;
+        entry.body.trim().is_empty()
+            && entry.images.is_empty()
+            && !entry.sent_id().is_some_and(|id| recorded.contains_key(id))
+    }
+
     pub(crate) fn rewind_modes(&self, entry: &TimelineEntry) -> Vec<AgentRewindMode> {
         self.selected_agent()
             .map(|agent| self.rewind_modes_of(agent, entry))
@@ -37,7 +47,7 @@ impl State {
             || !self.is_connected()
             || entry.kind != TimelineKind::User
             || entry.message_id.as_deref().is_none_or(str::is_empty)
-            || entry.body.trim().is_empty()
+            || self.prompt_is_empty(entry)
         {
             return Vec::new();
         }
@@ -71,7 +81,7 @@ impl State {
             || !self.is_connected()
             || entry.kind != TimelineKind::User
             || entry.message_id.as_deref().is_none_or(str::is_empty)
-            || entry.body.trim().is_empty()
+            || self.prompt_is_empty(entry)
         {
             return Vec::new();
         }
@@ -113,7 +123,7 @@ impl State {
         if !self.remote_rewind_modes(view, row).contains(&mode) {
             return;
         }
-        let text = row.body.clone();
+        let row = row.clone();
         let key = self.remote_composer_key(server_id, agent_id);
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
@@ -133,13 +143,15 @@ impl State {
             self.rewind_error(tr(self.settings.lang(), DISCONNECTED).to_owned());
             return;
         }
+        let attachments = sent_with(self, Some(server_id), &row);
         self.remote_rewinds.insert(
             (server_id.to_owned(), agent_id.to_owned()),
             RemotePendingRewind {
                 key,
                 request_id,
                 mode,
-                text,
+                text: row.body,
+                attachments,
                 announced: false,
             },
         );
@@ -167,8 +179,10 @@ impl State {
         if !self.rewind_modes_of(agent, row).contains(&mode) {
             return;
         }
+        let row = row.clone();
+        let agent_id = agent.id.clone();
         let command = BridgeCommand::Rewind {
-            agent_id: agent.id.clone(),
+            agent_id: agent_id.clone(),
             message_id: message_id.clone(),
             mode,
         };
@@ -181,19 +195,34 @@ impl State {
             self.rewind_error(tr(self.settings.lang(), DISCONNECTED).to_owned());
             return;
         }
+        let key = self
+            .chat_composer_key()
+            .filter(|key| key.agent_id == agent_id)
+            .or_else(|| crate::composer::provider_switch::agent_key(self, &agent_id))
+            .unwrap_or_else(|| ComposerDraftKey::new(&self.selected_workspace, &agent_id));
+        let host = super::displayed_host(self).map(str::to_owned);
+        let attachments = sent_with(self, host.as_deref(), &row);
         self.pending_rewinds.insert(
-            agent.id.clone(),
+            agent_id,
             PendingRewind {
                 mode,
-                key: self
-                    .chat_composer_key()
-                    .filter(|key| key.agent_id == agent_id)
-                    .or_else(|| crate::composer::provider_switch::agent_key(self, agent_id))
-                    .unwrap_or_else(|| ComposerDraftKey::new(&self.selected_workspace, agent_id)),
-                text: row.body.clone(),
+                key,
+                text: row.body,
+                attachments,
                 announced: false,
             },
         );
+    }
+
+    /// Whether the agent of `key`'s composer is going back to an earlier prompt.
+    pub(crate) fn is_rewinding(&self, key: &ComposerDraftKey) -> bool {
+        match &key.server_id {
+            Some(server_id) => {
+                let target = (server_id.clone(), key.agent_id.clone());
+                self.remote_rewinds.contains_key(&target)
+            }
+            None => self.pending_rewinds.contains_key(&key.agent_id),
+        }
     }
 
     /// The latest prompt of the selected composer's agent, once the whole latest turn is known.
@@ -237,7 +266,8 @@ impl State {
             let modes = self.rewind_modes_of(agent, &row);
             (row, modes)
         };
-        Some((key, row.id, modes))
+        // The prompt's own menu also offers this for attachments alone, as upstream.
+        (!row.body.trim().is_empty()).then_some((key, row.id, modes))
     }
 
     /// How the selected agent can go back to its latest prompt.
@@ -317,7 +347,11 @@ impl State {
             return;
         }
         let Some(RemotePendingRewind {
-            key, mode, text, ..
+            key,
+            mode,
+            text,
+            attachments,
+            ..
         }) = self.remote_rewinds.remove(&target)
         else {
             return;
@@ -333,16 +367,15 @@ impl State {
         if mode == AgentRewindMode::Files {
             return;
         }
-        if self.composer_text(&key).is_empty() {
-            self.set_composer_text(&key, text);
-            if self.selected_composer_key().as_ref() == Some(&key) {
-                match key.chat {
-                    Some(_) => tx.scroll_to_bottom(self.composer_scroll_key()),
-                    None => tx.scroll_to_bottom("remote-agent-timeline-scroll"),
-                }
-                let input_key = self.composer_input_key(&key);
-                tx.focus(&input_key, false);
+        if put_back_rewound(self, Some(server_id), &key, text, attachments)
+            && self.selected_composer_key().as_ref() == Some(&key)
+        {
+            match key.chat {
+                Some(_) => tx.scroll_to_bottom(self.composer_scroll_key()),
+                None => tx.scroll_to_bottom("remote-agent-timeline-scroll"),
             }
+            let input_key = self.composer_input_key(&key);
+            tx.focus(&input_key, false);
         }
         let Some(view) = self.remote_view(server_id, agent_id) else {
             return;
@@ -371,9 +404,16 @@ impl State {
         }
         if let Err(message) = result {
             self.rewind_error(message);
-        } else if pending.mode != AgentRewindMode::Files && self.composer_is_empty(&pending.key) {
-            self.set_composer_text(&pending.key, pending.text);
-            if self.selected_composer_key().as_ref() == Some(&pending.key) {
+        } else if pending.mode != AgentRewindMode::Files {
+            let host = super::displayed_host(self).map(str::to_owned);
+            if put_back_rewound(
+                self,
+                host.as_deref(),
+                &pending.key,
+                pending.text,
+                pending.attachments,
+            ) && self.selected_composer_key().as_ref() == Some(&pending.key)
+            {
                 tx.scroll_to_bottom(self.composer_scroll_key());
                 let input_key = self.composer_input_key(&pending.key);
                 tx.focus(&input_key, false);
@@ -536,5 +576,67 @@ mod tests {
         assert!(rt.state.remote_rewinds.is_empty());
         let key = ComposerDraftKey::remote("remote", "agent-review");
         assert_eq!(rt.state.composer_text(&key), "Rewind me");
+    }
+
+    #[test]
+    fn a_rewound_prompt_comes_back_with_its_attachments() {
+        for (body, mode, typed) in [
+            ("Look", AgentRewindMode::Conversation, ""),
+            // A prompt can be attachments alone.
+            ("", AgentRewindMode::Conversation, ""),
+            ("Look", AgentRewindMode::Files, ""),
+            ("Look", AgentRewindMode::Conversation, "Newer"),
+        ] {
+            let (commands, _received) = channel();
+            let mut state = State {
+                supports_rewind: true,
+                bridge_commands: Some(commands),
+                ..Default::default()
+            };
+            let id = state.selected_agent.clone();
+            let key = state.selected_composer_key().unwrap();
+            let selection = crate::composer::WorkspaceFileSelection::WholeFile;
+            crate::composer::attach_workspace_file(&mut state, &key, "notes.txt", selection);
+            let file = state.compose.attachments.remove(&key).unwrap();
+            let recorded = &mut state.compose.recorded_attachments;
+            recorded.insert("message-1".into(), file);
+            let agent = state.agent_by_id_mut(&id).unwrap();
+            agent.supports_rewind_conversation = true;
+            agent.supports_rewind_files = true;
+            agent.timeline = vec![TimelineEntry {
+                id: "prompt-1".into(),
+                kind: TimelineKind::User,
+                message_id: Some("message-1".into()),
+                body: body.into(),
+                images: vec![crate::timeline::MessageImage {
+                    id: "upload-1".into(),
+                    file_name: "shot.png".into(),
+                    path: "/uploads/shot.png".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }];
+            assert_eq!(state.latest_rewind_modes().is_empty(), body.is_empty());
+            state.rewind_prompt("prompt-1", mode);
+            state.set_composer_text(&key, "Too early".into());
+            assert!(!crate::composer::can_send(&state));
+            state.set_composer_text(&key, typed.into());
+            state.finish_rewind(&id, Ok(()), &mut Tx::default());
+            let attachments = state.compose.attachments.get(&key);
+            let names: Vec<_> = attachments
+                .into_iter()
+                .flatten()
+                .map(|attachment| attachment.name.as_str())
+                .collect();
+            if mode == AgentRewindMode::Files || !typed.is_empty() {
+                assert!(names.is_empty());
+                assert_eq!(state.composer_text(&key), typed);
+            } else {
+                assert_eq!(names, ["shot.png", "notes.txt"]);
+                assert_eq!(attachments.unwrap()[0].mime_type, "image/png");
+                assert_eq!(state.composer_text(&key), body);
+                assert!(crate::composer::can_send(&state));
+            }
+        }
     }
 }

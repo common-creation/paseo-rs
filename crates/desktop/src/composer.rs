@@ -1932,7 +1932,11 @@ impl ComposerStore {
         }
     }
 
-    fn record_attachments(&mut self, message_id: String, mut attachments: Vec<ComposerAttachment>) {
+    pub(crate) fn record_attachments(
+        &mut self,
+        message_id: String,
+        mut attachments: Vec<ComposerAttachment>,
+    ) {
         self.drop_thumbnails(&attachments);
         // Timeline images have their own thumbnails. Keep local chip metadata,
         // including the plugin source id that never went over the wire.
@@ -4839,6 +4843,7 @@ pub(crate) fn can_send(state: &State) -> bool {
     if !state.is_connected()
         || state.compose.creating.contains_key(&key)
         || form_host::is_unplaced(state, &key)
+        || state.is_rewinding(&key)
     {
         return false;
     }

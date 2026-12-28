@@ -2469,6 +2469,7 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2506,6 +2507,7 @@ fn successful_image_fetch_replaces_a_failed_thumbnail() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2562,6 +2564,7 @@ fn successful_read_replaces_a_fallback_thumbnail_still_decoding() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2632,6 +2635,7 @@ fn a_decode_failure_without_a_recorded_time_is_not_retried_at_once() {
             path: path.clone(),
             id: "id".into(),
             file_name: "corrupt.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2715,6 +2719,7 @@ fn failed_message_thumbnail_waits_before_retrying() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2759,6 +2764,7 @@ fn message_image_cache_keys_include_the_server_id() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2805,6 +2811,7 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3152,6 +3159,7 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
             id: "upload_1".to_owned(),
             file_name: "shot.png".to_owned(),
             path: "/nonexistent/uploads/upload_1/shot.png".to_owned(),
+            ..Default::default()
         }],
         ..crate::state::TimelineEntry::default()
     });
@@ -8404,13 +8412,19 @@ fn remote_send_success_drops_sent_attachment_thumbnails() {
         add_image_bytes(&mut state, std::sync::Arc::from(tiny_png()));
         let id = state.compose.attachments[&key][0].id;
         assert!(state.compose.thumbnails.contains_key(&id));
+        let file = WorkspaceFileSelection::WholeFile;
+        attach_workspace_file(&mut state, &key, "notes.txt", file);
         state.set_composer_text(&key, "look".into());
         state.send_remote_message();
         let commands = drain(&received);
-        let request_id = commands
+        let (request_id, message_id) = commands
             .iter()
             .find_map(|command| match command {
-                BridgeCommand::SendRemoteMessage { request_id, .. } => Some(*request_id),
+                BridgeCommand::SendRemoteMessage {
+                    request_id,
+                    message_id,
+                    ..
+                } => Some((*request_id, message_id.clone())),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("expected one remote send, got {commands:?}"));
@@ -8423,7 +8437,50 @@ fn remote_send_success_drops_sent_attachment_thumbnails() {
             !state.compose.thumbnails.contains_key(&id),
             "queued={queued}"
         );
+        // Going back to the message brings the file back.
+        let recorded = &state.compose.recorded_attachments[&message_id];
+        assert_eq!(recorded.len(), 1, "queued={queued}");
+        assert_eq!(recorded[0].name, "notes.txt");
     }
+}
+
+#[test]
+fn a_rewound_image_that_could_not_be_read_stays_away_with_a_notice() {
+    let (mut state, _received) = live_state();
+    let key = state.selected_composer_key().expect("key");
+    let entry = crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: ["/lost.png", "/kept.png"]
+            .map(|path| crate::timeline::MessageImage {
+                path: path.into(),
+                id: path.into(),
+                file_name: path.trim_start_matches('/').into(),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let attachments = super::queue::sent_with(&mut state, None, &entry);
+    let again = attachments.clone();
+    finish_message_image(&mut state, None, "/lost.png".into(), None);
+    let lost = &state.compose.message_thumbnails[&message_image_key(None, "/lost.png")];
+    assert!(lost.image.as_ref().expect("fallback").wait().is_err());
+    let put_back = super::queue::put_back_rewound;
+    assert!(put_back(&mut state, None, &key, "Look".into(), attachments));
+    let names: Vec<_> = state.compose.attachments[&key]
+        .iter()
+        .map(|attachment| attachment.name.as_str())
+        .collect();
+    assert_eq!(names, ["kept.png"]);
+    assert_eq!(state.composer_text(&key), "Look");
+    let notice = tr(state.settings.lang(), "一部の画像を復元できませんでした。");
+    let shown = crate::sidebar_archive::take_toast(&mut state);
+    assert_eq!(shown.as_deref(), Some(notice));
+    // A newer draft stays, and the notice still comes.
+    assert!(!put_back(&mut state, None, &key, "Again".into(), again));
+    assert_eq!(state.composer_text(&key), "Look");
+    let shown = crate::sidebar_archive::take_toast(&mut state);
+    assert_eq!(shown.as_deref(), Some(notice));
 }
 
 #[test]

@@ -1623,6 +1623,7 @@ static EN: &[(&str, &str)] = &[
     ("一致するワークスペースがありません", "No workspaces match"),
     ("一致なし", "No matches"),
     ("一般", "General"),
+    ("一部の画像を復元できませんでした。", "Some images could not be restored."),
     ("上に移動", "Move up"),
     ("上のペインにフォーカス", "Focus pane up"),
     ("上書き", "Overwrite"),
