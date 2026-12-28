@@ -2632,25 +2632,18 @@ fn agent_controls_view(
         thinking,
         thinking_id,
     } = live_selection(config, catalog, overlay);
-    let modes = if config.modes.is_empty() {
-        catalog
-            .map(|catalog| catalog.modes.clone())
-            .unwrap_or_default()
-    } else {
-        let mut modes = config.modes.clone();
-        for mode in &mut modes {
-            if mode.is_unattended.is_none()
-                && let Some(definition) =
-                    catalog.and_then(|c| c.modes.iter().find(|m| m.id == mode.id))
-            {
-                mode.is_unattended = definition.is_unattended;
-                if definition.color_tier.is_some() {
-                    mode.color_tier.clone_from(&definition.color_tier);
-                }
+    // Only what the agent itself offers (upstream `useLiveAgentModeControl`).
+    let mut modes = config.modes.clone();
+    for mode in &mut modes {
+        if mode.is_unattended.is_none()
+            && let Some(definition) = catalog.and_then(|c| c.modes.iter().find(|m| m.id == mode.id))
+        {
+            mode.is_unattended = definition.is_unattended;
+            if definition.color_tier.is_some() {
+                mode.color_tier.clone_from(&definition.color_tier);
             }
         }
-        modes
-    };
+    }
     let mode_id = overlay
         .and_then(|overlay| overlay.mode.as_ref())
         .map(|(_, mode)| mode.clone())
@@ -5579,6 +5572,12 @@ pub(crate) fn can_withdraw(state: &State) -> bool {
                     && send.dispatch.state.load(Ordering::Relaxed) == SendDispatch::PENDING
             })
     })
+}
+
+/// Whether a message is on its way to the agent.
+pub(crate) fn sending(state: &State, agent_id: &str) -> bool {
+    let mut sends = state.compose.pending_sends.values();
+    sends.any(|send| send.agent_id == agent_id && !send.queued)
 }
 
 /// Let the bridge finish any current upload and report withdrawals in lane order.

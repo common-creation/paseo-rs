@@ -4,10 +4,11 @@ use crate::i18n::{Lang, tr};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
+use crate::agent_profile_appearance::{profile_color, profile_glyph};
 use crate::command_center::{
     ActionKind, CommandResult, CommandTab, Sublist, WorkspaceAction, active_command_index,
-    archived, close_command_center, command_center_key, command_query_changed, command_results,
-    run_command, select_tab,
+    agent::AgentChoice, archived, close_command_center, command_center_key, command_query_changed,
+    command_results, run_command, select_tab,
 };
 use crate::icons;
 use crate::state::State;
@@ -276,6 +277,28 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                     ),
                     "",
                 ),
+                ActionKind::Profile(profile) => {
+                    let color = profile.color.as_deref();
+                    let color = color.and_then(|key| profile_color(key, t.dark));
+                    let glyph = profile_glyph(
+                        profile.icon.as_deref(),
+                        &profile.provider,
+                        crate::state::displayed_host(state),
+                        metrics::ICON_SM,
+                        color.unwrap_or(t.foreground),
+                    );
+                    (glyph, profile.summary.as_str())
+                }
+                ActionKind::Agent(choice) => match choice {
+                    AgentChoice::Thinking(_) => builtin(&icons::BRAIN),
+                    AgentChoice::Mode(id) => builtin(super::composer::mode_icon(id)),
+                    AgentChoice::Toggle { key, .. } => builtin(super::composer::toggle_icon(key)),
+                    AgentChoice::Rewind(_) => (
+                        symbol(icons::named("undo-2")),
+                        tr(state.settings.lang(), "この操作は元に戻せません"),
+                    ),
+                },
+                ActionKind::Sublist(Sublist::Profiles) => builtin(&icons::LAYERS),
                 ActionKind::Settings => builtin(&icons::SETTINGS),
                 ActionKind::Sidebar => builtin(&icons::PANEL_LEFT),
                 ActionKind::Sublist(Sublist::Models) | ActionKind::Model(_) => builtin(&icons::BOT),

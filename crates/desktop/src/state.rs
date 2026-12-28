@@ -919,6 +919,8 @@ pub(crate) struct RemotePendingRewind {
     pub(crate) request_id: u64,
     pub(crate) mode: paseo_protocol::AgentRewindMode,
     pub(crate) text: String,
+    /// See `PendingRewind::announced`.
+    pub(crate) announced: bool,
 }
 
 /// An agent conversation opened from a peer link on another host. It is kept apart from the
@@ -6902,6 +6904,22 @@ impl State {
                         || self.composer_pane_id(owner).is_some())
             }
         }
+    }
+
+    /// The composer in use, unless another view covers it. Settings leave the workspace beneath
+    /// them in use (upstream `isCommandCenterTarget`).
+    pub(crate) fn focused_composer_key(&self) -> Option<ComposerDraftKey> {
+        let chat = self.chat_composer_key();
+        let covered = matches!(self.page, Page::Schedules | Page::PluginScreen(_))
+            || self.remote_agent.is_none()
+                && match &self.active_tab {
+                    ActiveTab::Agent => false,
+                    ActiveTab::Other(tab) => !matches!(
+                        tab,
+                        WorkspaceTab::NewAgent { .. } | WorkspaceTab::NewWorkspace { .. }
+                    ),
+                };
+        chat.or_else(|| self.workspace_composer_key().filter(|_| !covered))
     }
 
     /// A view snapshot of `owner`'s editor for its keyed `TextArea`.

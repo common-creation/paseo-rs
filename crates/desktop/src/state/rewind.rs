@@ -2,7 +2,8 @@
 
 use super::{
     AgentSession, BridgeCommand, ComposerDraftKey, RemoteAgentView, RemotePendingRewind, State,
-    TimelineEntry, TimelineKind, VisibleError, turn_overlay::TurnOverlay,
+    TimelineEntry, TimelineKind, TimelineLoad, TimelinePage, VisibleError,
+    turn_overlay::TurnOverlay,
 };
 use crate::i18n::tr;
 use paseo_protocol::AgentRewindMode;
@@ -14,6 +15,8 @@ pub(crate) struct PendingRewind {
     pub(crate) mode: AgentRewindMode,
     key: ComposerDraftKey,
     text: String,
+    /// Whether a notice says so until the host answers, for one started away from the prompt.
+    pub(crate) announced: bool,
 }
 
 impl State {
@@ -137,6 +140,7 @@ impl State {
                 request_id,
                 mode,
                 text,
+                announced: false,
             },
         );
     }
@@ -187,8 +191,85 @@ impl State {
                     .or_else(|| crate::composer::provider_switch::agent_key(self, agent_id))
                     .unwrap_or_else(|| ComposerDraftKey::new(&self.selected_workspace, agent_id)),
                 text: row.body.clone(),
+                announced: false,
             },
         );
+    }
+
+    /// The latest prompt of the selected composer's agent, once the whole latest turn is known.
+    fn latest_prompt(&self) -> Option<(ComposerDraftKey, String, Vec<AgentRewindMode>)> {
+        let key = self.focused_composer_key()?.of_agent();
+        if key.is_draft() {
+            return None;
+        }
+        // Rows can be missing right after `gap`, and a newer prompt among them.
+        let latest = |agent: &AgentSession, gap: Option<u64>| {
+            let mut rows = agent.timeline.iter().rev();
+            let row = rows.find(|row| row.kind == TimelineKind::User)?;
+            let at = row.position.as_ref().map(|at| at.seq);
+            (gap.is_none() || at > gap).then(|| row.clone())
+        };
+        let (row, modes) = if key.is_remote() {
+            let view = self.remote_view_of(&key)?;
+            if view.loading
+                || view.error.is_some()
+                || view.sending
+                || self.remote_rewinds.contains_key(&view.key())
+            {
+                return None;
+            }
+            let row = latest(&view.session, view.retention.protected_through)?;
+            let modes = self.remote_rewind_modes(view, &row);
+            (row, modes)
+        } else {
+            let id = &key.agent_id;
+            let page = self.timeline_pages.get(id);
+            // Another client can have sent a newer prompt until the rows are read again.
+            let known = page.map_or(!self.live_mode, |page| {
+                page.load == TimelineLoad::Idle && page.history_ready
+            });
+            if !known || self.pending_rewinds.contains_key(id) || crate::composer::sending(self, id)
+            {
+                return None;
+            }
+            let agent = self.agent_by_id(id)?;
+            let row = latest(agent, page.and_then(TimelinePage::latest_gap))?;
+            let modes = self.rewind_modes_of(agent, &row);
+            (row, modes)
+        };
+        Some((key, row.id, modes))
+    }
+
+    /// How the selected agent can go back to its latest prompt.
+    pub(crate) fn latest_rewind_modes(&self) -> Vec<AgentRewindMode> {
+        self.latest_prompt().map_or_else(Vec::new, |found| found.2)
+    }
+
+    pub(crate) fn rewind_latest(&mut self, mode: AgentRewindMode) {
+        let Some((key, row, _)) = self.latest_prompt() else {
+            return;
+        };
+        let id = key.agent_id;
+        if let Some(server) = key.server_id {
+            self.rewind_remote_prompt((&server, &id), &row, mode);
+            let pending = (server.to_string(), id.to_string());
+            if let Some(pending) = self.remote_rewinds.get_mut(&pending) {
+                pending.announced = true;
+            }
+        } else {
+            self.rewind_prompt_of(&id, &row, mode);
+            if let Some(pending) = self.pending_rewinds.get_mut(&*id) {
+                pending.announced = true;
+            }
+        }
+    }
+
+    /// The rewind under way that a notice shows.
+    pub(crate) fn announced_rewind(&self) -> Option<AgentRewindMode> {
+        let local = self.pending_rewinds.values().map(|p| (p.announced, p.mode));
+        let remote = self.remote_rewinds.values().map(|p| (p.announced, p.mode));
+        let mut announced = local.chain(remote).filter(|(announced, _)| *announced);
+        announced.next().map(|(_, mode)| mode)
     }
 
     fn rewind_error(&mut self, message: String) {
@@ -336,6 +417,84 @@ mod tests {
             body: "Rewind me".into(),
             ..Default::default()
         }];
+    }
+
+    #[test]
+    fn the_latest_prompt_of_a_remote_agent_rewinds() {
+        let (mut state, received) = remote_rewind_state();
+        state.remote_agent.as_mut().unwrap().loading = false;
+        let modes = [AgentRewindMode::Conversation];
+        assert_eq!(state.latest_rewind_modes(), modes);
+        state.remote_agent.as_mut().unwrap().sending = true;
+        assert!(state.latest_rewind_modes().is_empty());
+        state.remote_agent.as_mut().unwrap().sending = false;
+        // The rows can lack newer turns.
+        state.remote_agent.as_mut().unwrap().error = Some("offline".into());
+        assert!(state.latest_rewind_modes().is_empty());
+        state.remote_agent.as_mut().unwrap().error = None;
+        state.rewind_latest(AgentRewindMode::Conversation);
+        let request = rewind_request_id(&received);
+        assert_eq!(state.announced_rewind(), Some(modes[0]));
+        assert!(state.latest_rewind_modes().is_empty());
+        let failed = Err("busy".into());
+        state.apply_remote_rewind_finished(
+            "remote",
+            "agent-review",
+            request,
+            failed,
+            &mut Tx::default(),
+        );
+        assert_eq!(state.announced_rewind(), None);
+    }
+
+    #[test]
+    fn an_old_timeline_has_no_latest_prompt() {
+        let mut state = State {
+            live_mode: true,
+            supports_rewind: true,
+            ..Default::default()
+        };
+        let id = state.selected_agent.clone();
+        let agent = state.agent_by_id_mut(&id).unwrap();
+        agent.supports_rewind_files = true;
+        agent.timeline = vec![TimelineEntry {
+            kind: TimelineKind::User,
+            message_id: Some("message-1".into()),
+            body: "Rewind me".into(),
+            ..Default::default()
+        }];
+        assert!(state.latest_rewind_modes().is_empty());
+        state.timeline_pages.entry(id.clone()).or_default().synced();
+        assert_eq!(state.latest_rewind_modes(), [AgentRewindMode::Files]);
+        state.timeline_pages.get_mut(&id).unwrap().history_ready = false;
+        assert!(state.latest_rewind_modes().is_empty());
+
+        // The prompt of a long turn made room for its answers, but older rows are still there.
+        let at = |seq| paseo_protocol::AgentTimelineCursor {
+            epoch: "a".into(),
+            seq,
+        };
+        for (prompt, latest) in [(3, false), (20, true)] {
+            let mut page = TimelinePage::default();
+            page.finish(None, Some(at(10)), true);
+            page.record_window(&crate::bridge::TimelineWindow {
+                retirements: vec![],
+                active_segment_start_seq: None,
+                entries: vec![],
+                start_cursor: at(1),
+                end_cursor: at(5),
+                has_older: false,
+            });
+            state.timeline_pages.insert(id.clone(), page);
+            let agent = state.agent_by_id_mut(&id).unwrap();
+            agent.timeline[0].position = Some(Box::new(crate::timeline::TimelinePosition {
+                epoch: "a".into(),
+                seq: prompt,
+                seq_end: prompt,
+                covers: vec![],
+            }));
+            assert_eq!(!state.latest_rewind_modes().is_empty(), latest);
+        }
     }
 
     fn rewind_request_id(received: &std::sync::mpsc::Receiver<BridgeCommand>) -> u64 {

@@ -2253,8 +2253,16 @@ fn menu_glyph(glyph: &'static Icon, ink: Color) -> El {
     icon(glyph, metrics::ICON_MD).color(ink)
 }
 
+pub(super) fn toggle_icon(key: &str) -> &'static Icon {
+    match key {
+        "fast_mode" => &icons::ZAP,
+        "ultracode" => &icons::WORKFLOW,
+        _ => &icons::SETTINGS_2,
+    }
+}
+
 /// Upstream `MODE_ICONS`.
-fn mode_icon(mode_id: &str) -> &'static Icon {
+pub(super) fn mode_icon(mode_id: &str) -> &'static Icon {
     match mode_id {
         "plan" => &icons::SHIELD_ELLIPSIS,
         "default" => &icons::SHIELD,

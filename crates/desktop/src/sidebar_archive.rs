@@ -1132,6 +1132,7 @@ fn notifies(state: &State) -> bool {
     state.archive.notice.is_some()
         || state.archive.toast.is_some()
         || !state.agent_reloads.is_empty()
+        || state.announced_rewind().is_some()
         || crate::closed_tabs::notice(state).is_some()
         || crate::terminal_files::uploading(state).is_some()
 }
@@ -1157,6 +1158,12 @@ fn notifications(state: &State, t: &Theme) -> (El, f32) {
     if !state.agent_reloads.is_empty() {
         let message = tr(state.settings.lang(), "エージェントを再読み込み中…");
         cards.push_child(notification(state, t, message, "agent-reloading", None));
+        clearance += 64.0;
+    }
+    if let Some(mode) = state.announced_rewind() {
+        let label = crate::command_center::agent::rewind_label(state.settings.lang(), mode);
+        let message = format!("{label}…");
+        cards.push_child(notification(state, t, &message, "agent-rewinding", None));
         clearance += 64.0;
     }
     if let Some(notice) = notice {

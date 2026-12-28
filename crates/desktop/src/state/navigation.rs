@@ -44,7 +44,7 @@ pub(super) struct Jump {
 }
 
 impl TimelinePage {
-    fn record_window(&mut self, window: &TimelineWindow) {
+    pub(super) fn record_window(&mut self, window: &TimelineWindow) {
         if self.start_cursor.is_none() {
             self.start_cursor = Some(window.start_cursor.clone());
             self.has_older = window.has_older;
@@ -129,6 +129,11 @@ impl TimelinePage {
             .map(|range| range.start)
             .chain(self.start_cursor.iter().map(|at| at.seq))
             .skip(1)
+    }
+
+    /// The last row before the latest rows that are missing.
+    pub(super) fn latest_gap(&self) -> Option<u64> {
+        self.retained.last().map(|range| range.end)
     }
 
     pub(super) fn oldest(&self) -> Option<u64> {

@@ -18,6 +18,7 @@ use std::cmp::Reverse;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+pub(crate) mod agent;
 pub(crate) mod archived;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,6 +264,7 @@ pub(crate) fn select_tab(state: &mut State, tab: CommandTab, tx: &mut Tx) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sublist {
     Models,
+    Profiles,
     Themes,
     Files,
 }
@@ -271,6 +273,7 @@ impl Sublist {
     pub(crate) fn title(self, lang: Lang) -> &'static str {
         match self {
             Self::Models => tr(lang, "モデルを変更"),
+            Self::Profiles => tr(lang, "プロファイルを適用"),
             Self::Themes => tr(lang, "テーマを変更"),
             Self::Files => tr(lang, "ファイルを検索"),
         }
@@ -307,6 +310,8 @@ pub(crate) enum ActionKind {
     /// A plugin's, by its id.
     PluginTheme(String),
     Model(String),
+    Profile(crate::model_browser::ProfileRow),
+    Agent(agent::AgentChoice),
     File(String),
     Workspace(WorkspaceAction),
     NewWorkspace,
@@ -498,10 +503,7 @@ fn run_workspace_action(state: &mut State, kind: &WorkspaceAction, tx: &mut Tx) 
 }
 
 fn selectable_models(state: &State) -> Option<composer::ControlsView> {
-    let mut view = composer::controls_view(state)?;
-    if composer::provider_switch::locked(state, &view.target) {
-        return None;
-    }
+    let mut view = agent::controls(state)?;
     view.models.retain(|m| !m.id.trim().is_empty());
     (!view.models.is_empty()).then_some(view)
 }
@@ -568,12 +570,8 @@ fn actions(state: &State) -> Vec<CommandAction> {
         Sublist::Themes,
         &["change theme", "appearance"],
     );
-    if selectable_models(state).is_some() {
-        add(
-            "switch-model",
-            Sublist::Models,
-            &["switch model", "change model"],
-        );
+    for (id, sublist, keywords) in agent::sublists(state) {
+        add(id, sublist, keywords);
     }
     if state.selected_workspace().is_some() {
         add(
@@ -582,6 +580,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
             &["search files", "find open quick path"],
         );
     }
+    agent::actions(state, &mut list);
     for snapshot in state.workspace_plugins() {
         let plugin_id = &snapshot.plugin_id;
         let location = state.plugin_location(plugin_id);
@@ -677,6 +676,17 @@ fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {
                 })
                 .collect()
         }
+        Sublist::Profiles => agent::profiles(state)
+            .into_iter()
+            .map(|profile| CommandAction {
+                id: format!("profile-{}", profile.id),
+                label: profile.name.clone(),
+                keywords: &[],
+                always_visible: true,
+                checked: None,
+                kind: ActionKind::Profile(profile),
+            })
+            .collect(),
         Sublist::Files => unreachable!("file results are ranked by the host"),
     }
 }
@@ -838,6 +848,8 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
             ActionKind::Model(id) => {
                 composer::apply_change(state, composer::ConfigChange::Model(Some(id.clone())))
             }
+            ActionKind::Profile(profile) => agent::apply_profile(state, &profile.id),
+            ActionKind::Agent(choice) => agent::run(state, action, choice),
             ActionKind::File(path) => sidebar_actions::open_timeline_file(state, path.clone()),
             ActionKind::NewWorkspace => sidebar_actions::new_workspace(state),
             ActionKind::AddProject => sidebar_actions::add_project(state),
@@ -971,7 +983,11 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
             let label = action.label.to_lowercase();
             let secondary = match &action.kind {
                 ActionKind::Plugin { name, .. } => name.to_lowercase(),
-                ActionKind::Model(id) => id.to_lowercase(),
+                ActionKind::Model(id)
+                | ActionKind::Agent(
+                    agent::AgentChoice::Thinking(id) | agent::AgentChoice::Mode(id),
+                ) => id.to_lowercase(),
+                ActionKind::Profile(profile) => profile.summary.to_lowercase(),
                 _ => String::new(),
             };
             let own_keywords: Vec<_> = match &action.kind {

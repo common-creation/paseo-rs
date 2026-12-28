@@ -5844,6 +5844,10 @@ fn codex_agent_menus_send_changes_for_its_provider() {
         model: Some("gpt-a".into()),
         ..Default::default()
     };
+    // The modes are the agent's own, not those of its provider.
+    assert!(view_of(&state).modes.is_empty());
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.config.modes = codex_catalog().modes;
     let mut rt = runtime(state);
     rt.frame(0.0);
     assert_eq!(view_of(&rt.state).modes[0].id, "sandbox");
