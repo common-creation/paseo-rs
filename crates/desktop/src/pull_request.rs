@@ -534,7 +534,7 @@ impl State {
         let visible = self.live_mode
             && self.page == Page::Workspace
             && self.is_connected()
-            && ((self.explorer_open() && self.explorer_tab() == ExplorerTab::PullRequest)
+            && ((self.explorer_visible() && self.explorer_tab() == ExplorerTab::PullRequest)
                 || self.selected_workspace_layout().is_some_and(|layout| {
                     layout
                         .panes()

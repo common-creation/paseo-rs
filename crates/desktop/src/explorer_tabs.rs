@@ -195,7 +195,7 @@ impl State {
 
     /// Whether the Explorer shows one of the workspace's own tabs.
     pub(crate) fn explorer_shows_slot(&self) -> bool {
-        self.explorer_open() && matches!(self.explorer_tab(), ExplorerTab::Slot(_))
+        self.explorer_visible() && matches!(self.explorer_tab(), ExplorerTab::Slot(_))
     }
 
     /// Shows the tab of the Explorer's pane that is selected there.
@@ -217,8 +217,10 @@ impl State {
         let shown = |tab: &ExplorerTab| match tab {
             ExplorerTab::Launcher => false,
             ExplorerTab::Files | ExplorerTab::Changes | ExplorerTab::Slot(_) => true,
+            // It is in one place, though a plugin can have more tabs of it elsewhere.
             ExplorerTab::PullRequest => {
-                self.selected_pull_request().is_some() && !self.pull_request_in_main()
+                let main = Slot::Other(WorkspaceTab::PullRequest);
+                self.selected_pull_request().is_some() && !self.main_pane_has(&main)
             }
             // Agent panels only get a tree after we request their exact target.
             ExplorerTab::Plugin {
@@ -827,6 +829,10 @@ impl State {
         if workspace == self.selected_workspace {
             self.forget_panel_inputs(tab, location);
         }
+        // A new tab of the changes starts without the commits.
+        if *tab == ExplorerTab::Changes && self.commits_shown.remove(workspace) {
+            self.mark_layout_dirty();
+        }
         // The other place may have it too.
         let open = self.layout_tabs(workspace);
         if let ExplorerTab::Plugin {
@@ -1187,5 +1193,68 @@ mod tests {
         assert_eq!(s.explorer_tab(), Files);
         assert_eq!(s.selected_agent, "agent-claude");
         assert_eq!(s.selected_workspace_tabs(), [agent("agent-claude")]);
+    }
+
+    #[test]
+    fn one_more_tab_of_the_pull_request_leaves_that_of_the_explorer() {
+        let mut state = State::default();
+        for ws in &mut state.workspaces {
+            ws.pull_request = Some(crate::state::mock_pull_request(12));
+        }
+        state.set_explorer_open(true);
+        state.select_explorer_tab(ExplorerTab::PullRequest);
+        let another = WorkspaceTab::PullRequest.with_copy(1);
+        crate::state::open_workspace_tab(&mut state, another);
+        assert!(state.pull_request_in_main());
+        assert!(state.explorer_tabs().contains(&ExplorerTab::PullRequest));
+        state.select_explorer_tab(Files);
+        state.open_pull_request(false);
+        assert_eq!(state.explorer_tab(), ExplorerTab::PullRequest);
+    }
+
+    #[test]
+    fn a_new_tab_of_the_changes_does_not_list_the_commits() {
+        let mut state = State::default();
+        state.set_explorer_open(true);
+        state.select_explorer_tab(Changes);
+        state.toggle_commits();
+        state.request_explorer_tabs_close(vec![Changes], None);
+        assert!(!state.commits_open());
+        // The closed one is as it was.
+        assert!(crate::closed_tabs::reopen(&mut state));
+        assert!(state.commits_open());
+        state.request_explorer_tabs_close(vec![Changes], None);
+        state.launch_explorer_tab(Changes);
+        assert_eq!(state.explorer_tab(), Changes);
+        assert!(!state.commits_open());
+    }
+
+    #[test]
+    fn the_middle_of_a_dragged_tab_tells_where_it_drops() {
+        let mut rt = runtime(State::default());
+        let ([x, y, w, h], _) = rt.presented("explorer-tab-files").unwrap();
+        // The handle of the Explorer is before that.
+        let (from, at) = (x + 14., y + h / 2.);
+        let to = center(&rt, "explorer-tab-changes").0 - 4.;
+        rt.pointer_down(from, at);
+        rt.pointer_move(to, at);
+        rt.frame(0.1);
+        assert!(w / 2. > 18.);
+        rt.pointer_up(to, at);
+        rt.frame(0.1);
+        assert_eq!(rt.state.explorer_tabs(), [Changes, Files]);
+
+        // Nothing splits while that is outside of the pane.
+        let ([x, y, w, h], _) = rt.presented("pane-0-drop-target").unwrap();
+        let ([tab_x, tab_y, _, tab_h], _) = rt.presented("tab-agent-review").unwrap();
+        let to = (x + w - 4., y + h / 2.);
+        rt.pointer_down(tab_x + 4., tab_y + tab_h / 2.);
+        rt.pointer_move(to.0, to.1);
+        rt.frame(0.1);
+        rt.frame(0.1);
+        assert!(rt.find("split-drop-preview").is_none());
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.1);
+        assert!(!rt.state.selected_workspace_layout().unwrap().is_split());
     }
 }

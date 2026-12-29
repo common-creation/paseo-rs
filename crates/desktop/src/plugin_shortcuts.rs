@@ -185,7 +185,7 @@ fn mounted<'a>(state: &'a State, plugin_id: &str) -> Vec<&'a NeutralUiTree> {
     .filter_map(panel_tree)
     .collect();
     if state.page == Page::Workspace
-        && state.explorer_open()
+        && state.explorer_visible()
         && let ExplorerTab::Plugin {
             plugin_id: shown,
             panel_id,

@@ -13,7 +13,7 @@ mod chat;
 mod connected_hosts;
 mod daemon;
 mod devices;
-pub(super) use devices::{confirm_dialog as confirm_tailscale, connect_phone, consent_dialog};
+pub(super) use devices::{confirm_dialog as confirm_tailscale, connect_phone, pair_dialog};
 mod gallery;
 mod general;
 pub(crate) mod host;

@@ -17,6 +17,8 @@ pub(crate) enum TurnOverlay {
         surface: bool,
         focused: bool,
         inside: bool,
+        /// The keys brought the focus that the card or its trigger had last.
+        keys: bool,
         close_at: Option<f64>,
     },
     /// The card closed while focus was inside it, and its trigger is about to get that focus
@@ -66,6 +68,7 @@ impl TurnOverlay {
             surface: false,
             focused: false,
             inside: false,
+            keys: false,
             close_at: None,
         };
     }
@@ -76,10 +79,14 @@ impl TurnOverlay {
             self.open_stats(footer);
         }
         if let Self::Stats {
-            focused, close_at, ..
+            focused,
+            keys,
+            close_at,
+            ..
         } = self
         {
             *focused = true;
+            *keys = true;
             *close_at = None;
         }
     }
@@ -122,6 +129,7 @@ impl TurnOverlay {
             surface,
             focused,
             inside,
+            keys,
             close_at,
             ..
         } = self
@@ -134,10 +142,19 @@ impl TurnOverlay {
             StatsSource::Focus => *focused = active && tx.focus_visible(),
             StatsSource::Inside => *inside = active,
         }
+        let focus = matches!(source, StatsSource::Focus | StatsSource::Inside);
+        if focus && active {
+            *keys = tx.focus_visible();
+        }
         // The focus a press leaves in the card does not outlast the pointer.
-        if *trigger || *surface || *focused || (*inside && tx.focus_visible()) {
+        let held = *focused || (*inside && tx.focus_visible());
+        let pointed = *trigger || *surface;
+        // Focus that the keys take away closes the card even below the pointer, until that comes
+        // in again.
+        let left = focus && !active && *keys;
+        if held || (pointed && active) {
             *close_at = None;
-        } else if close_at.is_none() {
+        } else if (!pointed || left) && close_at.is_none() {
             let due = tx.clock() + 0.1;
             *close_at = Some(due);
             tx.wake_at(due);
@@ -170,5 +187,23 @@ mod tests {
         overlay.stats_changed("b", StatsSource::Trigger, false, tx);
         assert!(overlay.expire(0.1));
         assert!(!overlay.shows_stats("b"));
+    }
+
+    #[test]
+    fn focus_that_the_keys_take_away_closes_the_card_below_the_pointer() {
+        let tx = &mut Tx::default();
+        let mut overlay = TurnOverlay::default();
+        overlay.stats_changed("a", StatsSource::Trigger, true, tx);
+        overlay.stats_changed("a", StatsSource::Focus, false, tx);
+        assert!(!overlay.expire(1.));
+        overlay.enter_stats("a");
+        overlay.stats_changed("a", StatsSource::Focus, false, tx);
+        assert!(!overlay.expire(0.099));
+        // The pointer comes back in.
+        overlay.stats_changed("a", StatsSource::Surface, true, tx);
+        assert!(!overlay.expire(1.));
+        overlay.enter_stats("a");
+        overlay.stats_changed("a", StatsSource::Focus, false, tx);
+        assert!(overlay.expire(0.1));
     }
 }

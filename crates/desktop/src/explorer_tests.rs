@@ -1940,3 +1940,128 @@ fn the_header_of_a_hunk_scrolls_a_diff_only_where_it_does_not_fit() {
     let far = scrolled(200);
     assert!(far > 300. && far < 900., "{far}");
 }
+
+#[test]
+fn a_drag_beside_a_line_of_one_side_ends_on_that_side() {
+    use paseo_protocol::checkout::{DiffLine, DiffLineType};
+    use rune::{Key, KeyEvent, Mods};
+
+    let mut state = State::default();
+    crate::scenes::working_diff_scene(&mut state);
+    state.set_explorer_open(false);
+    state.prefs.toggle_diff_layout();
+    let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {
+        unreachable!()
+    };
+    let files = std::sync::Arc::make_mut(files);
+    files.retain(|file| file.path == "src/main.rs");
+    files[0].hunks.truncate(1);
+    let line = |kind, content: &str| DiffLine {
+        r#type: kind,
+        content: content.into(),
+        tokens: None,
+    };
+    files[0].hunks[0].lines = vec![
+        line(DiffLineType::Context, "first"),
+        line(DiffLineType::Remove, "gone"),
+        line(DiffLineType::Remove, "gone too"),
+        line(DiffLineType::Context, "last"),
+    ];
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let mut now = 0.;
+    let mut frame = |rt: &mut rune::Runtime<State>| {
+        now += 0.2;
+        rt.frame(now);
+    };
+    frame(&mut rt);
+    frame(&mut rt);
+    let lines = |key: &str| -> Vec<[f32; 4]> {
+        let found = rt.elements().into_iter();
+        let found = found.filter(|found| found.key.as_deref() == Some(key));
+        found.map(|found| found.rect).collect()
+    };
+    // The header of the hunk is on the old side.
+    let (old, new) = (lines("diff-source-old"), lines("diff-source-new"));
+    assert_eq!((old.len(), new.len()), (5, 2));
+    let middle = |[_, y, _, h]: [f32; 4]| y + h / 2.;
+    rt.pointer_move(old[1][0] + 1., middle(old[1]));
+    rt.pointer_down(old[1][0] + 1., middle(old[1]));
+    frame(&mut rt);
+    for x in [old[2][0] + 20., new[0][0] + 20., new[0][0] + 40.] {
+        rt.pointer_move(x, middle(old[2]));
+        frame(&mut rt);
+        frame(&mut rt);
+    }
+    rt.pointer_up(new[0][0] + 40., middle(old[2]));
+    frame(&mut rt);
+    let mac = cfg!(target_os = "macos");
+    for key in ['a', 'c'] {
+        rt.key(KeyEvent {
+            key: Key::Command(key),
+            mods: Mods {
+                cmd: mac,
+                ctrl: !mac,
+                ..Default::default()
+            },
+        });
+        frame(&mut rt);
+    }
+    let copied = clipboard.text().map(|text| text.to_string()).unwrap();
+    assert!(copied.ends_with("first\ngone\ngone too\nlast"), "{copied}");
+}
+
+#[test]
+fn two_diffs_side_by_side_scroll_on_their_own() {
+    let mut state = State::default();
+    crate::scenes::working_diff_scene(&mut state);
+    state.set_explorer_open(false);
+    crate::state::open_workspace_tab(&mut state, WorkspaceTab::WorkingDiff);
+    let side = state.ensure_side_pane().unwrap();
+    let workspace = state.selected_workspace.clone();
+    let layout = state.workspace_tabs.get_mut(&workspace).unwrap();
+    let pane = layout.pane_mut(side).unwrap();
+    let another = WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff.with_copy(1));
+    pane.slots.push(another.clone());
+    pane.select(Some(another));
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    for now in [0., 0.5, 1.] {
+        rt.frame(now);
+    }
+    let elements = rt.elements();
+    let keys = elements.iter().filter_map(|found| found.key.as_deref());
+    let keys = keys.filter(|key| key.starts_with("diff-sideways-") && !key.contains("-bar-"));
+    let keys: Vec<_> = keys.collect();
+    let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert!(keys.len() > 1);
+    assert_eq!(unique.len(), keys.len(), "{keys:?}");
+}
+
+#[test]
+fn the_focus_mode_hides_the_explorer_of_a_wide_window() {
+    let mut state = State::default();
+    crate::scenes::explorer_files(&mut state);
+    let mut rt = rune::Runtime::new(state, crate::view, (1200., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("explorer").is_some());
+    rt.update(|state, _| state.toggle_focus_mode());
+    rt.frame(1.);
+    assert!(rt.find("explorer").is_none() && rt.find("explorer-resize").is_none());
+    assert!(rt.state.explorer_open());
+    rt.update(|state, _| state.toggle_focus_mode());
+    rt.frame(2.);
+    assert!(rt.find("explorer").is_some());
+}
+
+#[test]
+fn an_explorer_over_a_narrow_window_is_gone_after_a_visit_elsewhere() {
+    let mut state = State::default();
+    state.narrow_window.set(Some(true));
+    state.set_explorer_open(true);
+    state.narrow_window.set(Some(false));
+    let other = state.workspaces[1].id.clone();
+    crate::state::select_workspace(&mut state, &other);
+    state.narrow_window.set(Some(true));
+    assert!(!state.explorer_open());
+}

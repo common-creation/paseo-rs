@@ -2267,6 +2267,7 @@ static EN: &[(&str, &str)] = &[
     ("設定を切り替え", "Toggle settings"),
     ("設定を変更できませんでした", "Failed to change settings"),
     ("設定を開く", "Open settings"),
+    ("設定不要、エンドツーエンド暗号化、QR コードをスキャン", "No setup, end-to-end encrypted, scan a QR code"),
     ("設定済み", "Set"),
     ("設定済みプラグインすべての共通スイッチ", "Applies to all configured plugins"),
     ("設定済みプラグインはありません", "No plugins configured"),

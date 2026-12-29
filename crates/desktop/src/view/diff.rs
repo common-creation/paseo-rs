@@ -76,7 +76,7 @@ pub(super) fn panel(state: &State, copy: u32, t: &Theme, kit: &Kit, layer: &mut 
         .explorer_model()
         .and_then(|m| m.error.as_deref())
         .filter(|_| {
-            !state.explorer_open()
+            !state.explorer_visible()
                 || !matches!(
                     state.explorer_tab(),
                     ExplorerTab::Files | ExplorerTab::Changes
@@ -239,13 +239,10 @@ fn side_at(at: PointerEvent) -> ReviewCommentSide {
     }
 }
 
-/// The side where a drag from one side to the other ended.
+/// The side where a drag through both sides ended. Beside a line that only one side has, it stays
+/// on that.
 fn dragged_to(state: &State, of: &Document, view: &DiffView) -> ReviewCommentSide {
-    match view.drag {
-        _ if view.on_header => shown_side(state, of),
-        ReviewCommentSide::Old => ReviewCommentSide::New,
-        ReviewCommentSide::New => ReviewCommentSide::Old,
-    }
+    view.ended.unwrap_or_else(|| shown_side(state, of))
 }
 
 /// Cmd+A after a drag through both sides selects the one where that ended.
@@ -257,7 +254,7 @@ fn selection_changed(state: &mut State, of: &Document, change: &SelectionChange,
     if let Some(selected) = change.virtual_document_selection()
         && !by_keys
     {
-        view.on_header = rows::is_hunk(selected.focus().row_key());
+        view.ended = rows::side_at(selected.focus());
     }
     if by_keys && view.side.is_none() {
         let view = view.clone();
@@ -484,8 +481,8 @@ fn file_rows(
     let scrolls = state.explorer_model().map(|model| {
         let mut sideways = model.sideways.borrow_mut();
         let scope = match of {
-            Document::Working(_) => state.diff_scope(),
-            Document::Commit(..) => String::new(),
+            Document::Working(copy) => format!("{copy}-{}", state.diff_scope()),
+            Document::Commit(sha, copy) => format!("{copy}-{sha}"),
         };
         sideways.entry(of.clone()).or_default().of(scope, files)
     });

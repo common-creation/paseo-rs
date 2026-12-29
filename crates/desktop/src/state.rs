@@ -2805,6 +2805,8 @@ pub struct State {
     /// Workspace, pane (when split), source and drop target during a tab drag.
     /// Set while a tab is dragged, to where it would drop now.
     pub(crate) tab_drag: Option<Option<(u64, crate::explorer_tabs::DropAt)>>,
+    /// From the pointer to the middle of the tab that is dragged.
+    pub(crate) tab_grab: [f32; 2],
     pub(crate) tab_wheel_scrolls:
         std::cell::RefCell<BTreeMap<String, Rc<Cell<crate::view::HorizontalWheelState>>>>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
@@ -3355,6 +3357,7 @@ impl Default for State {
             switcher: None,
             layout: Default::default(),
             tab_drag: None,
+            tab_grab: [0.; 2],
             tab_wheel_scrolls: Default::default(),
             browsers: BTreeMap::new(),
             terminals: Default::default(),
@@ -8766,7 +8769,7 @@ impl State {
         let sidebar = crate::sidebar_layout::visible_width(preferred, width);
         // The Explorer and the workspace come before it, once it is let go.
         let beside = self.page == Page::Workspace
-            && self.explorer_open()
+            && self.explorer_visible()
             && self.sidebar_drag_width.is_none()
             && !crate::view::is_compact(width);
         if beside && width - sidebar < self.explorer_minimum() + MIN_WORKSPACE_BODY {

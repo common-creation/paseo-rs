@@ -144,8 +144,8 @@ pub(crate) struct DiffView {
     pub(crate) drag: paseo_protocol::ReviewCommentSide,
     /// A press is still selecting in the diff.
     pub(crate) dragging: bool,
-    /// The selection ends in the header of a hunk, which is of neither side.
-    pub(crate) on_header: bool,
+    /// The side the selection ends on, or `None` in the header of a hunk.
+    pub(crate) ended: Option<paseo_protocol::ReviewCommentSide>,
 }
 
 impl Default for DiffView {
@@ -156,7 +156,7 @@ impl Default for DiffView {
             side: Some(paseo_protocol::ReviewCommentSide::New),
             drag: paseo_protocol::ReviewCommentSide::New,
             dragging: false,
-            on_header: false,
+            ended: None,
         }
     }
 }
@@ -182,6 +182,8 @@ pub(crate) struct Model {
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
     pub(crate) selected: Option<String>,
+    /// The entry to show once the listings on the way to it tell that it is there.
+    seek: Option<String>,
     /// The entry to scroll to once its row is listed.
     pub(crate) reveal: Option<String>,
     pub(crate) sort: Sort,
@@ -199,6 +201,16 @@ pub(crate) struct Model {
     search_error: Option<String>,
     requests: BTreeMap<String, u64>,
     mutations: BTreeSet<u64>,
+}
+
+/// The folders from `folder` up to the root of the workspace.
+fn folders_to(folder: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(folder), |at| (*at != ROOT).then(|| parent(at)))
+}
+
+/// Whether the path has a hidden part, whose row is not listed otherwise.
+fn is_hidden(path: &str) -> bool {
+    path != ROOT && path.split('/').any(|part| part.starts_with('.'))
 }
 
 impl Default for Model {
@@ -235,6 +247,7 @@ impl Default for Model {
             search_error: None,
             requests: BTreeMap::new(),
             mutations: BTreeSet::new(),
+            seek: None,
         }
     }
 }
@@ -308,6 +321,23 @@ impl Model {
         if !self.filtering() {
             self.matches.clear();
         }
+    }
+
+    /// Has the listings tell that a file is there.
+    #[cfg(test)]
+    pub(crate) fn list_file(&mut self, path: &str) {
+        for at in folders_to(parent(path)) {
+            self.listings.insert(at.into(), Listing::Loaded(vec![]));
+        }
+        let file = Entry {
+            name: path.rsplit('/').next().unwrap_or_default().into(),
+            path: path.into(),
+            kind: Kind::File,
+            size: 0,
+            modified_at: String::new(),
+        };
+        let listing = Listing::Loaded(vec![file]);
+        self.listings.insert(parent(path).into(), listing);
     }
 
     pub(crate) fn clear_search(&mut self) {
@@ -598,6 +628,12 @@ impl State {
         self.explorer_open_in(&self.selected_workspace)
     }
 
+    /// Whether the Explorer is on screen. The focus mode hides it beside the workspace, but it
+    /// stays open.
+    pub(crate) fn explorer_visible(&self) -> bool {
+        self.explorer_open() && (self.narrow_window.get() == Some(true) || !self.focus_mode())
+    }
+
     /// Upstream `isExplorerSidebarOpen`.
     pub(crate) fn explorer_open_in(&self, workspace: &str) -> bool {
         if self.narrow_window.get() == Some(true) {
@@ -634,8 +670,8 @@ impl State {
 
     /// Goes back to the workspace from an Explorer that covers it, as opening one does.
     pub(crate) fn uncover_workspace(&mut self) {
-        if self.narrow_window.get() == Some(true) && self.explorer_over {
-            self.explorer_over = false;
+        // Also in a wide window, which may be narrow later.
+        if std::mem::take(&mut self.explorer_over) && self.narrow_window.get() == Some(true) {
             self.explorer_toggled(&self.selected_workspace.clone());
         }
     }
@@ -665,11 +701,16 @@ impl State {
         self.notify_plugin_workspace();
     }
 
-    /// Whether a pane beside the explorer has the pull request; it is never in both.
+    /// Whether a pane beside the explorer has a tab of the pull request.
     pub(crate) fn pull_request_in_main(&self) -> bool {
         let shows = |slot: &WorkspaceTabSlot| slot.content() == Some(&WorkspaceTab::PullRequest);
         self.selected_workspace_layout()
             .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.iter().any(shows)))
+    }
+
+    pub(crate) fn main_pane_has(&self, slot: &WorkspaceTabSlot) -> bool {
+        self.selected_workspace_layout()
+            .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(slot)))
     }
 
     /// Shows the pull request where the user wants it, or where it already is (upstream
@@ -829,26 +870,65 @@ impl State {
 
     /// Shows a file or folder of the workspace in the Files panel.
     pub(crate) fn reveal_explorer_entry(&mut self, path: &str, directory: bool) {
-        let folder = if directory { path } else { parent(path) };
-        // The entry may be newer than the listings on its way.
         let workspace = self.selected_workspace.clone();
-        let mut at = folder;
-        loop {
-            let listing = self.explorer_model_mut().listings.get(at);
-            if matches!(listing, Some(Listing::Loaded(_))) {
-                self.list_explorer(&workspace, at);
-            }
-            if at == ROOT {
-                break;
-            }
-            at = parent(at);
+        if directory {
+            self.list_explorer_again(&workspace, path);
+            self.reveal_explorer_folder(path);
+            let m = self.explorer_model_mut();
+            m.reveal = Some(path.into());
+            m.show_hidden |= is_hidden(path);
+            return;
         }
-        self.reveal_explorer_folder(folder);
-        let m = self.explorer_model_mut();
-        m.selected = Some(path.into());
-        m.reveal = Some(path.into());
-        // A hidden entry has no row otherwise.
-        m.show_hidden |= path != ROOT && path.split('/').any(|part| part.starts_with('.'));
+        self.page = Page::Workspace;
+        self.set_explorer_open(true);
+        self.select_explorer_tab(ExplorerTab::Files);
+        self.seek_explorer_entry(&workspace, path);
+    }
+
+    /// Has the Files panel of a workspace show a file, if the file is there (upstream
+    /// `revealWorkspaceExplorerEntry`).
+    pub(crate) fn seek_explorer_entry(&mut self, workspace: &str, path: &str) {
+        let m = self.explorers.entry(workspace.to_owned()).or_default();
+        m.show_hidden |= is_hidden(path);
+        m.seek = Some(path.into());
+        self.list_explorer_again(workspace, parent(path));
+        self.settle_explorer_seek(workspace);
+    }
+
+    /// Reads the listings on the way to a folder, also those that are there: an entry may be newer
+    /// than them.
+    fn list_explorer_again(&mut self, workspace: &str, folder: &str) {
+        for at in folders_to(folder) {
+            self.list_explorer(workspace, at);
+        }
+    }
+
+    /// Shows the entry that is sought once every folder on the way to it has been read.
+    fn settle_explorer_seek(&mut self, workspace: &str) {
+        let Some(m) = self.explorers.get_mut(workspace) else {
+            return;
+        };
+        let Some(path) = m.seek.take() else {
+            return;
+        };
+        let folder = parent(&path);
+        if folders_to(folder).any(|at| m.requests.contains_key(at)) {
+            m.seek = Some(path);
+            return;
+        }
+        let loaded = |at| matches!(m.listings.get(at), Some(Listing::Loaded(_)));
+        if !folders_to(folder).all(loaded) {
+            return;
+        }
+        let there = matches!(m.listings.get(folder), Some(Listing::Loaded(entries))
+            if entries.iter().any(|entry| entry.path == path));
+        let folders = folders_to(folder).filter(|at| *at != ROOT);
+        m.expanded.extend(folders.map(str::to_owned));
+        if there {
+            m.clear_search();
+            m.selected = Some(path.clone());
+            m.reveal = Some(path);
+        }
     }
 
     fn reveal_explorer_directory(&mut self, mut path: &str) {
@@ -1052,7 +1132,7 @@ impl State {
         self.sync_commits();
         let needed = self.page == Page::Workspace
             && self.is_connected()
-            && ((self.explorer_open() && self.explorer_tab() == ExplorerTab::Changes)
+            && ((self.explorer_visible() && self.explorer_tab() == ExplorerTab::Changes)
                 || self.viewed_panes().any(|(pane, _)| {
                     let selected = pane.selected.as_ref();
                     let shown = selected.and_then(WorkspaceTabSlot::content);
@@ -1532,6 +1612,7 @@ impl State {
             if m.changes_request.take().is_some() {
                 m.changes = Some(Err(message.into()));
             }
+            m.seek = None;
             for path in std::mem::take(&mut m.requests).into_keys() {
                 m.listings.insert(path, Listing::Failed(message.into()));
             }
@@ -1634,6 +1715,7 @@ impl State {
                     _ => return,
                 },
             );
+            self.settle_explorer_seek(id);
             return;
         }
         if !m.mutations.remove(&generation) {

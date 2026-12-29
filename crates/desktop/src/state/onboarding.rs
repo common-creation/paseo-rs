@@ -61,10 +61,14 @@ struct Adding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Work {
+    /// The user is asked first.
+    Asked,
     Waiting,
     Sent,
     Done,
     Failed,
+    /// The user would rather not.
+    Declined,
 }
 
 struct Applying {
@@ -222,7 +226,7 @@ impl State {
     fn move_onboarding(&mut self, step: Onboarding) {
         self.onboarding = step;
         self.onboarding_setup.visit += 1;
-        self.onboarding_setup.confirm_uninstall = false;
+        self.answer_uninstall(false);
         self.onboarding_setup.shows_pairing = false;
         self.remote_settings.devices.confirm = None;
         self.remote_settings.devices.relay_consent = false;
@@ -352,19 +356,15 @@ impl State {
     }
 
     /// Brings the host in line with the switches. Removing skills deletes whole folders, so that
-    /// asks first.
-    pub(crate) fn apply_orchestration(&mut self, compact: bool, confirmed: bool) {
+    /// asks first. The rest does not wait for the answer.
+    pub(crate) fn apply_orchestration(&mut self, compact: bool) {
         if self.onboarding_setup.is_applying() {
             return;
         }
         let removes = self.offers_skills()
             && !self.setup_installs_skills()
             && self.remote_settings.skills.installed() != Some(false);
-        if removes && !confirmed {
-            self.onboarding_setup.confirm_uninstall = true;
-            return;
-        }
-        self.onboarding_setup.confirm_uninstall = false;
+        self.onboarding_setup.confirm_uninstall = removes;
         self.onboarding_setup.errors.clear();
         let cli = self.onboarding_setup.cli;
         let cli = !self.cli_install.available()
@@ -372,11 +372,25 @@ impl State {
             || crate::cli_install::set(self, cli);
         self.onboarding_setup.applying = Some(Applying {
             tools: Work::Waiting,
-            skills: Work::Waiting,
+            skills: if removes { Work::Asked } else { Work::Waiting },
             cli,
             visit: self.onboarding_setup.visit,
             compact,
         });
+    }
+
+    /// Whether the user has the skills removed, once that was asked.
+    pub(crate) fn answer_uninstall(&mut self, confirmed: bool) {
+        self.onboarding_setup.confirm_uninstall = false;
+        if let Some(applying) = &mut self.onboarding_setup.applying
+            && applying.skills == Work::Asked
+        {
+            applying.skills = if confirmed {
+                Work::Waiting
+            } else {
+                Work::Declined
+            };
+        }
     }
 
     /// Notes how what setup asked about the skills ended. False when it asked nothing.
@@ -547,7 +561,7 @@ impl State {
             applying.skills = Work::Failed;
         }
         let after = (applying.tools, applying.skills);
-        let open = |work| matches!(work, Work::Waiting | Work::Sent);
+        let open = |work| matches!(work, Work::Asked | Work::Waiting | Work::Sent);
         if open(after.0) || open(after.1) {
             self.onboarding_setup.applying = Some(applying);
             return before != after;

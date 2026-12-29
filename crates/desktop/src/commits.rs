@@ -204,7 +204,7 @@ impl State {
         let mut shown_by = Vec::new();
         if active {
             if self.commits_open()
-                && self.explorer_open()
+                && self.explorer_visible()
                 && self.explorer_tab() == ExplorerTab::Changes
             {
                 shown_by.push(None);

@@ -1724,7 +1724,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "commit-diff" | "browser"),
+            !plugin_tab
+                && !setup_tab
+                && !file_tab
+                && !matches!(name, "working-diff" | "commit-diff" | "browser"),
             "{name} renders the timeline only on agent tabs"
         );
         assert_eq!(rt.find("file-panel").is_some(), file_tab);
@@ -5678,6 +5681,8 @@ fn a_reply_link_has_a_menu_that_opens_it_to_the_side() {
     assert_eq!(side.slots, [slot]);
 
     // The Files panel shows where the file is.
+    let model = rt.state.explorer_model_mut();
+    model.list_file("src/query/filter.rs");
     pick_link_action(&mut rt, code, "link-menu-reveal");
     assert!(rt.state.explorer_open());
     let model = rt.state.explorer_model().unwrap();

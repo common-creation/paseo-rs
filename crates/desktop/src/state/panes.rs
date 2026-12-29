@@ -686,11 +686,11 @@ impl State {
 
     /// The pane at the workspace's right edge where supporting views open, made when there is
     /// none (upstream `ensureSidePane`). A new one is empty: the caller gives it a tab.
-    pub(super) fn ensure_side_pane(&mut self) -> Option<u64> {
+    pub(crate) fn ensure_side_pane(&mut self) -> Option<u64> {
         self.ensure_side_pane_of(&self.selected_workspace.clone())
     }
 
-    pub(super) fn ensure_side_pane_of(&mut self, workspace: &str) -> Option<u64> {
+    pub(crate) fn ensure_side_pane_of(&mut self, workspace: &str) -> Option<u64> {
         let layout = self.workspace_tabs.entry(workspace.to_owned()).or_default();
         if let Some(id) = layout.side_pane_id {
             return Some(id);

@@ -1,6 +1,6 @@
 use super::settings::skills::{self, Confirm, skills_row};
 use super::settings::{
-    card, confirm_tailscale, connect_phone, consent_dialog, message_row, setting_row, switch,
+    card, confirm_tailscale, connect_phone, message_row, pair_dialog, setting_row, switch,
 };
 use super::{ScrollBarExt, action_button, icon_button};
 use crate::i18n::{tr, trf};
@@ -51,7 +51,7 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
                 lang,
                 "フル機能のネイティブモバイルアプリで、スマートフォンからどの Paseo コンピューターでも操作できます",
             ),
-            phone(state, t, kit),
+            phone(state, t),
         ),
     };
     let short = state.onboarding_setup.is_short(compact);
@@ -166,8 +166,8 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
     if state.onboarding_setup.confirm_uninstall {
         Confirm::uninstall("onboarding-skills-uninstall", lang).build(
             lang,
-            move |state, _| state.apply_orchestration(short, true),
-            |state| state.onboarding_setup.confirm_uninstall = false,
+            |state, _| state.answer_uninstall(true),
+            |state| state.answer_uninstall(false),
             t,
             kit,
             layer,
@@ -177,8 +177,8 @@ pub(super) fn overlay(state: &State, compact: bool, t: &Theme, kit: &Kit, layer:
     if let Some(enabled) = devices.confirm.filter(|_| step == Phone) {
         confirm_tailscale(state, enabled, t, kit, layer);
     }
-    if devices.relay_consent && step == Phone {
-        consent_dialog(state, t, kit, layer);
+    if state.onboarding_setup.shows_pairing && step == Phone {
+        pair_dialog(state, t, kit, layer);
     }
 }
 
@@ -297,7 +297,7 @@ fn primary(state: &State, compact: bool) -> (String, bool, Press) {
         },
     );
     if step == Onboarding::Orchestration {
-        let apply = move |state: &mut State, _: &mut Tx| state.apply_orchestration(compact, false);
+        let apply = move |state: &mut State, _: &mut Tx| state.apply_orchestration(compact);
         return (label.into(), !setup.is_applying(), Box::new(apply));
     }
     let advance = move |state: &mut State, _: &mut Tx| state.leave_onboarding_step(compact);
@@ -352,7 +352,7 @@ fn orchestration(state: &State, t: &Theme) -> El {
 }
 
 /// Get the app, then connect it the same ways the host's Devices settings offer.
-fn phone(state: &State, t: &Theme, kit: &Kit) -> El {
+fn phone(state: &State, t: &Theme) -> El {
     let store = |key: &'static str, label: &'static str, url: &'static str| {
         action_button(
             key,
@@ -378,7 +378,7 @@ fn phone(state: &State, t: &Theme, kit: &Kit) -> El {
                     PLAY_STORE_URL,
                 )),
         )
-        .child(connect_phone(state, t, kit))
+        .child(connect_phone(state, t))
 }
 
 fn entry(label: &str, detail: &str, t: &Theme) -> El {
@@ -605,12 +605,17 @@ mod tests {
         rt.update(|state, _| state.enter_onboarding_step(Phone));
         rt.frame(0.0);
         assert!(rt.find("onboarding-app-store").is_some());
-        assert!(rt.find("devices-relay").is_some());
         // The pairing link works like a password: it waits to be asked for.
-        rt.click("onboarding-pair");
+        assert!(rt.find("devices-relay").is_none() && rt.find("devices-pair").is_none());
+        rt.click("devices-relay-pair");
         assert!(rt.state.onboarding_setup.shows_pairing);
         rt.frame(0.1);
-        assert!(rt.find("onboarding-pair").is_none());
+        assert!(rt.find("devices-pair").is_some());
+        // It is put away again without leaving the step.
+        rt.key(rune::Key::Escape.into());
+        rt.frame(0.1);
+        assert!(!rt.state.onboarding_setup.shows_pairing);
+        assert_eq!(rt.state.onboarding, Phone);
         rt.click("onboarding-next");
         assert_eq!(rt.state.onboarding, Hidden);
         rt.click("settings-setup-show");
@@ -800,8 +805,13 @@ mod tests {
         rt.click("onboarding-tools");
         rt.click("onboarding-skills");
         rt.click("onboarding-next");
+        assert!(rt.state.onboarding_setup.is_applying());
         rt.click("onboarding-skills-uninstall-cancel");
+        rt.update(|state, tx| _ = state.poll_onboarding(tx));
+        // The skills stay, and so does the step.
         assert!(!rt.state.onboarding_setup.is_applying());
+        assert_eq!(rt.state.onboarding, Orchestration);
+        assert!(rt.find("onboarding-orchestration-error-0").is_none());
         rt.click("onboarding-next");
         rt.click("onboarding-skills-uninstall-confirm");
         rt.update(|state, tx| _ = state.poll_onboarding(tx));
@@ -877,7 +887,7 @@ mod tests {
     fn waiting_changes_never_reach_another_host() {
         let (mut state, received) = live(&["skillManagement"]);
         state.enter_onboarding_step(Orchestration);
-        state.apply_orchestration(false, false);
+        state.apply_orchestration(false);
         state.complete_onboarding();
         state.select_settings_host(Some("studio".into()));
         state.remote_settings.busy = false;

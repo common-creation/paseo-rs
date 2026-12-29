@@ -158,7 +158,7 @@ pub(super) fn main_pane(
             content
         }
     };
-    if show_tabs && state.explorer_open() {
+    if show_tabs && state.explorer_visible() {
         let available = (!overlay).then(|| {
             let sidebar = if state.sidebar_visible_at(chrome.window_width) {
                 state.visible_sidebar_width()
@@ -577,11 +577,15 @@ pub(super) fn pane_drop_target(state: &State, content: El, id: u64, t: &Theme) -
         }
         body.push_child(mark);
     }
-    let at = move |p: PointerEvent| {
-        if id == EXPLORER_PANE {
-            return DropAt::Pane;
+    // The middle of the tab counts, which can be outside while the pointer is not.
+    let at = move |p: PointerEvent, [x, y]: [f32; 2]| {
+        if !(0. ..=p.w).contains(&x) || !(0. ..=p.h).contains(&y) {
+            return None;
         }
-        drop_side(p.w, p.h, p.x, p.y).map_or(DropAt::Pane, DropAt::Side)
+        if id == EXPLORER_PANE {
+            return Some(DropAt::Pane);
+        }
+        Some(drop_side(p.w, p.h, x, y).map_or(DropAt::Pane, DropAt::Side))
     };
     tab_target(body, id, at)
 }
@@ -604,7 +608,16 @@ fn drop_side(w: f32, h: f32, x: f32, y: f32) -> Option<PaneDirection> {
         .map(|(side, ..)| *side)
 }
 
-fn tab_target(target: El, id: u64, at: impl Fn(PointerEvent) -> DropAt + Clone + 'static) -> El {
+/// `at` gets the pointer and the middle of the tab, and tells where that would drop, if anywhere.
+fn tab_target(
+    target: El,
+    id: u64,
+    at: impl Fn(PointerEvent, [f32; 2]) -> Option<DropAt> + 'static,
+) -> El {
+    let at = Rc::new(move |s: &State, point: PointerEvent| {
+        let [x, y] = s.tab_grab;
+        at(point, [point.x + x, point.y + y])
+    });
     let drop = at.clone();
     target
         .accepts_payload(move |s: &State, payload| {
@@ -613,10 +626,13 @@ fn tab_target(target: El, id: u64, at: impl Fn(PointerEvent) -> DropAt + Clone +
                 .is_some_and(|dragged| s.accepts_tab(dragged, id))
         })
         .on_payload_hover(move |s: &mut State, hover, _| {
-            s.tab_drag = Some(hover.point().map(|point| (id, at(point))));
+            let at = hover.point().and_then(|point| at(s, point));
+            s.tab_drag = Some(at.map(|at| (id, at)));
         })
         .on_payload_drop_as(move |s: &mut State, dragged: &DraggedTab, point, _| {
-            s.drop_tab(dragged, id, drop(point));
+            if let Some(at) = drop(s, point) {
+                s.drop_tab(dragged, id, at);
+            }
         })
 }
 
@@ -657,21 +673,27 @@ pub(super) fn draggable_tab(
     };
     let chip = chip
         .drag_payload(dragged)
-        .on_payload_drag_start(|s: &mut State, _, _| s.tab_drag = Some(None))
+        .on_payload_drag_start(|s: &mut State, _, tx| {
+            s.tab_drag = Some(None);
+            s.tab_grab = tx.active_app_drag().map_or([0.; 2], |drag| {
+                let ([x, y], [w, h]) = (drag.grab_offset(), drag.source_size());
+                [w / 2. - x, h / 2. - y]
+            });
+        })
         .on_payload_drag_end(|s: &mut State, _, _| s.tab_drag = None);
-    tab_target(chip, pane, move |point| {
-        let after = point.x >= point.w / 2.;
-        DropAt::Strip(if after {
+    tab_target(chip, pane, move |point, [x, _]| {
+        let after = x >= point.w / 2.;
+        Some(DropAt::Strip(if after {
             next.clone()
         } else {
             Some(tab.clone())
-        })
+        }))
     })
 }
 
 /// Lets tabs drop on what is left of a strip, after the last one.
 pub(super) fn strip_end_target(rail: El, pane: u64) -> El {
-    tab_target(rail, pane, |_| DropAt::Strip(None))
+    tab_target(rail, pane, |_, _| Some(DropAt::Strip(None)))
 }
 
 const DIVIDER: f32 = 5.0;

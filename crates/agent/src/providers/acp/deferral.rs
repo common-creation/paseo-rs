@@ -195,7 +195,11 @@ pub(super) fn steer(state: &mut AcpSharedState, content: Vec<Value>) -> bool {
 /// How long the turn stays open if nothing happens. `None` while something runs.
 fn patience(state: &AcpSharedState, flavor: AcpFlavor) -> Option<Duration> {
     let deferral = &state.turn.as_ref()?.deferral;
-    if deferral.prompts > 0 || !state.pending_permissions.is_empty() || open_tools(state, flavor) {
+    if deferral.prompts > 0
+        || !state.pending_permissions.is_empty()
+        || !state.compactions.is_empty()
+        || open_tools(state, flavor)
+    {
         return None;
     }
     Some(match deferral.reply {

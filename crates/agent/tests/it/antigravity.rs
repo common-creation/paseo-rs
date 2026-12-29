@@ -116,6 +116,13 @@ for line in sys.stdin:
         elif text == "ask":
             send(answer)
             ask(900)
+        elif text == "compact":
+            send(answer)
+            send(update("compaction_update", compactionId="c", status="in_progress"))
+            finish()
+            rest(0.8)
+            send(say("compacted"), update("compaction_update", compactionId="c", status="completed"),
+                 update("usage_update", used=1, size=2))
     elif method == "session/prompt":
         steps = {"steps": [{"title": "Build", "status": "done"}]}
         send(
@@ -420,6 +427,40 @@ async fn a_turn_goes_on_while_a_job_runs_in_the_background() {
         }
     }
     assert_eq!(seen, ["running", "completed"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_goes_on_while_the_context_is_compacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = waiting(dir.path()).await;
+    session.steer("compact".into()).await.unwrap();
+    let mut rows = Vec::new();
+    loop {
+        match next(&mut session).await {
+            AgentStreamEvent::Timeline { item, .. } => {
+                let row = json!(item);
+                let kind = row["type"].as_str().unwrap().to_owned();
+                match kind.as_str() {
+                    "assistant_message" => rows.push(row["text"].as_str().unwrap().to_owned()),
+                    "compaction" => {
+                        rows.push(format!("{kind} {}", row["status"].as_str().unwrap()))
+                    }
+                    _ => {}
+                }
+            }
+            AgentStreamEvent::TurnCompleted { .. } => break,
+            AgentStreamEvent::TurnFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    let expected = [
+        "compaction loading",
+        "done",
+        "compacted",
+        "compaction completed",
+    ];
+    assert_eq!(rows, expected);
     session.close().await.unwrap();
 }
 

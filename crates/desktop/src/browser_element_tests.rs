@@ -372,3 +372,23 @@ fn the_page_script_reports_the_clicked_element() {
         Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
     }
 }
+
+#[test]
+fn an_element_attached_twice_is_dropped_at_once() {
+    let (mut state, id, _fake) = with_page();
+    for comment in ["", "", "Another one"] {
+        state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
+        let pick = token(&state, &id);
+        report(&mut state, &id, save_button(), &pick);
+        let Some(ElementPick::Annotating(annotation)) =
+            &mut state.browsers.get_mut(&id).unwrap().element
+        else {
+            panic!("a comment is asked for");
+        };
+        annotation.comment = rune::TextEdit::new(comment);
+        state.attach_browser_element(&id);
+    }
+    let first = state.compose.browser_elements[0].1.id;
+    crate::composer::remove_attachment(&mut state, first);
+    assert_eq!(state.compose.browser_elements.len(), 1);
+}

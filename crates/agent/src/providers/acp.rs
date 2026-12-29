@@ -1,7 +1,7 @@
 //! Agent Client Protocol (ACP) backend for Copilot, Antigravity, Generic ACP,
 //! Mistral Vibe, and opt-in bundled ACP providers (fx, goose, hermes, hoplite).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,10 +22,10 @@ use crate::session::ClaudeProcessState;
 use crate::translator::ObservedUsageWindow;
 
 use super::common::{
-    assistant_message, default_provider_capabilities, drain_into_buffer, extract_prompt_parts,
-    json_to_map, map_tool_detail, mode_changed, new_id, parse_mcp_tool_name, permission_event,
-    permission_is_allow, reasoning_item, timeline_event, todo_item, tool_call_item, turn_canceled,
-    turn_completed, turn_failed, turn_started, with_mcp,
+    assistant_message, compaction_item, default_provider_capabilities, drain_into_buffer,
+    extract_prompt_parts, json_to_map, map_tool_detail, mode_changed, new_id, parse_mcp_tool_name,
+    permission_event, permission_is_allow, reasoning_item, timeline_event, todo_item,
+    tool_call_item, turn_canceled, turn_completed, turn_failed, turn_started, with_mcp,
 };
 use super::manifest::{
     ANTIGRAVITY_MODES, AUTO_ACCEPT, COPILOT_AGENT_MODE_ID, COPILOT_ALLOW_ALL_MODE_ID,
@@ -120,6 +120,8 @@ struct AcpSharedState {
     tool_calls: HashMap<String, Value>,
     /// The calls with a row that still runs.
     open_tools: HashSet<String>,
+    /// The compactions of the context that still go on.
+    compactions: BTreeSet<String>,
     /// The MCP tools behind those calls. Later updates often leave out the name that told.
     mcp_calls: HashMap<String, McpToolIdentity>,
     mcp_servers: Vec<String>,
@@ -293,6 +295,7 @@ impl AcpAgentSession {
             message_id: None,
             tool_calls: HashMap::new(),
             open_tools: HashSet::new(),
+            compactions: BTreeSet::new(),
             mcp_calls: HashMap::new(),
             mcp_servers: spec.mcp_servers.keys().cloned().collect(),
             // Vibe has a mode for it, and agents from before that may still have the option.
@@ -1655,6 +1658,7 @@ fn is_conversation_update(params: &Value) -> bool {
                 | "tool_call"
                 | "tool_call_update"
                 | "plan"
+                | "compaction_update"
         )
     )
 }
@@ -1756,6 +1760,18 @@ fn handle_session_update(
         "usage_update" => {
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             deferral::reported_usage(&mut st, flavor);
+        }
+        "compaction_update" => {
+            let runs = update["status"] != "completed";
+            let _ = tx.send(timeline_event(provider, compaction_item(runs, None)));
+            let id = update["compactionId"].as_str().unwrap_or_default();
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if runs {
+                st.compactions.insert(id.to_owned());
+            } else {
+                st.compactions.remove(id);
+            }
+            deferral::changed(&st);
         }
         "plan" => {
             let _ = tx.send(timeline_event(provider, plan_item(update)));
@@ -1882,7 +1898,7 @@ fn ask_form(
     None
 }
 
-/// Ends the rows of the tools that still run at the end of a turn.
+/// Ends the rows of the tools and compactions that still run at the end of a turn.
 fn end_tools(
     state: &mut AcpSharedState,
     flavor: AcpFlavor,
@@ -1903,7 +1919,9 @@ fn end_tools(
         }
         Some(item)
     });
-    rows.collect()
+    let compactions = std::mem::take(&mut state.compactions);
+    rows.chain(compactions.iter().map(|_| compaction_item(false, None)))
+        .collect()
 }
 
 fn is_cancelling(state: &AcpSharedState) -> bool {

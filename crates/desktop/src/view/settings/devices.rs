@@ -52,7 +52,7 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                 t,
             ))
         }))
-        .child(ways_section(state, t))
+        .child(ways_section(state, false, t))
         .child(
             section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(card(
                 "devices-pair-card",
@@ -68,45 +68,57 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
 }
 
 /// The ways to connect a phone to this host, for the last step of setup.
-pub(in crate::view) fn connect_phone(state: &State, t: &Theme, kit: &Kit) -> El {
-    let lang = state.settings.lang();
-    let password = state.remote_settings.password_editor.open;
-    if let Some(configured) = state
-        .remote_settings
-        .password_configured
-        .filter(|_| password)
-    {
-        // Setting one takes the place of the link until it is done.
-        let rows = password_rows(state, configured, false, t, kit);
-        return section("devices-access", tr(lang, "アクセス"), t).child(card(
-            "devices-access-card",
-            rows,
-            t,
-        ));
-    }
-    let pair = if state.onboarding_setup.shows_pairing {
-        pairing(state, true, t)
-    } else {
-        let label = tr(lang, "QRコードを表示");
-        let show = action_button(
-            "onboarding-pair",
-            label,
-            label,
-            true,
-            t.surface3,
-            t.foreground,
-            |state: &mut State, _| state.onboarding_setup.shows_pairing = true,
-        );
-        setting_row(label, None, Some(show), t)
-    };
-    let pair = card("devices-pair-card", vec![pair], t);
-    col()
-        .w_full()
-        .child(ways_section(state, t))
-        .child(section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(pair))
+pub(in crate::view) fn connect_phone(state: &State, t: &Theme) -> El {
+    ways_section(state, true, t)
 }
 
-pub(super) fn ways_section(state: &State, t: &Theme) -> El {
+/// Pairs a device over the relay in setup (upstream `PairDeviceModal`).
+pub(in crate::view) fn pair_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let settings = &state.remote_settings;
+    let password = settings
+        .password_configured
+        .filter(|_| settings.password_editor.open);
+    // Setting one takes the place of the link until it is done.
+    let (title, content) = match password {
+        Some(configured) => (
+            "パスワードを設定",
+            col()
+                .w_full()
+                .children(password_rows(state, configured, false, t, kit)),
+        ),
+        None => ("デバイスをペアリング", pairing(state, true, t)),
+    };
+    Dialog::new("devices-pair-dialog", tr(lang, title))
+        .open(true)
+        .width(480.0)
+        .fit()
+        .child(col().key("devices-pair").w_full().child(content))
+        .on_close(|state: &mut State| {
+            state.onboarding_setup.shows_pairing = false;
+            state.remote_settings.password_editor = Default::default();
+        })
+        .build(kit, layer);
+}
+
+/// Setup leaves the relay as it is, and pairs through it (upstream `WaysToConnect`).
+fn relay_row(lang: Lang, t: &Theme) -> El {
+    let label = tr(lang, "リレー");
+    let hint = tr(
+        lang,
+        "設定不要、エンドツーエンド暗号化、QR コードをスキャン",
+    );
+    let more = icon(&crate::icons::CHEVRON_RIGHT, 16.0).color(t.foreground_muted);
+    setting_row(label, Some(hint.into()), Some(more), t)
+        .key("devices-relay-pair")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .hover_fill(t.surface_hover)
+        .on_press(|state: &mut State| state.onboarding_setup.shows_pairing = true)
+}
+
+pub(super) fn ways_section(state: &State, in_setup: bool, t: &Theme) -> El {
     let lang = state.settings.lang();
     let link = docs_link(
         "devices-ways-docs",
@@ -115,7 +127,8 @@ pub(super) fn ways_section(state: &State, t: &Theme) -> El {
         "https://paseo.sh/docs/connectivity",
         t,
     );
-    linked_section("devices-ways", tr(lang, "接続方法"), link, t).child(ways_to_connect(state, t))
+    let ways = ways_to_connect(state, in_setup, t);
+    linked_section("devices-ways", tr(lang, "接続方法"), link, t).child(ways)
 }
 
 pub(super) fn local_credential(state: &State) -> bool {
@@ -380,7 +393,7 @@ fn tailscale_hint(status: &TailscaleStatus, lang: Lang) -> String {
     }
 }
 
-pub(super) fn ways_to_connect(state: &State, t: &Theme) -> El {
+fn ways_to_connect(state: &State, in_setup: bool, t: &Theme) -> El {
     let lang = state.settings.lang();
     let settings = &state.remote_settings;
     let devices = &settings.devices;
@@ -438,6 +451,10 @@ pub(super) fn ways_to_connect(state: &State, t: &Theme) -> El {
                 true,
             ));
         }
+    }
+    if in_setup {
+        rows.insert(0, relay_row(lang, t));
+        return card("devices-ways-card", rows, t);
     }
     let relay = state.host_config_bool("/relay/enabled");
     let label = tr(lang, "リレー");
@@ -744,7 +761,7 @@ fn consent_text(state: &State, t: &Theme) -> El {
 }
 
 /// Asks the same when the switch turns the relay on.
-pub(in crate::view) fn consent_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+fn consent_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = state.settings.lang();
     let dismiss = |state: &mut State| state.remote_settings.devices.relay_consent = false;
     let actions = row()

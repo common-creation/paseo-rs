@@ -814,6 +814,16 @@ impl State {
         if !places.main {
             return rejected(format!("Panel \"{panel_id}\" does not allow a main pane"));
         }
+        // A narrow window shows one pane.
+        let split =
+            matches!(placement, LayoutPlacement::Split { pane_id, .. } if pane_id != EXPLORER);
+        let beside = matches!(
+            placement,
+            LayoutPlacement::Beside | LayoutPlacement::Pane { .. }
+        );
+        if (split || beside) && self.narrow_window.get() == Some(true) {
+            return Ok(Destination::Focused);
+        }
         let pane = |id: &str| {
             let layout = self.workspace_tabs.get(workspace);
             id.parse::<u64>()
@@ -1022,10 +1032,12 @@ impl State {
         if pane != EXPLORER_PANE {
             self.remember_parent_tab(workspace, parent);
         }
-        if let Some(path) = reveal
-            && shown
-        {
-            self.reveal_explorer_entry(&path, false);
+        if let Some(path) = reveal {
+            if shown {
+                self.reveal_explorer_entry(&path, false);
+            } else {
+                self.seek_explorer_entry(workspace, &path);
+            }
         }
         Ok(tab_id(&tab))
     }
@@ -1158,6 +1170,11 @@ impl State {
         let places = locations.map_or_else(|| self.tab_places(&tab), Places::named);
         let (panel_id, _) = describe(self, workspace, &tab);
         let to = self.layout_destination(workspace, &panel_id, places, placement)?;
+        // There, every pane beside the Explorer is the focused one.
+        let narrow = self.narrow_window.get() == Some(true);
+        if narrow && matches!(to, Destination::Focused) && source != EXPLORER_PANE {
+            return Ok(());
+        }
         let pane = self.layout_pane(workspace, &to)?;
         let target = match to {
             Destination::Split(target, ..) => target,

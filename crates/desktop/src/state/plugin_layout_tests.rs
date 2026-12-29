@@ -306,6 +306,7 @@ fn a_tab_of_the_explorer_shows_it() {
     let done = open(&mut s, WS, "paseo/changes", json!({}), background).unwrap();
     assert_eq!(done.unwrap().pane_id, "explorer");
     assert!(!s.explorer_open());
+    s.explorer_model_mut().list_file("src/main.rs");
     let reveal = json!({ "reveal": "src\\main.rs" });
     open(&mut s, WS, "paseo/files", reveal, json!({})).unwrap();
     assert!(s.explorer_open());
@@ -739,4 +740,96 @@ fn a_closed_tab_does_not_come_back_while_another_one_shows_the_same() {
     }
     assert!(crate::closed_tabs::reopen(&mut s));
     assert_eq!(s.shown_file(), Some(("src/main.rs", None)));
+}
+
+#[test]
+fn a_narrow_window_is_not_split() {
+    let mut s = State::default();
+    s.narrow_window.set(Some(true));
+    let split = json!({ "type": "split", "paneId": "0", "side": "left" });
+    for (path, placement) in [("a.rs", json!({ "type": "beside" })), ("b.rs", split)] {
+        let file = json!({ "path": path });
+        let placement = json!({ "placement": placement });
+        open(&mut s, WS, "paseo/file", file, placement).unwrap();
+        assert_eq!(read(&s, WS).panes.len(), 1);
+    }
+    let id = read(&s, WS).focused_tab_id.unwrap();
+    let side = json!({ "type": "beside" });
+    arrange(
+        &mut s,
+        WS,
+        json!({ "type": "move", "tabId": id, "placement": side }),
+    )
+    .unwrap();
+    assert_eq!(read(&s, WS).panes.len(), 1);
+}
+
+#[test]
+fn a_file_is_shown_in_a_workspace_that_is_visited_later() {
+    use crate::bridge::{BridgeCommand, ExplorerReply};
+    use crate::explorer::Listing;
+
+    for there in [true, false] {
+        let (sender, received) = std::sync::mpsc::channel();
+        let mut s = State {
+            live_mode: true,
+            bridge_commands: Some(sender),
+            ..State::default()
+        };
+        let model = s.explorers.entry(HIDDEN.into()).or_default();
+        model.search = rune::TextEdit::new("lib");
+        model.selected = Some("Cargo.toml".into());
+        let reveal = json!({ "reveal": "src/deep/main.rs" });
+        open(&mut s, HIDDEN, "paseo/files", reveal, json!({})).unwrap();
+        assert_eq!(s.selected_workspace, WS);
+        assert!(
+            s.explorer_model()
+                .is_none_or(|model| model.selected.is_none())
+        );
+        let asked: Vec<_> = received
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::ExplorerList {
+                    path, generation, ..
+                } => Some((path, generation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        for (path, generation) in asked {
+            // Nothing changes until the file is known to be there.
+            let model = &s.explorers[HIDDEN];
+            assert_eq!(model.selected.as_deref(), Some("Cargo.toml"));
+            assert_eq!(model.search.text, "lib");
+            let file = crate::explorer::Entry {
+                name: "main.rs".into(),
+                path: "src/deep/main.rs".into(),
+                kind: crate::explorer::Kind::File,
+                size: 0,
+                modified_at: String::new(),
+            };
+            let entries = (there && path == "src/deep").then_some(file);
+            let listed = ExplorerReply::Listed(entries.into_iter().collect());
+            s.apply_explorer(HIDDEN, &path, generation, Ok(listed));
+        }
+        select_workspace(&mut s, HIDDEN);
+        let model = s.explorer_model().unwrap();
+        assert!(matches!(
+            model.listings.get("src/deep"),
+            Some(Listing::Loaded(_))
+        ));
+        assert!(
+            ["src", "src/deep"]
+                .iter()
+                .all(|at| model.expanded.contains(*at))
+        );
+        let (selected, search) = if there {
+            ("src/deep/main.rs", "")
+        } else {
+            ("Cargo.toml", "lib")
+        };
+        assert_eq!(model.selected.as_deref(), Some(selected));
+        assert_eq!(model.reveal.is_some(), there);
+        assert_eq!(model.search.text, search);
+    }
 }

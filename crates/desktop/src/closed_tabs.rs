@@ -33,6 +33,8 @@ enum Kept {
     Nothing,
     /// The lines that a link opened the file at.
     Lines((u64, u64)),
+    /// The changes listed the commits.
+    Commits,
     /// Closing the tab archived its agent.
     Agent(Box<AgentSession>),
     /// The tab read an agent that was archived before.
@@ -229,6 +231,9 @@ pub(crate) fn remember(
                         Kept::Archived(Box::new(tab.session.clone()), tab.workspace_id.clone())
                     })
                 }
+                ClosedTab::Explorer(ExplorerTab::Changes) => {
+                    state.commits_open().then_some(Kept::Commits)
+                }
                 ClosedTab::Main(Slot::Other(tab)) => tab
                     .file_id()
                     .and_then(|file| state.file_tab(&file)?.opened_lines)
@@ -367,6 +372,9 @@ fn restore(state: &mut State, workspace: &str, entry: Entry, next: bool) {
                 ClosedTab::Explorer(tab) => Some(tab),
                 ClosedTab::Main(_) => None,
             });
+            if matches!(entry.kept, Kept::Commits) {
+                state.commits_shown.insert(workspace.to_owned());
+            }
             state.restore_explorer_tab(tab, after.as_ref(), entry.index);
             return;
         }
@@ -379,7 +387,7 @@ fn restore(state: &mut State, workspace: &str, entry: Entry, next: bool) {
             read_archived(state, *session, workspace_id);
         }
         Kept::Lines(opened) => lines = Some(opened),
-        Kept::Nothing => {}
+        Kept::Commits | Kept::Nothing => {}
     }
     if shown {
         state.focus_pane(entry.pane);

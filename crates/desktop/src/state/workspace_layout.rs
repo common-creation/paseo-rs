@@ -1177,6 +1177,8 @@ impl State {
         self.layout.maximized_pane = None;
         self.layout.focus = Some(!self.focus_mode());
         self.layout.dirty = true;
+        // What the Explorer shows is not kept current while that is hidden.
+        self.sync_changes();
     }
 }
 

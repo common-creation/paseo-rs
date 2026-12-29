@@ -457,6 +457,14 @@ impl State {
             ..
         } = *annotation;
         let text = element.formatted(&comment.text);
+        let identity = serde_json::json!([
+            element.url,
+            element.selector,
+            element.tag,
+            element.text,
+            element.outer_html,
+            comment.text.trim(),
+        ]);
         let attachment = ComposerAttachment {
             id: self.compose.next_attachment_id(),
             size: text.len() as u64,
@@ -478,6 +486,7 @@ impl State {
                 }),
                 url: element.url,
                 selector: element.selector,
+                identity: identity.to_string(),
             },
             name: element.tag,
         };

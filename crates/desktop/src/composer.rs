@@ -499,6 +499,8 @@ pub enum AttachmentKind {
         /// Where the page shows its number.
         url: String,
         selector: String,
+        /// The same for each time the element was attached with the same comment.
+        identity: String,
     },
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
@@ -1970,15 +1972,19 @@ impl ComposerStore {
         taken
     }
 
-    /// An element one chat sent or dropped leaves the workspace's others as well.
+    /// An element one chat sent or dropped leaves the others as well, however often it was
+    /// attached (upstream `removeWorkspaceAttachmentsMatching`).
     fn drop_browser_element(&mut self, attachment: &ComposerAttachment) {
-        if !matches!(attachment.kind, AttachmentKind::BrowserElement { .. }) {
+        let AttachmentKind::BrowserElement { identity, .. } = &attachment.kind else {
             return;
-        }
-        self.browser_elements
-            .retain(|(_, element)| element.id != attachment.id);
+        };
+        let other = |shown: &ComposerAttachment| {
+            !matches!(&shown.kind, AttachmentKind::BrowserElement { identity: of, .. }
+                if of == identity)
+        };
+        self.browser_elements.retain(|(_, element)| other(element));
         self.attachments.retain(|_, attachments| {
-            attachments.retain(|shown| shown.id != attachment.id);
+            attachments.retain(other);
             !attachments.is_empty()
         });
     }

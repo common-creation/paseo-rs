@@ -163,7 +163,7 @@ pub(super) fn accounts_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec
     }
     let connectivity = access
         .may(DaemonPermission::DaemonManage)
-        .then(|| ways_section(state, t));
+        .then(|| ways_section(state, false, t));
     let yours = screen.yours.as_ref().map(|account| {
         section("devices-your-account", tr(lang, "あなたのアカウント"), t).child(card(
             "devices-your-account-card",

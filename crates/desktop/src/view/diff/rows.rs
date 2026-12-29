@@ -222,11 +222,12 @@ const WORKING: &str = "working-diff-";
 const COMMIT: &str = "commit-diff-";
 const HUNK: &str = "hunk-";
 
-/// Whether the row with this key is the header of a hunk.
-pub(super) fn is_hunk(key: &str) -> bool {
-    let row = key.strip_prefix(WORKING);
-    let row = row.or_else(|| key.strip_prefix(COMMIT));
-    row.is_some_and(|row| row.starts_with(HUNK))
+/// The side of a split diff that a selection ends on. The header of a hunk is of neither.
+pub(super) fn side_at(end: &VirtualDocumentEndpoint) -> Option<ReviewCommentSide> {
+    let row = end.row_key();
+    let row = row.strip_prefix(WORKING).or(row.strip_prefix(COMMIT))?;
+    let ((_, column), _) = position(end).filter(|_| !row.starts_with(HUNK))?;
+    Some([ReviewCommentSide::Old, ReviewCommentSide::New][column])
 }
 
 /// A row and the column in it.
