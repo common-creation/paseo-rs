@@ -1507,7 +1507,8 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
         .state
         .explorer_model()
         .unwrap()
-        .diff_menu
+        .diff_view
+        .menu
         .clone()
         .unwrap();
     assert_eq!(menu.selected, None);
@@ -1524,7 +1525,7 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     rt.click("diff-source-copy-line");
     settle(&mut rt);
     assert_eq!(copied().as_deref(), Some("    serve(3000);"));
-    assert!(rt.state.explorer_model().unwrap().diff_menu.is_none());
+    assert!(rt.state.explorer_model().unwrap().diff_view.menu.is_none());
     // A press beside the lines has none.
     let header = texts(&rt, "working-diff-header-src/main.rs")[0];
     press(&mut rt, header);
@@ -1533,7 +1534,8 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
         .state
         .explorer_model()
         .unwrap()
-        .diff_menu
+        .diff_view
+        .menu
         .clone()
         .unwrap();
     assert!(menu.line.is_none() && menu.selected.is_none());
@@ -1594,11 +1596,11 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     let (old, new) = (texts(&rt, "diff-source-old"), texts(&rt, "diff-source-new"));
     assert_eq!((old.len(), new.len()), (5, 4));
     drag(&mut rt, old[1], old[3]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_side, Some(Old));
+    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, Some(Old));
     copy(&mut rt);
     assert_eq!(copied().as_deref(), Some(part));
     drag(&mut rt, new[0], new[2]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_side, Some(New));
+    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, Some(New));
     copy(&mut rt);
     let part = "fn main() {\n\n    serve(PORT);";
     assert_eq!(copied().as_deref(), Some(part));
@@ -1631,18 +1633,18 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     // Cmd+A then takes the side where that ended.
     command(&mut rt, 'a');
     rt.frame(20.4);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_side, Some(New));
+    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, Some(New));
     copy(&mut rt);
     let all = "fn main() {\n\n    serve(PORT);\n}";
     assert_eq!(copied().as_deref(), Some(all));
     // The header of a hunk is of neither side.
     drag(&mut rt, new[1], [old[0][0], old[0][1], 12., old[0][3]]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_side, None);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, None);
     command(&mut rt, 'a');
     copy(&mut rt);
     assert_eq!(copied().as_deref(), Some(all));
     drag(&mut rt, old[3], new[2]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_side, None);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, None);
     // And beside the lines all of the side where that ends.
     press(&mut rt, header);
     rt.frame(21.8);

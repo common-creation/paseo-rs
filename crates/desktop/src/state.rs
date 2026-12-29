@@ -458,6 +458,10 @@ pub enum WorkspaceTab {
         agent_id: String,
     },
     WorkingDiff,
+    /// What one commit changed.
+    CommitDiff {
+        sha: String,
+    },
     PullRequest,
     File {
         path: String,
@@ -515,6 +519,7 @@ impl WorkspaceTab {
             Self::Terminal { terminal_id } => format!("tab-terminal-{terminal_id}"),
             Self::ProviderSubagent { parent, id } => format!("tab-subagent-{parent}:{id}"),
             Self::WorkingDiff => "tab-working-diff".into(),
+            Self::CommitDiff { sha } => format!("tab-commit-diff-{sha}"),
             Self::PullRequest => "tab-pull-request".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
@@ -2613,6 +2618,8 @@ pub struct State {
     pub plugin_log_states: BTreeMap<String, PluginLogRequestState>,
     /// Whether the Explorer is beside a workspace, for each where that was chosen or saved.
     pub(crate) explorers_shown: BTreeMap<String, bool>,
+    /// The workspaces whose commits are listed below their changes.
+    pub(crate) commits_shown: BTreeSet<String>,
     /// Whether the Explorer covers a narrow window, whatever workspace that has.
     pub(crate) explorer_over: bool,
     explorer_on_workspace_page: bool,
@@ -3189,6 +3196,7 @@ impl Default for State {
             plugin_log_states: BTreeMap::new(),
             plugin_icons: Default::default(),
             explorers_shown: BTreeMap::new(),
+            commits_shown: BTreeSet::new(),
             explorer_over: false,
             explorer_on_workspace_page: true,
             explorer_was_narrow: false,
@@ -3492,6 +3500,7 @@ impl State {
     pub(crate) fn enter_live_mode(&mut self) {
         self.live_mode = true;
         self.explorers_shown.clear();
+        self.commits_shown.clear();
         self.explorer_over = false;
         self.explorers.clear();
         self.files.clear();
@@ -5092,6 +5101,7 @@ impl State {
         self.explorer_strips.retain(|id, _| retained(id));
         self.explorer_widths.retain(|id, _| retained(id));
         self.explorers_shown.retain(|id, _| retained(id));
+        self.commits_shown.retain(|id| retained(id));
         self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces

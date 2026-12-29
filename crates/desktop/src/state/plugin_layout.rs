@@ -198,6 +198,7 @@ fn describe(state: &State, workspace: &str, tab: &ExplorerTab) -> (String, Panel
         WorkspaceTab::NewAgent { .. } => paseo("draft", json!({})),
         WorkspaceTab::NewWorkspace { .. } => paseo("new_tab", json!({})),
         WorkspaceTab::WorkingDiff => paseo("diff", json!({})),
+        WorkspaceTab::CommitDiff { sha } => paseo("commit-diff", json!({ "sha": sha })),
         WorkspaceTab::PullRequest => paseo("pull-request", json!({})),
         WorkspaceTab::Setup => paseo("setup", json!({})),
         WorkspaceTab::Browser { browser_id } => {
@@ -299,6 +300,9 @@ fn builtin(state: &State, workspace: &str, panel: &str, mut params: PanelParams)
         }
         "pull-request" => ExplorerTab::PullRequest,
         "diff" => other(WorkspaceTab::WorkingDiff),
+        "commit-diff" => other(WorkspaceTab::CommitDiff {
+            sha: text(&mut params, "sha")?,
+        }),
         "file" => {
             let path = text(&mut params, "path")?.replace('\\', "/");
             let mut line = |name: &str| match params.remove(name) {
@@ -330,7 +334,7 @@ fn builtin(state: &State, workspace: &str, panel: &str, mut params: PanelParams)
     })
 }
 
-const BUILTIN: [&str; 9] = [
+const BUILTIN: [&str; 10] = [
     "agent",
     "subagent",
     "terminal",
@@ -339,6 +343,7 @@ const BUILTIN: [&str; 9] = [
     "files",
     "pull-request",
     "diff",
+    "commit-diff",
     "file",
 ];
 
@@ -455,6 +460,7 @@ impl State {
             WorkspaceTab::NewAgent { .. } => name("新しいエージェント"),
             WorkspaceTab::NewWorkspace { .. } => name("新しいワークスペース"),
             WorkspaceTab::WorkingDiff => name("変更"),
+            WorkspaceTab::CommitDiff { sha } => (sha.chars().take(7).collect(), false),
             WorkspaceTab::Setup => name("セットアップ"),
             WorkspaceTab::PullRequest => {
                 let pull_request = ws.and_then(|ws| ws.pull_request.as_ref());

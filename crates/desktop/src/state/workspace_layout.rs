@@ -58,6 +58,9 @@ struct Document<T = WorkspaceLayout<Tabs>> {
     /// The workspaces that have the Explorer beside them.
     #[serde(default)]
     explorers_shown: BTreeSet<String>,
+    /// The workspaces whose commits are listed below their changes.
+    #[serde(default)]
+    commits_shown: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -367,6 +370,7 @@ impl Document {
                             explorers: old.explorers,
                             explorer_widths: old.explorer_widths,
                             explorers_shown: old.explorers_shown,
+                            commits_shown: old.commits_shown,
                         };
                     }
                     match result {
@@ -388,6 +392,7 @@ impl Document {
             explorers: BTreeMap::new(),
             explorer_widths: BTreeMap::new(),
             explorers_shown: BTreeSet::new(),
+            commits_shown: BTreeSet::new(),
         }
     }
 
@@ -565,6 +570,9 @@ impl State {
             }
             if store.saved.explorers_shown.contains(&key) {
                 self.explorers_shown.entry(ws.id.clone()).or_insert(true);
+            }
+            if store.saved.commits_shown.contains(&key) {
+                self.commits_shown.insert(ws.id.clone());
             }
             // One that was changed since the app opened is more recent.
             if let Some(saved) = store.saved.explorers.get(&key)
@@ -867,6 +875,7 @@ impl State {
             doc.explorer_widths
                 .retain(|key, _| !key.starts_with(&prefix));
             doc.explorers_shown.retain(|key| !key.starts_with(&prefix));
+            doc.commits_shown.retain(|key| !key.starts_with(&prefix));
             for ws in &self.workspaces {
                 let shown = Shown {
                     workspace: &ws.id,
@@ -879,6 +888,9 @@ impl State {
                 }
                 if self.explorers_shown.get(&ws.id) == Some(&true) {
                     doc.explorers_shown.insert(format!("{prefix}{}", ws.id));
+                }
+                if self.commits_shown.contains(&ws.id) {
+                    doc.commits_shown.insert(format!("{prefix}{}", ws.id));
                 }
                 let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &shown);
                 if self.explorer_strips.contains_key(&ws.id) {

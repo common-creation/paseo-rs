@@ -2481,6 +2481,59 @@ pub(crate) fn working_diff_scene(s: &mut State) {
     s.open_working_diff("src/lib.rs");
 }
 
+/// The commits below the changes, and the diff of the last one.
+fn commit_diff_scene(s: &mut State) {
+    use paseo_protocol::checkout::{CheckoutCommit, CheckoutCommitFile};
+    const SHA: &str = "4f2a91c07d3e5b6881aa0c9d2e7f1b3c5d6e8f90";
+    working_diff_scene(s);
+    crate::state::close_workspace_tab(s, &crate::state::WorkspaceTab::WorkingDiff);
+    let server = s.server_info.get_or_insert_default();
+    let features = ["commitsList", "commitBaseClassification"];
+    server.features.extend(features.map(str::to_owned));
+    s.toggle_commits();
+    let model = s.explorer_model_mut();
+    let files = match model.changes.replace(Ok(Vec::new().into())) {
+        Some(Ok(files)) => files.to_vec(),
+        _ => Vec::new(),
+    };
+    let commit = |sha: &str, subject: &str, is_on_remote| CheckoutCommit {
+        sha: sha.into(),
+        short_sha: sha[..7].into(),
+        subject: subject.into(),
+        author_name: "Paseo".into(),
+        author_date: "2025-01-15T12:00:00Z".into(),
+        is_on_remote,
+        is_on_base: Some(false),
+        files: files
+            .iter()
+            .map(|file| CheckoutCommitFile {
+                path: file.path.clone(),
+                additions: file.additions,
+                deletions: file.deletions,
+                status: None,
+            })
+            .collect(),
+    };
+    model.commits.listed = Some(Ok(crate::commits::CommitList {
+        base: Some("main".into()),
+        commits: vec![
+            commit(SHA, "Serve on the shared port", false),
+            commit(
+                "b81d0e6a9c4f7725136e0a8d9f3c2b1a4e5d6c70",
+                "Read the port from the configuration instead of the environment",
+                false,
+            ),
+            commit(
+                "07c3f5d2e1b4a6987054c3b2a1908f7e6d5c4b3a",
+                "Add an icon",
+                true,
+            ),
+        ],
+    }));
+    model.commits.preset(SHA, files);
+    s.open_commit(SHA);
+}
+
 fn pull_request_scene(s: &mut State) {
     let check = |name: &str, status: &str| serde_json::json!({"name": name, "status": status, "url": "https://example.org/check"});
     let status = serde_json::from_value(serde_json::json!({
@@ -2593,6 +2646,7 @@ pub(crate) static SCENES: SceneTable = &[
         .into()));
     }),
     ("working-diff", working_diff_scene),
+    ("commit-diff", commit_diff_scene),
     ("explorer-search", |s| {
         explorer_files(s);
         let m = s.explorer_model_mut();

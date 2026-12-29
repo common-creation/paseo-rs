@@ -172,7 +172,7 @@ fn git_icon(action: GitAction) -> &'static Icon {
     }
 }
 
-fn base_label(base: &str) -> &str {
+pub(super) fn base_label(base: &str) -> &str {
     let name = base
         .strip_prefix("refs/heads/")
         .or_else(|| base.strip_prefix("refs/remotes/"))

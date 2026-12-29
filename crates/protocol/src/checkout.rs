@@ -722,6 +722,89 @@ pub struct CheckoutDiffGetResponsePayload {
     pub request_id: String,
 }
 
+/// How a commit changed a file (upstream `CheckoutCommitFileSchema`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutCommitFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommitFile {
+    pub path: String,
+    pub additions: f64,
+    pub deletions: f64,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status: Option<CheckoutCommitFileStatus>,
+}
+
+/// A commit of a checkout's history (upstream `CheckoutCommitSchema`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author_name: String,
+    /// ISO 8601.
+    pub author_date: String,
+    pub is_on_remote: bool,
+    /// Upstream daemons before 0.2.0 leave it out.
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_on_base: Option<bool>,
+    pub files: Vec<CheckoutCommitFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommitsListRequestPayload {
+    pub cwd: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommitsListResponsePayload {
+    pub cwd: String,
+    pub base_ref: RequiredNullable<String>,
+    pub commits: Vec<CheckoutCommit>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommitFileDiffRequestPayload {
+    pub cwd: String,
+    pub sha: String,
+    pub path: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCommitFileDiffResponsePayload {
+    pub cwd: String,
+    pub sha: String,
+    pub path: String,
+    /// `None` when the commit does not have the file, or has no text of it.
+    pub file: RequiredNullable<ParsedDiffFile>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeCheckoutDiffResponsePayload {

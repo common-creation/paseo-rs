@@ -33,6 +33,7 @@ mod code_keys;
 mod cli_install;
 mod closed_tabs;
 mod command_center;
+mod commits;
 mod completion;
 pub mod composer;
 mod app_log;

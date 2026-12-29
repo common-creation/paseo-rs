@@ -16,6 +16,8 @@ const INPUT_KEY: &str = "review-editor-input";
 pub(super) struct FileReview<'a> {
     pub(super) lang: Lang,
     pub(super) path: &'a str,
+    /// Whether lines can be commented on.
+    pub(super) writable: bool,
     pub(super) comments: &'a [Comment],
     pub(super) editor: Option<&'a Editor>,
     pub(super) t: &'a Theme,
@@ -43,6 +45,10 @@ impl FileReview<'_> {
     ) -> El {
         let t = self.t;
         let code = type_scale::code();
+        let numbers = text(numbers).font(code).color(t.foreground_muted);
+        if !self.writable {
+            return el().w(width).child(numbers);
+        }
         let target = Target {
             file_path: self.path.to_owned(),
             side,
@@ -53,7 +59,7 @@ impl FileReview<'_> {
             .role("button")
             .label(tr(self.lang, "レビューコメントを追加"))
             .w(width)
-            .child(text(numbers).font(code).color(t.foreground_muted));
+            .child(numbers);
         if self.comments_at(side, line).next().is_some() {
             gutter = gutter.fill(t.surface2);
         }

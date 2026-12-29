@@ -1481,6 +1481,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "workspace-card",
             "explorer-changes",
             "working-diff",
+            "commit-diff",
             "explorer-search",
             "file-tab",
             "file-markdown",
@@ -1723,7 +1724,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "browser"),
+            !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "commit-diff" | "browser"),
             "{name} renders the timeline only on agent tabs"
         );
         assert_eq!(rt.find("file-panel").is_some(), file_tab);
@@ -1736,7 +1737,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             name.starts_with("explorer-")
                 || matches!(
                     name,
-                    "workspace-card" | "file-tab" | "file-markdown" | "working-diff"
+                    "workspace-card"
+                        | "file-tab"
+                        | "file-markdown"
+                        | "working-diff"
+                        | "commit-diff"
                 )
         );
         assert_eq!(

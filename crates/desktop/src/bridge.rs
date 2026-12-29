@@ -701,6 +701,17 @@ pub struct MarkdownImageRequest {
     pub(crate) reply: ProjectReply<Option<Vec<u8>>>,
 }
 
+/// What the lists and diffs of commits ask the host for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitRead {
+    List,
+    /// What a commit changed in one file.
+    File {
+        sha: String,
+        path: String,
+    },
+}
+
 /// What the pull request tab asks a forge for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PullRequestRead {
@@ -775,6 +786,12 @@ pub enum BridgeCommand {
         workspace: String,
         cwd: String,
         read: PullRequestRead,
+        generation: u64,
+    },
+    ExplorerCommits {
+        workspace: String,
+        cwd: String,
+        read: CommitRead,
         generation: u64,
     },
     ExplorerList {
@@ -1722,6 +1739,7 @@ impl std::fmt::Debug for BridgeCommand {
             | BridgeCommand::ExplorerDuplicate { .. }
             | BridgeCommand::ExplorerDiscard { .. }
             | BridgeCommand::ExplorerPullRequest { .. }
+            | BridgeCommand::ExplorerCommits { .. }
             | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::FetchArchivedTimeline { .. } => formatter.write_str("FetchArchivedTimeline"),
@@ -2300,6 +2318,9 @@ pub enum ExplorerReply {
     /// None when the daemon does not know timelines.
     Timeline(Option<Box<paseo_protocol::PullRequestTimelineResponse>>),
     Check(Box<paseo_protocol::CheckDetails>),
+    Commits(crate::commits::CommitList),
+    /// None for a file without text to compare.
+    CommitFile(Option<Box<paseo_protocol::ParsedDiffFile>>),
 }
 fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
     match command {
@@ -2309,6 +2330,11 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
             ..
         }
         | BridgeCommand::ExplorerPullRequest {
+            workspace,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerCommits {
             workspace,
             generation,
             ..
@@ -3093,6 +3119,33 @@ pub(crate) async fn execute_explorer(
                 Ok(Check(Box::new(details)))
             }
         },
+        BridgeCommand::ExplorerCommits { cwd, read, .. } => {
+            let id = new_request_id();
+            let request = match read {
+                CommitRead::List => paseo_client::checkout_commits_list_request(&id, cwd),
+                CommitRead::File { sha, path } => {
+                    paseo_client::checkout_commit_file_diff_request(&id, cwd, sha, path)
+                }
+            };
+            match client.request(request, &id).await.map_err(failure)? {
+                SessionOutboundMessage::CheckoutCommitsListResponse { payload } => {
+                    match payload.error.0 {
+                        Some(error) => Err(error.message),
+                        None => Ok(Commits(crate::commits::CommitList {
+                            base: payload.base_ref.0,
+                            commits: payload.commits,
+                        })),
+                    }
+                }
+                SessionOutboundMessage::CheckoutCommitFileDiffResponse { payload } => {
+                    match payload.error.0 {
+                        Some(error) => Err(error.message),
+                        None => Ok(CommitFile(payload.file.0.map(Box::new))),
+                    }
+                }
+                _ => Err("差分を取得できませんでした".into()),
+            }
+        }
         BridgeCommand::ExplorerDiscard {
             cwd,
             path,
@@ -6693,6 +6746,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::ExplorerDuplicate { .. }
                 | BridgeCommand::ExplorerDiscard { .. }
 | BridgeCommand::ExplorerPullRequest { .. }
+            | BridgeCommand::ExplorerCommits { .. }
             | BridgeCommand::ExplorerDelete { .. }),
             ) => {
                 let _ = emit(
@@ -9891,6 +9945,7 @@ async fn run_connected(
                                     | BridgeCommand::ExplorerDuplicate { .. }
                                     | BridgeCommand::ExplorerDiscard { .. }
         | BridgeCommand::ExplorerPullRequest { .. }
+                    | BridgeCommand::ExplorerCommits { .. }
                     | BridgeCommand::ExplorerDelete { .. })) => {
                                     queue_control_request(
                                         lang.get(),

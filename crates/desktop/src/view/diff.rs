@@ -1,7 +1,11 @@
-//! Unified and split working-tree diff shared with the Changes list.
+//! The unified and split diffs of the working tree, which the Changes list shares, and of commits.
 use crate::{
     State,
-    explorer::{ChangesSurface, DiffMenu, DiffSource, ExplorerTab, Model, PendingDiscard},
+    commits::CommitContent,
+    explorer::{
+        ChangesSurface, DiffDocument as Document, DiffMenu, DiffSource, DiffView, ExplorerTab,
+        PendingDiscard,
+    },
     i18n::{Lang, tr},
     icons,
     preferences::DiffLayout,
@@ -23,32 +27,19 @@ use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparis
 use super::icon_button;
 use super::review::{FileReview, feedback};
 use rows::{Rows, Shown};
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 mod rows;
 
 pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    let layout = state.prefs.diff_layout();
-    let label = match layout {
-        DiffLayout::Unified => tr(lang, "左右比較差分に切り替え"),
-        DiffLayout::Split => tr(lang, "ユニファイド差分に切り替え"),
-    };
     let whitespace = if state.prefs.hides_whitespace() {
         tr(lang, "空白を表示")
     } else {
         tr(lang, "空白を非表示")
-    };
-    let button = |key: &'static str, label: &'static str| {
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .px(8.)
-            .py(4.)
-            .hover_fill(t.surface_hover)
-            .child(text(label).font(type_scale::sm()).color(t.foreground))
     };
     let toolbar = row()
         .w_full()
@@ -59,12 +50,10 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .child(comparison_menu(state, ChangesSurface::Diff, t, kit, layer))
         .child(spacer())
         .child(
-            button("changes-toggle-whitespace", whitespace).on_press(State::toggle_diff_whitespace),
+            toolbar_button("changes-toggle-whitespace", whitespace, t)
+                .on_press(State::toggle_diff_whitespace),
         )
-        .child(
-            button("changes-toggle-layout", label)
-                .on_press(|state: &mut State| state.prefs.toggle_diff_layout()),
-        );
+        .children(layout_button("changes-toggle-layout", state, t));
     discard_dialog(state, ChangesSurface::Diff, t, kit, layer);
     // The explorer's own tabs show the error while they are open.
     let error = state
@@ -84,44 +73,118 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .w_full()
         .child(toolbar)
         .children(error.map(|error| error_row(lang, error, t)))
-        .child(document(state, layout, t, kit, layer))
+        .child(document(state, &Document::Working, t, kit, layer))
         .children(feedback(state, t, kit, layer))
 }
 
-fn document(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let split = layout == DiffLayout::Split;
-    let side = state.explorer_model().and_then(|model| model.diff_side);
+/// What one commit changed (upstream `CommitDiffPanel`).
+pub(super) fn commit_panel(
+    state: &State,
+    sha: &str,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let button = layout_button("commit-diff-toggle-layout", state, t);
+    let toolbar = button.map(|button| {
+        row()
+            .key("commit-diff-toolbar")
+            .w_full()
+            .center_y()
+            .px(8.)
+            .py(4.)
+            .border_sides([0., 0., 1., 0.], t.border)
+            .child(spacer())
+            .child(button)
+    });
+    let document = document(state, &Document::Commit(sha.to_owned()), t, kit, layer);
+    col()
+        .key("commit-diff-panel")
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .w_full()
+        .children(toolbar)
+        .child(document)
+}
+
+fn toolbar_button(key: &'static str, label: &'static str, t: &Theme) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .px(8.)
+        .py(4.)
+        .hover_fill(t.surface_hover)
+        .child(text(label).font(type_scale::sm()).color(t.foreground))
+}
+
+/// A narrow window has no room for two sides (upstream `resolveDiffLayout`).
+fn layout_of(state: &State) -> DiffLayout {
+    if state.narrow_window.get() == Some(true) {
+        DiffLayout::Unified
+    } else {
+        state.prefs.diff_layout()
+    }
+}
+
+fn layout_button(key: &'static str, state: &State, t: &Theme) -> Option<El> {
+    if state.narrow_window.get() == Some(true) {
+        return None;
+    }
+    let label = match layout_of(state) {
+        DiffLayout::Unified => "左右比較差分に切り替え",
+        DiffLayout::Split => "ユニファイド差分に切り替え",
+    };
+    let button = toolbar_button(key, tr(state.settings.lang(), label), t);
+    Some(button.on_press(|state: &mut State| state.prefs.toggle_diff_layout()))
+}
+
+fn view<'a>(state: &'a State, of: &Document) -> Option<&'a DiffView> {
+    state.explorer_model()?.view(of)
+}
+
+fn view_mut<'a>(state: &'a mut State, of: &Document) -> &'a mut DiffView {
+    state.explorer_model_mut().view_mut(of)
+}
+
+fn document(state: &State, of: &Document, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let split = layout_of(state) == DiffLayout::Split;
+    let side = view(state, of).map_or(Some(ReviewCommentSide::New), |view| view.side);
     let side = side.filter(|_| split);
-    let document = document_body(state, layout, side, t, kit)
+    let [changed, pressed, moved, menu] = [(); 4].map(|()| of.clone());
+    let document = document_body(state, of, side, t, kit)
         .selection_group(true)
         .on_selection_change(move |state: &mut State, change, tx| {
             if split {
-                selection_changed(state.explorer_model_mut(), change, tx);
+                selection_changed(state, &changed, change, tx);
             } else {
                 tx.live_only();
             }
         })
         .on_any_press(move |state: &mut State, button, at, tx| {
-            let model = state.explorer_model_mut();
+            let view = view_mut(state, &pressed);
             if split && button == PointerButton::Primary {
-                model.diff_drag = side_at(at);
-                show_side(model, Some(side_at(at)), tx);
+                view.drag = side_at(at);
+                show_side(view, Some(side_at(at)), tx);
             } else {
                 tx.live_only();
             }
         })
         .on_pointer_move_local(move |state: &mut State, at, tx| {
-            let model = state.explorer_model_mut();
+            let view = view_mut(state, &moved);
             if split && at.pressing {
-                let side = Some(model.diff_drag).filter(|side| *side == side_at(at));
-                show_side(model, side, tx);
+                let side = Some(view.drag).filter(|side| *side == side_at(at));
+                show_side(view, side, tx);
             } else {
                 tx.live_only();
             }
         })
-        .on_secondary_press(|state: &mut State, point, tx| open_menu(state, point, None, tx))
+        .on_secondary_press(move |state: &mut State, point, tx| {
+            open_menu(state, &menu, point, None, tx)
+        })
         .with_scroll_bar(t);
-    source_menu(state, layout, document, kit, layer)
+    source_menu(state, of, document, kit, layer)
 }
 
 /// The keys of the source of a line, by the side of a split diff it is on.
@@ -131,8 +194,8 @@ const NEW_SOURCE: &str = "diff-source-new";
 const SOURCE: &str = "diff-source";
 
 /// Shows the selection on `side` of a split diff, or on both.
-fn show_side(model: &mut Model, side: Option<ReviewCommentSide>, tx: &mut Tx) {
-    if std::mem::replace(&mut model.diff_side, side) == side {
+fn show_side(view: &mut DiffView, side: Option<ReviewCommentSide>, tx: &mut Tx) {
+    if std::mem::replace(&mut view.side, side) == side {
         tx.live_only();
     }
 }
@@ -147,38 +210,45 @@ fn side_at(at: PointerEvent) -> ReviewCommentSide {
 }
 
 /// The side where a drag from one side to the other ended.
-fn dragged_to(model: &Model) -> ReviewCommentSide {
-    match model.diff_drag {
-        _ if model.diff_on_header => shown_side(model),
+fn dragged_to(state: &State, of: &Document, view: &DiffView) -> ReviewCommentSide {
+    match view.drag {
+        _ if view.on_header => shown_side(state, of),
         ReviewCommentSide::Old => ReviewCommentSide::New,
         ReviewCommentSide::New => ReviewCommentSide::Old,
     }
 }
 
 /// Cmd+A after a drag through both sides selects the one where that ended.
-fn selection_changed(model: &mut Model, change: &SelectionChange, tx: &mut Tx) {
-    let dragged = std::mem::replace(&mut model.diff_dragging, change.dragging());
+fn selection_changed(state: &mut State, of: &Document, change: &SelectionChange, tx: &mut Tx) {
+    let view = view_mut(state, of);
+    let dragged = std::mem::replace(&mut view.dragging, change.dragging());
     // The release of a drag is told as a change as well.
     let by_keys = !dragged && !change.dragging() && !change.cleared();
     if let Some(selected) = change.virtual_document_selection()
         && !by_keys
     {
-        model.diff_on_header = rows::is_hunk(selected.focus().row_key());
+        view.on_header = rows::is_hunk(selected.focus().row_key());
     }
-    if by_keys && model.diff_side.is_none() {
-        let side = dragged_to(model);
-        show_side(model, Some(side), tx);
+    if by_keys && view.side.is_none() {
+        let view = view.clone();
+        let side = dragged_to(state, of, &view);
+        show_side(view_mut(state, of), Some(side), tx);
     } else {
         tx.live_only();
     }
 }
 
-fn open_menu(state: &mut State, point: PointerPress, line: Option<DiffSource>, tx: &Tx) {
-    let model = state.explorer_model_mut();
+fn open_menu(
+    state: &mut State,
+    of: &Document,
+    point: PointerPress,
+    line: Option<DiffSource>,
+    tx: &Tx,
+) {
     let selected = tx.text_selection();
     let selected = selected.map(|selection| selection.text().to_owned());
     let selected = selected.filter(|source| !source.is_empty());
-    model.diff_menu = Some(DiffMenu {
+    view_mut(state, of).menu = Some(DiffMenu {
         point,
         selected,
         line,
@@ -186,24 +256,19 @@ fn open_menu(state: &mut State, point: PointerPress, line: Option<DiffSource>, t
 }
 
 /// The menu of the source (upstream `git/diff-document/source-context-menu`).
-fn source_menu(
-    state: &State,
-    layout: DiffLayout,
-    document: El,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
+fn source_menu(state: &State, of: &Document, document: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    let key = document_key(state);
-    let open = state
-        .explorer_model()
-        .and_then(|model| model.diff_menu.as_ref());
+    let layout = layout_of(state);
+    let key = document_key(state, of);
+    let view = view(state, of);
+    let open = view.and_then(|view| view.menu.as_ref());
     let copy = |key: &str, label: &'static str, source: Option<String>| {
+        let of = of.clone();
         MenuItem::new(tr(lang, label).to_owned())
             .key(key)
             .disabled(source.is_none())
             .on_select_tx(move |state: &mut State, tx| {
-                state.explorer_model_mut().diff_menu = None;
+                view_mut(state, &of).menu = None;
                 if let Some(source) = source.clone() {
                     tx.copy(source);
                     let message = tr(state.settings.lang(), "コピーしました");
@@ -216,15 +281,16 @@ fn source_menu(
     let side = match line {
         Some(line) => line.side,
         None => open.and_then(|open| {
-            let model = state.explorer_model()?;
             open.selected.as_ref()?;
-            Some(model.diff_side.unwrap_or_else(|| dragged_to(model)))
+            let view = view?;
+            Some(view.side.unwrap_or_else(|| dragged_to(state, of, view)))
         }),
     };
     let line = line.map(|line| line.content.clone());
     // The line stands in for a selection, as in upstream's GPUI surface.
     let selected = open.and_then(|menu| menu.selected.clone());
     let selected = selected.or_else(|| line.clone());
+    let (all, closed) = (of.clone(), of.clone());
     context_menu("diff-source-menu", document, open.map(|menu| menu.point))
         .label(tr(lang, "ソースの操作"))
         .item(copy("diff-source-copy", "コピー", selected))
@@ -234,16 +300,16 @@ fn source_menu(
             MenuItem::new(tr(lang, "すべて選択").to_owned())
                 .key("diff-source-select-all")
                 .on_select_tx(move |state: &mut State, tx| {
-                    let model = state.explorer_model_mut();
-                    model.diff_menu = None;
+                    let shown = side.unwrap_or_else(|| shown_side(state, &all));
+                    let view = view_mut(state, &all);
+                    view.menu = None;
                     if layout == DiffLayout::Split {
-                        let shown = side.unwrap_or_else(|| shown_side(model));
-                        model.diff_side = Some(shown);
+                        view.side = Some(shown);
                     }
                     tx.select_all_text(key.clone());
                 }),
         )
-        .on_close(|state: &mut State| state.explorer_model_mut().diff_menu = None)
+        .on_close(move |state: &mut State| view_mut(state, &closed).menu = None)
         .build(kit, layer)
         // Without a height of its own the document would not scroll.
         .grow(1.)
@@ -253,13 +319,21 @@ fn source_menu(
 }
 
 /// The side to select all of when no line says which: the new one, unless it is empty.
-fn shown_side(model: &Model) -> ReviewCommentSide {
-    let files = model
-        .changes
-        .iter()
-        .flatten()
-        .flat_map(|files| files.iter());
-    let shown = files.filter(|file| !model.collapsed_diffs.contains(&file.path));
+fn shown_side(state: &State, of: &Document) -> ReviewCommentSide {
+    let model = state.explorer_model();
+    let (files, collapsed) = match of {
+        Document::Working => (
+            model.and_then(|model| model.changes.as_ref()?.as_ref().ok()),
+            model.map(|model| &model.collapsed_diffs),
+        ),
+        Document::Commit(sha) => match state.commit_content(sha) {
+            CommitContent::Files(files) => (Some(files), None),
+            _ => (None, None),
+        },
+    };
+    let files = files.into_iter().flat_map(|files| files.iter());
+    let shown =
+        files.filter(|file| collapsed.is_none_or(|collapsed| !collapsed.contains(&file.path)));
     let mut lines = shown.flat_map(|file| &file.hunks).flat_map(|h| &h.lines);
     if lines.any(|line| matches!(line.r#type, DiffLineType::Add | DiffLineType::Context)) {
         ReviewCommentSide::New
@@ -268,35 +342,68 @@ fn shown_side(model: &Model) -> ReviewCommentSide {
     }
 }
 
-fn document_key(state: &State) -> String {
-    format!("working-diff-{}", state.selected_workspace)
+fn document_key(state: &State, of: &Document) -> String {
+    match of {
+        Document::Working => format!("working-diff-{}", state.selected_workspace),
+        Document::Commit(sha) => format!("commit-diff-{sha}"),
+    }
 }
 
-fn line_menu(row: El, side: Option<ReviewCommentSide>, content: &str) -> El {
+fn line_menu(of: &Document, row: El, side: Option<ReviewCommentSide>, content: &str) -> El {
     let line = DiffSource {
         side,
         content: content.to_owned(),
     };
+    let of = of.clone();
     row.on_secondary_press(move |state: &mut State, point, tx| {
-        open_menu(state, point, Some(line.clone()), tx)
+        open_menu(state, &of, point, Some(line.clone()), tx)
     })
 }
 
 fn document_body(
     state: &State,
-    layout: DiffLayout,
+    of: &Document,
     side: Option<ReviewCommentSide>,
     t: &Theme,
     kit: &Kit,
 ) -> El {
     let lang = state.settings.lang();
-    let mut document = col()
-        .key(document_key(state))
+    let document = col()
+        .key(document_key(state, of))
         .grow(1.)
         .shrink()
         .min_h(0.)
         .w_full()
         .scroll(ScrollSpec::default());
+    match of {
+        Document::Working => working_body(state, document, side, t, kit),
+        Document::Commit(sha) => {
+            let (notice, color) = match state.commit_content(sha) {
+                CommitContent::Files(files) if !files.is_empty() => {
+                    let rows = file_rows(state, of, files, &BTreeSet::new(), side, t, kit);
+                    return document.child(rows);
+                }
+                CommitContent::Files(_) => ("変更はありません", t.foreground_muted),
+                CommitContent::Loading => ("読み込み中...", t.foreground_muted),
+                CommitContent::Unsupported => (
+                    "コミット差分を表示するにはホストを更新してください。",
+                    t.foreground_muted,
+                ),
+                CommitContent::Failed => ("差分の読み込みに失敗しました", t.destructive),
+            };
+            document.child(message(tr(lang, notice), t).color(color))
+        }
+    }
+}
+
+fn working_body(
+    state: &State,
+    mut document: El,
+    side: Option<ReviewCommentSide>,
+    t: &Theme,
+    kit: &Kit,
+) -> El {
+    let lang = state.settings.lang();
     let Some(model) = state.explorer_model() else {
         return document.child(message(tr(lang, "変更を読み込み中..."), t));
     };
@@ -316,30 +423,44 @@ fn document_body(
             .child(message(tr(lang, "表示する変更はありません"), t))
             .children(other_comparison_link(state, ChangesSurface::Diff, t));
     }
-    let rows = Rc::new(Rows::new(files, layout, &model.collapsed_diffs));
+    let collapsed = &model.collapsed_diffs;
+    let rows = file_rows(state, &Document::Working, files, collapsed, side, t, kit);
+    document.child(rows)
+}
+
+/// The rows of the files. `side` is the one of a split diff that is selected in.
+fn file_rows(
+    state: &State,
+    of: &Document,
+    files: &Arc<Vec<ParsedDiffFile>>,
+    collapsed: &BTreeSet<String>,
+    side: Option<ReviewCommentSide>,
+    t: &Theme,
+    kit: &Kit,
+) -> El {
+    let layout = layout_of(state);
+    let rows = Rc::new(Rows::new(of.clone(), files, layout, collapsed));
     let mut revision = DefaultHasher::new();
-    std::sync::Arc::as_ptr(files).hash(&mut revision);
+    Arc::as_ptr(files).hash(&mut revision);
     (layout == DiffLayout::Split).hash(&mut revision);
-    model.collapsed_diffs.hash(&mut revision);
+    collapsed.hash(&mut revision);
     let (keys, source) = (rows.clone(), rows.clone());
     let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
     let (count, t, kit) = (rows.len(), *t, kit.clone());
-    document.child(
-        col()
-            .key("diff-rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .instant_changes()
-            .virtual_rows(
-                count,
-                type_scale::code().line_height,
-                move |_: &State, index| keys.key(index).into(),
-                move |state: &State, index| diff_row(state, &rows, index, &palette, &t, &kit),
-            )
-            .virtual_document_copy(revision.finish(), move |selected| {
-                source.selected(selected.start(), selected.end(), side)
-            }),
-    )
+    col()
+        .key("diff-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .instant_changes()
+        .virtual_rows(
+            count,
+            type_scale::code().line_height,
+            move |_: &State, index| keys.key(index).into(),
+            move |state: &State, index| diff_row(state, &rows, index, &palette, &t, &kit),
+        )
+        .virtual_document_copy(revision.finish(), move |selected| {
+            source.selected(selected.start(), selected.end(), side)
+        })
 }
 
 fn diff_row(
@@ -352,24 +473,32 @@ fn diff_row(
 ) -> El {
     use ReviewCommentSide::{New, Old};
     let lang = state.settings.lang();
-    let model = state.explorer_model();
-    let selected = model.and_then(|model| model.diff_side);
+    let of = rows.document();
+    let working = *of == Document::Working;
+    let selected = view(state, of).map_or(Some(New), |view| view.side);
     let (file, shown) = rows.row(index);
     let review = FileReview {
         lang,
         path: &file.path,
-        comments: state.review_comments(),
-        editor: state.review_editor(),
+        writable: working,
+        comments: if working {
+            state.review_comments()
+        } else {
+            &[]
+        },
+        editor: state.review_editor().filter(|_| working),
         t,
         kit,
     };
     match shown {
         Shown::File => {
+            let model = state.explorer_model();
             let collapsed = model.is_some_and(|model| model.collapsed_diffs.contains(&file.path));
-            header(lang, file, collapsed, state.can_discard_changes(), t)
+            let working = working.then(|| (collapsed, state.can_discard_changes()));
+            header(lang, rows.key(index), file, working, t)
         }
         Shown::Notice(notice) => message(tr(lang, notice), t),
-        Shown::Hunk(title) => hunk_header(title, rows.layout(), selected, t),
+        Shown::Hunk(title) => hunk_header(of, title, rows.layout(), selected, t),
         Shown::Unified(line, numbers) => {
             let [old, new] = numbers;
             let shown = match line.r#type {
@@ -386,7 +515,7 @@ fn diff_row(
             let cell = line_cell(line, gutter, source, t).w_full();
             col()
                 .w_full()
-                .child(line_menu(cell, Some(side), &line.content))
+                .child(line_menu(of, cell, Some(side), &line.content))
                 .children(review.thread(side, number))
         }
         Shown::Split([left, right], [old, new]) => {
@@ -401,9 +530,9 @@ fn diff_row(
             });
             let cells = row()
                 .w_full()
-                .child(split_cell(left, Old, selected, old, &review, palette))
+                .child(split_cell(of, left, Old, selected, old, &review, palette))
                 .child(
-                    split_cell(right, New, selected, new, &review, palette)
+                    split_cell(of, right, New, selected, new, &review, palette)
                         .border_sides([0., 0., 0., 1.], t.border),
                 );
             col().w_full().child(cells).children(commented)
@@ -419,11 +548,16 @@ fn message(label: &str, t: &Theme) -> El {
         .wrap()
 }
 
-fn header_key(path: &str) -> String {
-    format!("working-diff-header-{path}")
-}
-
-fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: &Theme) -> El {
+/// `working` tells of the header of a working diff whether its file is collapsed and can be
+/// discarded. That of a commit does nothing.
+fn header(
+    lang: Lang,
+    key: String,
+    file: &ParsedDiffFile,
+    working: Option<(bool, bool)>,
+    t: &Theme,
+) -> El {
+    let (collapsed, discard) = working.unwrap_or_default();
     let path = file.path.clone();
     let title = match &file.old_path {
         Some(old) => format!("{old} → {path}"),
@@ -460,7 +594,7 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
         )
         .on_press(move |state: &mut State| state.request_discard(pending.clone()))
     });
-    let open = (!file.is_deleted).then(|| {
+    let open = (working.is_some() && !file.is_deleted).then(|| {
         let target = path.clone();
         icon_button(
             format!("working-diff-open-{path}"),
@@ -473,9 +607,8 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
         )
         .on_press(move |state: &mut State| state.open_diff_file(&target))
     });
-    row()
-        .key(header_key(&path))
-        .role("button")
+    let header = row()
+        .key(key)
         .label(format!("{title} {status}"))
         .w_full()
         .h(38.)
@@ -484,8 +617,7 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
         .center_y()
         .fill(t.surface1)
         .border_sides([0., 0., 1., 0.], t.border)
-        .hover_fill(t.surface_hover)
-        .child(icon(chevron, 14.).color(t.foreground_muted))
+        .children(working.map(|_| icon(chevron, 14.).color(t.foreground_muted)))
         .child(
             text(title.clone())
                 .font(type_scale::base())
@@ -507,11 +639,18 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
                 .color(t.diff_deletion),
         )
         .children(open)
-        .children(discard)
+        .children(discard);
+    if working.is_none() {
+        return header;
+    }
+    header
+        .role("button")
+        .hover_fill(t.surface_hover)
         .on_press(move |state: &mut State| state.toggle_diff_file(&path))
 }
 
 fn hunk_header(
+    of: &Document,
     title: String,
     layout: DiffLayout,
     selected: Option<ReviewCommentSide>,
@@ -531,10 +670,11 @@ fn hunk_header(
         DiffLayout::Unified => header.key(SOURCE),
         DiffLayout::Split => side_source(header, ReviewCommentSide::Old, selected, t),
     };
-    col().w_full().child(line_menu(header, None, &title))
+    col().w_full().child(line_menu(of, header, None, &title))
 }
 
 fn split_cell(
+    of: &Document,
     line: Option<&DiffLine>,
     side: ReviewCommentSide,
     selected: Option<ReviewCommentSide>,
@@ -549,6 +689,7 @@ fn split_cell(
             let source = source_text(line, review.t, palette);
             let source = side_source(source, side, selected, review.t);
             line_menu(
+                of,
                 line_cell(line, gutter, source, review.t),
                 Some(side),
                 &line.content,

@@ -461,6 +461,9 @@ impl WorkspaceView<'_> {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }
             WorkspaceTab::WorkingDiff => super::diff::panel(state, t, kit, layer),
+            WorkspaceTab::CommitDiff { sha } => {
+                super::diff::commit_panel(state, sha, t, kit, layer)
+            }
             WorkspaceTab::PullRequest => super::pull_request::tab(state, t),
             WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, id),
             WorkspaceTab::Browser { browser_id } => {
@@ -2868,6 +2871,13 @@ fn other_tab(
             tr(lang, "変更").into(),
             TabGlyph::Static(&icons::GIT_BRANCH),
         ),
+        WorkspaceTab::CommitDiff { sha } => {
+            help = Some(sha.clone());
+            (
+                sha.chars().take(7).collect(),
+                TabGlyph::Static(&icons::GIT_COMMIT_HORIZONTAL),
+            )
+        }
         WorkspaceTab::PullRequest => (
             state
                 .selected_pull_request()

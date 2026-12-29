@@ -196,7 +196,7 @@ impl GitCli {
             .filter(|value| !value.is_empty())
     }
 
-    fn ref_exists(&self, full_ref: &str) -> bool {
+    pub(super) fn ref_exists(&self, full_ref: &str) -> bool {
         self.ok(&["show-ref", "--verify", "--quiet", full_ref])
     }
 }
@@ -219,11 +219,11 @@ pub(crate) fn branch_name_from_ref(reference: &str) -> String {
     trimmed.to_owned()
 }
 
-fn is_qualified_branch_ref(reference: &str) -> bool {
+pub(super) fn is_qualified_branch_ref(reference: &str) -> bool {
     reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/")
 }
 
-fn is_exact_commit_ref(reference: &str) -> bool {
+pub(super) fn is_exact_commit_ref(reference: &str) -> bool {
     reference.starts_with("refs/tags/")
         || ((40..=64).contains(&reference.len())
             && reference.chars().all(|ch| ch.is_ascii_hexdigit()))
@@ -724,7 +724,7 @@ fn push_stat(fingerprint: &mut String, path: &Path) {
 }
 
 /// Upstream `defaultBranchName`.
-fn default_branch_name(refs: Option<&RefSnapshot>, default_base_ref: &str) -> String {
+pub(super) fn default_branch_name(refs: Option<&RefSnapshot>, default_base_ref: &str) -> String {
     refs.and_then(|refs| branch_of_qualified_ref(&refs.remotes, default_base_ref))
         .map(|(_, branch)| branch)
         .unwrap_or_else(|| branch_name_from_ref(default_base_ref))
@@ -798,7 +798,7 @@ pub(crate) fn resolve_best_comparison_base_ref(git: &GitCli, base_ref: &str) -> 
 }
 
 /// Upstream `resolveTrackedBaseRef`.
-fn resolve_tracked_base_ref(git: &GitCli, branch: &str) -> Option<String> {
+pub(super) fn resolve_tracked_base_ref(git: &GitCli, branch: &str) -> Option<String> {
     let local = format!("refs/heads/{branch}");
     let listing = git.stdout(&[
         "for-each-ref",
@@ -816,7 +816,7 @@ fn resolve_tracked_base_ref(git: &GitCli, branch: &str) -> Option<String> {
 }
 
 /// Upstream `resolveCommitComparisonRef`.
-fn resolve_commit_comparison_ref(git: &GitCli, name: &str) -> Option<String> {
+pub(super) fn resolve_commit_comparison_ref(git: &GitCli, name: &str) -> Option<String> {
     git.stdout(&["rev-parse", "--verify", &format!("{name}^{{commit}}")])?;
     let full = git
         .stdout(&["rev-parse", "--symbolic-full-name", name])

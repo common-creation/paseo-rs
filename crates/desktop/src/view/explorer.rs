@@ -481,7 +481,11 @@ pub(super) fn panel(
             body = body.child(error_row(lang, error, t));
         }
         discard_dialog(s, ChangesSurface::List, t, kit, layer);
-        body = body.child(changes(s, t, kit, layer, overlay));
+        const PANEL: &str = "explorer-changes-panel";
+        body = body
+            .key(PANEL)
+            .child(changes(s, t, kit, layer, overlay))
+            .children(super::commits::section(s, PANEL, t));
     }
     if let ExplorerTab::Plugin {
         plugin_id,
@@ -842,6 +846,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             return menu
                 .on_close(|s: &mut State| s.explorer_model_mut().menu = None)
                 .build(kit, layer)
+                .grow(1.)
                 .shrink()
                 .min_h(0.);
         }

@@ -124,6 +124,39 @@ pub(crate) struct DiffMenu {
     pub(crate) line: Option<DiffSource>,
 }
 
+/// One of the diffs of a workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DiffDocument {
+    Working,
+    Commit(String),
+}
+
+/// What is selected in a diff, and the menu of its source.
+#[derive(Clone, Debug)]
+pub(crate) struct DiffView {
+    pub(crate) menu: Option<DiffMenu>,
+    /// The side of a split diff that is selected in, or `None` for both.
+    pub(crate) side: Option<paseo_protocol::ReviewCommentSide>,
+    /// The side of a split diff that was pressed last.
+    pub(crate) drag: paseo_protocol::ReviewCommentSide,
+    /// A press is still selecting in the diff.
+    pub(crate) dragging: bool,
+    /// The selection ends in the header of a hunk, which is of neither side.
+    pub(crate) on_header: bool,
+}
+
+impl Default for DiffView {
+    fn default() -> Self {
+        Self {
+            menu: None,
+            side: Some(paseo_protocol::ReviewCommentSide::New),
+            drag: paseo_protocol::ReviewCommentSide::New,
+            dragging: false,
+            on_header: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Model {
     sheet: Option<ExplorerSheet>,
@@ -137,16 +170,9 @@ pub(crate) struct Model {
     pub(crate) comparison: CheckoutDiffMode,
     pub(crate) comparison_open: Option<ChangesSurface>,
     pub(crate) collapsed_diffs: BTreeSet<String>,
-    /// The open menu of the diff's source.
-    pub(crate) diff_menu: Option<DiffMenu>,
-    /// The side of a split diff that is selected in, or `None` for both.
-    pub(crate) diff_side: Option<paseo_protocol::ReviewCommentSide>,
-    /// The side of a split diff that was pressed last.
-    pub(crate) diff_drag: paseo_protocol::ReviewCommentSide,
-    /// A press is still selecting in the diff.
-    pub(crate) diff_dragging: bool,
-    /// The selection of the diff ends in the header of a hunk, which is of neither side.
-    pub(crate) diff_on_header: bool,
+    /// Of the working diff.
+    pub(crate) diff_view: DiffView,
+    pub(crate) commits: crate::commits::Commits,
     pub(crate) changes: Option<Result<Arc<Vec<paseo_protocol::checkout::ParsedDiffFile>>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
@@ -184,11 +210,8 @@ impl Default for Model {
             comparison_open: None,
             pending_discard: None,
             collapsed_diffs: BTreeSet::new(),
-            diff_menu: None,
-            diff_side: Some(paseo_protocol::ReviewCommentSide::New),
-            diff_drag: paseo_protocol::ReviewCommentSide::New,
-            diff_dragging: false,
-            diff_on_header: false,
+            diff_view: DiffView::default(),
+            commits: Default::default(),
             changes: None,
             expanded: BTreeSet::new(),
             selected: None,
@@ -235,6 +258,20 @@ pub(crate) fn under(path: &str, base: &str) -> bool {
 }
 
 impl Model {
+    pub(crate) fn view(&self, document: &DiffDocument) -> Option<&DiffView> {
+        match document {
+            DiffDocument::Working => Some(&self.diff_view),
+            DiffDocument::Commit(sha) => self.commits.view(sha),
+        }
+    }
+
+    pub(crate) fn view_mut(&mut self, document: &DiffDocument) -> &mut DiffView {
+        match document {
+            DiffDocument::Working => &mut self.diff_view,
+            DiffDocument::Commit(sha) => self.commits.view_mut(sha),
+        }
+    }
+
     pub(crate) fn stop_changes(
         &mut self,
         workspace: &str,
@@ -972,6 +1009,7 @@ impl State {
         }
         self.sync_pull_request();
         self.sync_children();
+        self.sync_commits();
         let needed = self.page == Page::Workspace
             && self.is_connected()
             && ((self.explorer_open() && self.explorer_tab() == ExplorerTab::Changes)
@@ -1447,6 +1485,7 @@ impl State {
     pub(crate) fn fail_explorer(&mut self, message: &str) {
         for m in self.explorers.values_mut() {
             m.pull_request.fail(message);
+            m.commits.fail(message);
             if m.search_request.take().is_some() {
                 m.matches.clear();
                 m.search_error = Some(message.into());
@@ -1472,6 +1511,12 @@ impl State {
         result: Result<ExplorerReply, String>,
     ) {
         if matches!(result, Ok(ExplorerReply::CheckoutUpdated)) {
+            if let Some(m) = self.explorers.get_mut(id) {
+                m.commits.expire();
+            }
+            if id == self.selected_workspace {
+                self.sync_commits();
+            }
             if id == self.selected_workspace
                 && self
                     .explorer_model()
@@ -1482,6 +1527,9 @@ impl State {
             return;
         }
         let Some(result) = self.apply_pull_request(id, generation, result) else {
+            return;
+        };
+        let Some(result) = self.apply_commits(id, generation, result) else {
             return;
         };
         let Some(m) = self.explorers.get_mut(id) else {

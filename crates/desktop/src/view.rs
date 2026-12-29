@@ -12,6 +12,7 @@ mod changelog;
 mod command_center;
 pub(crate) mod composer;
 mod diagnostics;
+mod commits;
 mod diff;
 mod explorer;
 mod header_actions;

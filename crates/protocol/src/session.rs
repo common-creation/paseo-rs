@@ -1975,6 +1975,10 @@ pub enum SessionInboundMessage {
     WorkspaceBaseBranchSet(Box<WorkspaceBaseBranchSetRequestPayload>),
     #[serde(rename = "checkout.diff.get.request")]
     CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
+    #[serde(rename = "checkout.commits.list.request")]
+    CheckoutCommitsList(Box<CheckoutCommitsListRequestPayload>),
+    #[serde(rename = "checkout.commits.file_diff.request")]
+    CheckoutCommitFileDiff(Box<CheckoutCommitFileDiffRequestPayload>),
     #[serde(rename = "subscribe_checkout_diff_request")]
     SubscribeCheckoutDiffRequest(Box<SubscribeCheckoutDiffRequestPayload>),
     #[serde(rename = "unsubscribe_checkout_diff_request")]
@@ -2929,6 +2933,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout.diff.get.response")]
     CheckoutDiffGetResponse {
         payload: Box<CheckoutDiffGetResponsePayload>,
+    },
+    #[serde(rename = "checkout.commits.list.response")]
+    CheckoutCommitsListResponse {
+        payload: Box<CheckoutCommitsListResponsePayload>,
+    },
+    #[serde(rename = "checkout.commits.file_diff.response")]
+    CheckoutCommitFileDiffResponse {
+        payload: Box<CheckoutCommitFileDiffResponsePayload>,
     },
     #[serde(rename = "subscribe_checkout_diff_response")]
     SubscribeCheckoutDiffResponse {
@@ -5883,6 +5895,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_merge_from_base_request"
                         | "workspace.base_branch.set.request"
                         | "checkout.diff.get.request"
+                        | "checkout.commits.list.request"
+                        | "checkout.commits.file_diff.request"
                         | "subscribe_checkout_diff_request"
                         | "unsubscribe_checkout_diff_request"
                         | "diff.subscribe.request"
@@ -6206,6 +6220,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_merge_from_base_response"
                     | "workspace.base_branch.set.response"
                     | "checkout.diff.get.response"
+                    | "checkout.commits.list.response"
+                    | "checkout.commits.file_diff.response"
                     | "subscribe_checkout_diff_response"
                     | "checkout_diff_update"
                     | "diff.subscribe.response"
@@ -6558,6 +6574,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutMergeFromBase(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutCommitsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutCommitFileDiff(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::DiffSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)

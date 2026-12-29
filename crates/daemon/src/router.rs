@@ -1702,6 +1702,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
         | SessionInboundMessage::CheckoutRefresh { .. }
         | SessionInboundMessage::CheckoutDiffGet(_)
+        | SessionInboundMessage::CheckoutCommitsList(_)
+        | SessionInboundMessage::CheckoutCommitFileDiff(_)
         | SessionInboundMessage::SubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::DiffSubscribe(_)
@@ -2019,6 +2021,8 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::CheckoutMergeFromBase(_) => "checkout_merge_from_base_request",
         SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
         SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
+        SessionInboundMessage::CheckoutCommitsList(_) => "checkout.commits.list.request",
+        SessionInboundMessage::CheckoutCommitFileDiff(_) => "checkout.commits.file_diff.request",
         SessionInboundMessage::SubscribeCheckoutDiffRequest(_) => "subscribe_checkout_diff_request",
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => {
             "unsubscribe_checkout_diff_request"
@@ -3333,6 +3337,12 @@ fn request_handler(
         }
         SessionInboundMessage::CheckoutDiffGet(payload) => {
             services.workspace.git().handle_diff(&ctx, *payload).await;
+        }
+        SessionInboundMessage::CheckoutCommitsList(payload) => {
+            services.workspace.git().handle_commits_list(&ctx, *payload).await;
+        }
+        SessionInboundMessage::CheckoutCommitFileDiff(payload) => {
+            services.workspace.git().handle_commit_file_diff(&ctx, *payload).await;
         }
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => {
             services.workspace.git().subscribe_diff(&ctx, *payload).await;

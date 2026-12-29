@@ -988,6 +988,31 @@ pub fn checkout_diff_get_request(
     }))
 }
 
+pub fn checkout_commits_list_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutCommitsList(Box::new(
+        paseo_protocol::CheckoutCommitsListRequestPayload {
+            cwd: cwd.to_owned(),
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+pub fn checkout_commit_file_diff_request(
+    request_id: &str,
+    cwd: &str,
+    sha: &str,
+    path: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutCommitFileDiff(Box::new(
+        paseo_protocol::CheckoutCommitFileDiffRequestPayload {
+            cwd: cwd.to_owned(),
+            sha: sha.to_owned(),
+            path: path.to_owned(),
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
 pub fn subscribe_checkout_diff_request(
     request_id: &str,
     cwd: &str,
@@ -2088,6 +2113,17 @@ mod tests {
                 }
             )),
             json!({"type":"checkout.diff.get.request","cwd":"/repo","compare":{"mode":"base","baseRef":"main","ignoreWhitespace":false},"requestId":"r"})
+        );
+
+        assert_eq!(
+            wire(checkout_commits_list_request("r", "/repo")),
+            json!({"type":"checkout.commits.list.request","cwd":"/repo","requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_commit_file_diff_request(
+                "r", "/repo", "abc", "a b"
+            )),
+            json!({"type":"checkout.commits.file_diff.request","cwd":"/repo","sha":"abc","path":"a b","requestId":"r"})
         );
 
         assert_eq!(

@@ -519,3 +519,48 @@ fn a_registered_panel_of_another_plugin_opens_as_its_plugin_resolved_it() {
     s.plugin_runtime_snapshots.clear();
     assert_eq!(error(open(&mut s, WS, panel, params, resolved)), unknown);
 }
+
+#[test]
+fn the_diff_of_a_commit_is_open_once_and_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-layout.json");
+    let restart = || {
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("srv", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        s
+    };
+    let mut s = restart();
+    let panel = "paseo/commit-diff";
+    let sha = json!({ "sha": "0123456789abcdef" });
+    let opened = open(&mut s, WS, panel, sha.clone(), json!({})).unwrap();
+    let id = opened.unwrap().tab_id;
+    let layout = read(&s, WS);
+    let shown = tab(&layout, &id);
+    assert_eq!(shown.panel_id, panel);
+    assert_eq!(json!(shown.params), sha);
+    assert_eq!(shown.title, "0123456");
+    assert_eq!(shown.locations, ["workspace", "explorer"]);
+    let again = open(&mut s, WS, panel, sha, json!({})).unwrap();
+    assert_eq!(again.unwrap().tab_id, id);
+    let other = open(&mut s, WS, panel, json!({ "sha": "fedcba" }), json!({}));
+    assert_ne!(other.unwrap().unwrap().tab_id, id);
+    for params in [
+        json!({}),
+        json!({ "sha": 1 }),
+        json!({ "sha": "a", "path": "b" }),
+    ] {
+        let refused = error(open(&mut s, WS, panel, params, json!({})));
+        assert!(refused.contains("does not accept"), "{refused}");
+    }
+    // The commits themselves stay listed.
+    s.toggle_commits();
+    assert!(s.commits_open());
+    s.flush_layout();
+    let mut restored = restart();
+    let tabs = read(&restored, WS).tabs;
+    assert!(tabs.iter().all(|tab| tab.panel_id != panel));
+    crate::state::select_workspace(&mut restored, WS);
+    assert!(restored.commits_open());
+}

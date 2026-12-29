@@ -1,6 +1,7 @@
 //! The rows of the diff, and the source that is selected in them (upstream
 //! `git/diff-document/{model,hit-testing}`).
 use super::{NEW_SOURCE, OLD_SOURCE, SOURCE, split_rows};
+use crate::explorer::DiffDocument;
 use crate::preferences::DiffLayout;
 use paseo_protocol::ReviewCommentSide;
 use paseo_protocol::checkout::{DiffFileStatus, DiffLine, DiffLineType, ParsedDiffFile};
@@ -8,6 +9,7 @@ use rune::VirtualDocumentEndpoint;
 use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 pub(super) struct Rows {
+    document: DiffDocument,
     files: Arc<Vec<ParsedDiffFile>>,
     layout: DiffLayout,
     rows: Vec<Row>,
@@ -43,6 +45,7 @@ pub(super) enum Shown<'a> {
 
 impl Rows {
     pub(super) fn new(
+        document: DiffDocument,
         files: &Arc<Vec<ParsedDiffFile>>,
         layout: DiffLayout,
         collapsed: &BTreeSet<String>,
@@ -89,10 +92,15 @@ impl Rows {
             }
         }
         Self {
+            document,
             files: files.clone(),
             layout,
             rows,
         }
+    }
+
+    pub(super) fn document(&self) -> &DiffDocument {
+        &self.document
     }
 
     pub(super) fn layout(&self) -> DiffLayout {
@@ -106,13 +114,18 @@ impl Rows {
     pub(super) fn key(&self, index: usize) -> String {
         let row = &self.rows[index];
         let path = &self.files[row.file].path;
+        // The headers of the working diff are scrolled to by their keys.
+        let diff = match self.document {
+            DiffDocument::Working => WORKING,
+            DiffDocument::Commit(_) => COMMIT,
+        };
         match &row.kind {
-            Kind::File => super::header_key(path),
-            Kind::Notice(_) => format!("working-diff-notice-{path}"),
-            Kind::Hunk(hunk) => format!("{HUNK}{hunk}-{path}"),
+            Kind::File => format!("{diff}header-{path}"),
+            Kind::Notice(_) => format!("{diff}notice-{path}"),
+            Kind::Hunk(hunk) => format!("{diff}{HUNK}{hunk}-{path}"),
             Kind::Line(line) => {
                 let [left, right] = line.lines.map(|line| line.map_or(-1, |line| line as i64));
-                format!("working-diff-line-{}-{left}-{right}-{path}", line.hunk)
+                format!("{diff}line-{}-{left}-{right}-{path}", line.hunk)
             }
         }
     }
@@ -187,11 +200,15 @@ impl Rows {
     }
 }
 
-const HUNK: &str = "working-diff-hunk-";
+const WORKING: &str = "working-diff-";
+const COMMIT: &str = "commit-diff-";
+const HUNK: &str = "hunk-";
 
 /// Whether the row with this key is the header of a hunk.
 pub(super) fn is_hunk(key: &str) -> bool {
-    key.starts_with(HUNK)
+    let row = key.strip_prefix(WORKING);
+    let row = row.or_else(|| key.strip_prefix(COMMIT));
+    row.is_some_and(|row| row.starts_with(HUNK))
 }
 
 /// A row and the column in it.
@@ -246,7 +263,12 @@ mod tests {
             }],
             status: None,
         }];
-        Rows::new(&Arc::new(files), layout, &BTreeSet::new())
+        Rows::new(
+            DiffDocument::Working,
+            &Arc::new(files),
+            layout,
+            &BTreeSet::new(),
+        )
     }
 
     #[test]
