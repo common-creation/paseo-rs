@@ -6,9 +6,10 @@ use crate::{
         ChangesSurface, DiffDocument as Document, DiffMenu, DiffSource, DiffView, ExplorerTab,
         PendingDiscard,
     },
-    i18n::{Lang, tr},
+    i18n::{Lang, tr, trf},
     icons,
     preferences::DiffLayout,
+    sidebar_model::compact_count,
     theme::{Theme, type_scale},
 };
 use paseo_protocol::ReviewCommentSide;
@@ -18,13 +19,12 @@ use rune::{
     Span, Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::{
-    Kit, MenuItem, context_menu,
+    Kit, Menu, MenuItem, context_menu,
     syntax::{Syntax, SyntaxTheme},
 };
 
 use super::ScrollBarExt;
 use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparison_link};
-use super::icon_button;
 use super::review::{FileReview, feedback, number_column};
 use crate::sideways::FileScroll;
 use rows::{Rows, Shown};
@@ -214,6 +214,8 @@ fn document(state: &State, of: &Document, t: &Theme, kit: &Kit, layer: &mut Vec<
     source_menu(state, of, document, kit, layer)
 }
 
+/// How high the header of a file is (upstream `DIFF_FILE_HEADER_HEIGHT`).
+const HEADER: f32 = 30.;
 /// How high the scroll bar at the end of a file is.
 const SIDEWAYS_BAR: f32 = 10.;
 
@@ -279,7 +281,124 @@ fn open_menu(
         point,
         selected,
         line,
+        file: None,
     });
+}
+
+/// The menu of the header of a file (upstream `FileHeaderMenu`).
+fn file_menu(state: &State, file: &ParsedDiffFile, copy: u32, menu: Menu) -> Menu {
+    let lang = state.settings.lang();
+    let of = Document::Working(copy);
+    let item = |key: &str, label: String, glyph, act: fn(&mut State, &str, &mut Tx)| {
+        let (of, path) = (of.clone(), file.path.clone());
+        MenuItem::new(label)
+            .key(format!("diff-file-{key}"))
+            .icon(glyph)
+            .on_select_tx(move |state: &mut State, tx| {
+                view_mut(state, &of).menu = None;
+                act(state, &path, tx);
+            })
+    };
+    let label = |label: &'static str| tr(lang, label).to_owned();
+    let exists = !file.is_deleted;
+    let mut menu = menu.label(tr(lang, "ファイル操作"));
+    if exists {
+        menu = menu
+            .item(item(
+                "open",
+                label("ファイルを開く"),
+                &icons::FILE_TEXT,
+                |state, path, _| state.open_diff_file(path),
+            ))
+            .separator();
+    }
+    menu = menu
+        .item(item(
+            "copy-path",
+            label("パスをコピー"),
+            &icons::COPY,
+            |state, path, tx| {
+                if let Some(file) = state.diff_file(path) {
+                    state.copy_file_path(file.absolute, false, tx);
+                }
+            },
+        ))
+        .item(item(
+            "copy-relative-path",
+            label("相対パスをコピー"),
+            &icons::COPY,
+            |state, path, tx| {
+                if let Some(file) = state.diff_file(path) {
+                    let path = file.in_workspace.unwrap_or_else(|| path.to_owned());
+                    state.copy_file_path(path, true, tx);
+                }
+            },
+        ));
+    if state.row_actions.local {
+        let label = trf(lang, "{0}で表示", &[crate::editors::FILE_MANAGER.1]);
+        menu = menu.item(item(
+            "reveal",
+            label,
+            &icons::FOLDER_OPEN,
+            |state, path, _| {
+                if let Some(file) = state.diff_file(path) {
+                    state.reveal_in_file_manager(file.absolute);
+                }
+            },
+        ));
+    }
+    if exists {
+        menu = menu.item(item(
+            "download",
+            label("ダウンロード"),
+            &icons::DOWNLOAD,
+            |state, path, _| {
+                if let Some(file) = state.diff_file(path) {
+                    state.explorer_download(file.target());
+                }
+            },
+        ));
+        if state.file_chat().is_some() {
+            let glyph = icons::named("message-square-plus");
+            menu = menu.item(item(
+                "add-to-chat",
+                label("チャットに追加"),
+                glyph,
+                |state, path, _| {
+                    if let Some(file) = state.diff_file(path) {
+                        state.explorer_add_to_chat(file.target());
+                    }
+                },
+            ));
+        }
+        if state.explorer_can_duplicate() {
+            let glyph = icons::named("copy-plus");
+            menu = menu.separator().item(item(
+                "duplicate",
+                label("複製"),
+                glyph,
+                |state, path, _| state.duplicate_diff_file(path),
+            ));
+        }
+    }
+    if state.can_discard_changes() {
+        let pending = PendingDiscard {
+            surface: ChangesSurface::Diff(copy),
+            path: file.path.clone(),
+            old_path: file.old_path.clone(),
+        };
+        menu = menu.separator().item(
+            MenuItem::new(label("変更を破棄"))
+                .key("diff-file-revert")
+                .icon(icons::named("undo-2"))
+                .danger(true)
+                .on_select(move |state: &mut State| {
+                    view_mut(state, &of).menu = None;
+                    state.request_discard(pending.clone());
+                }),
+        );
+    }
+    menu
 }
 
 /// The menu of the source (upstream `git/diff-document/source-context-menu`).
@@ -318,25 +437,35 @@ fn source_menu(state: &State, of: &Document, document: El, kit: &Kit, layer: &mu
     let selected = open.and_then(|menu| menu.selected.clone());
     let selected = selected.or_else(|| line.clone());
     let (all, closed) = (of.clone(), of.clone());
-    context_menu("diff-source-menu", document, open.map(|menu| menu.point))
-        .label(tr(lang, "ソースの操作"))
-        .item(copy("diff-source-copy", "コピー", selected))
-        .item(copy("diff-source-copy-line", "行をコピー", line))
-        .separator()
-        .item(
-            MenuItem::new(tr(lang, "すべて選択").to_owned())
-                .key("diff-source-select-all")
-                .on_select_tx(move |state: &mut State, tx| {
-                    let shown = side.unwrap_or_else(|| shown_side(state, &all));
-                    let view = view_mut(state, &all);
-                    view.menu = None;
-                    if layout == DiffLayout::Split {
-                        view.side = Some(shown);
-                    }
-                    tx.select_all_text(key.clone());
-                }),
-        )
-        .on_close(move |state: &mut State| view_mut(state, &closed).menu = None)
+    let menu = context_menu("diff-source-menu", document, open.map(|menu| menu.point));
+    let file = open.and_then(|menu| {
+        let files = state.explorer_model()?.changes.as_ref()?.as_ref().ok()?;
+        files
+            .iter()
+            .find(|file| Some(&file.path) == menu.file.as_ref())
+    });
+    let menu = match (of, file) {
+        (Document::Working(copy), Some(file)) => file_menu(state, file, *copy, menu),
+        _ => menu
+            .label(tr(lang, "ソースの操作"))
+            .item(copy("diff-source-copy", "コピー", selected))
+            .item(copy("diff-source-copy-line", "行をコピー", line))
+            .separator()
+            .item(
+                MenuItem::new(tr(lang, "すべて選択").to_owned())
+                    .key("diff-source-select-all")
+                    .on_select_tx(move |state: &mut State, tx| {
+                        let shown = side.unwrap_or_else(|| shown_side(state, &all));
+                        let view = view_mut(state, &all);
+                        view.menu = None;
+                        if layout == DiffLayout::Split {
+                            view.side = Some(shown);
+                        }
+                        tx.select_all_text(key.clone());
+                    }),
+            ),
+    };
+    menu.on_close(move |state: &mut State| view_mut(state, &closed).menu = None)
         .build(kit, layer)
         // Without a height of its own the document would not scroll.
         .grow(1.)
@@ -553,7 +682,7 @@ fn diff_row(
         Shown::File => {
             let view = view(state, of);
             let collapsed = view.is_some_and(|view| view.collapsed.contains(&file.path));
-            let working = tab.map(|tab| (tab, collapsed, state.can_discard_changes()));
+            let working = tab.map(|tab| (tab, collapsed));
             let header = header(lang, rows.key(index), file, working, t);
             let scroll = scroll.filter(|_| !collapsed && !file.hunks.is_empty());
             header.children(scroll.map(|scroll| sideways_viewport(scroll, gutter, rows.layout())))
@@ -747,103 +876,88 @@ fn message(label: &str, t: &Theme) -> El {
 
 /// `working` tells of the header of a working diff which of its tabs it is in, and whether its file
 /// is collapsed and can be discarded. That of a commit does nothing.
+/// The header of a file (upstream `FileHeader`). That of the working diff folds the file.
 fn header(
     lang: Lang,
     key: String,
     file: &ParsedDiffFile,
-    working: Option<(u32, bool, bool)>,
+    working: Option<(u32, bool)>,
     t: &Theme,
 ) -> El {
-    let (tab, collapsed, discard) = working.unwrap_or_default();
     let path = file.path.clone();
-    let title = match &file.old_path {
-        Some(old) => format!("{old} → {path}"),
-        None => path.clone(),
-    };
-    let (status, color) = if file.is_deleted {
-        (tr(lang, "削除"), t.diff_deletion)
-    } else if file.is_new {
-        (tr(lang, "新規"), t.diff_addition)
-    } else if file.old_path.is_some() {
-        (tr(lang, "名前変更"), t.foreground_muted)
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let (status, glyph, color) = if file.is_new {
+        ("新規", "square-plus", t.status_success)
+    } else if file.is_deleted {
+        ("削除", "square-minus", t.status_danger)
     } else {
-        (tr(lang, "変更"), t.foreground_muted)
+        ("変更", "square-dot", t.status_warning)
     };
-    let chevron = if collapsed {
-        &icons::CHEVRON_RIGHT
-    } else {
-        &icons::CHEVRON_DOWN
+    let status = tr(lang, status);
+    let count = |sign: char, count: f64, color| {
+        text(format!("{sign}{}", compact_count(count as u64)))
+            .font(type_scale::sm())
+            .color(color)
     };
-    let discard = discard.then(|| {
-        let pending = PendingDiscard {
-            surface: ChangesSurface::Diff(tab),
-            path: path.clone(),
-            old_path: file.old_path.clone(),
-        };
-        icon_button(
-            format!("working-diff-discard-{path}"),
-            &icons::TRASH_2,
-            tr(lang, "変更を破棄"),
-            24.,
-            14.,
-            t.foreground_muted,
-            t,
-        )
-        .on_press(move |state: &mut State| state.request_discard(pending.clone()))
-    });
-    let open = (working.is_some() && !file.is_deleted).then(|| {
-        let target = path.clone();
-        icon_button(
-            format!("working-diff-open-{path}"),
-            &icons::FILE,
-            tr(lang, "ファイルを開く"),
-            24.,
-            14.,
-            t.foreground_muted,
-            t,
-        )
-        .on_press(move |state: &mut State| state.open_diff_file(&target))
-    });
+    let stat = row()
+        .gap(4.)
+        .child(count('+', file.additions, t.status_success))
+        .child(count('-', file.deletions, t.status_danger));
     let header = row()
         .key(key)
-        .label(format!("{title} {status}"))
+        .label(format!("{path} {status}"))
+        .help(path.clone())
         .w_full()
-        .h(38.)
-        .px(12.)
+        .h(HEADER)
+        .pl(12.)
+        .pr(8.)
         .gap(8.)
         .center_y()
-        .fill(t.surface1)
-        .border_sides([0., 0., 1., 0.], t.border)
-        .children(working.map(|_| icon(chevron, 14.).color(t.foreground_muted)))
+        .fill(t.surface0)
+        .border_sides([0., 0., 1., 0.], t.border_accent)
         .child(
-            text(title.clone())
-                .font(type_scale::base())
-                .color(t.foreground)
+            row()
                 .grow(1.)
+                .shrink()
                 .min_w(0.)
-                .truncate()
-                .help(title),
+                .gap(4.)
+                .child(
+                    text(name.to_owned())
+                        .font(type_scale::base())
+                        .color(t.foreground)
+                        .shrink()
+                        .min_w(0.)
+                        .truncate(),
+                )
+                .child(
+                    text(folder.to_owned())
+                        .font(type_scale::base())
+                        .color(t.foreground_muted)
+                        .grow(1.)
+                        .w(0.)
+                        .min_w(0.)
+                        .truncate(),
+                ),
         )
-        .child(text(status).font(type_scale::sm()).color(color))
-        .child(
-            text(format!("+{}", file.additions))
-                .font(type_scale::code())
-                .color(t.diff_addition),
-        )
-        .child(
-            text(format!("−{}", file.deletions))
-                .font(type_scale::code())
-                .color(t.diff_deletion),
-        )
-        .children(open)
-        .children(discard);
-    if working.is_none() {
+        .child(stat)
+        .child(icon(icons::named(glyph), 14.).color(color));
+    let Some((tab, collapsed)) = working else {
         return header;
-    }
+    };
+    let target = path.clone();
     header
         .role("button")
+        .expanded(!collapsed)
         .hover_fill(t.surface_hover)
         .on_press(move |state: &mut State| state.toggle_diff_file(tab, &path))
+        .on_secondary_press(move |state: &mut State, point, _| {
+            view_mut(state, &Document::Working(tab)).menu = Some(DiffMenu {
+                point,
+                selected: None,
+                line: None,
+                file: Some(target.clone()),
+            });
+        })
 }
 
 fn hunk_header(

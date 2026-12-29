@@ -596,7 +596,7 @@ pub(crate) fn is_absolute_link_path(value: &str) -> bool {
 }
 
 /// Windows host path syntax: a drive-letter (`C:/...`, `C:\...`) or UNC (`\\server\share`) path.
-fn is_windows_absolute_path(value: &str) -> bool {
+pub(crate) fn is_windows_absolute_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     value.starts_with("\\\\")
         || (bytes.len() >= 3
@@ -952,6 +952,29 @@ pub(crate) fn resolve_path(workspace: Option<&str>, path: &str) -> Option<PathBu
         return Some(resolved);
     }
     expand_path(workspace, path).map(|resolved| collapse_path(&resolved))
+}
+
+/// The path of a directory's entry on the host that has the directory, whose separators can
+/// differ from the ones here (upstream `buildAbsoluteExplorerPath`).
+pub(crate) fn entry_path(root: &str, entry: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() || is_absolute_link_path(entry) {
+        return entry.into();
+    }
+    let separator = if root.contains('\\') { '\\' } else { '/' };
+    let mut path = root.trim_end_matches(['/', '\\']).to_owned();
+    let mut entry = entry
+        .split(['/', separator])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .peekable();
+    if entry.peek().is_none() {
+        return root.into();
+    }
+    for part in entry {
+        path.push(separator);
+        path.push_str(part);
+    }
+    path
 }
 
 /// `resolved` relative to the workspace root, with `.` for the root itself and `/` separators;

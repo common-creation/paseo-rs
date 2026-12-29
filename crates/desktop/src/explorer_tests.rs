@@ -281,7 +281,8 @@ fn uncommitted_changes_are_discarded_after_a_confirmation() {
     // The diff asks for itself, so it also works with the explorer closed.
     rt.state.set_explorer_open(false);
     rt.frame(1.);
-    rt.click("working-diff-discard-src/main.rs");
+    file_menu(&mut rt, "src/main.rs");
+    rt.click("diff-file-revert");
     rt.frame(1.2);
     rt.click("changes-discard-confirm");
     assert_eq!(discarded().unwrap().0, "src/main.rs");
@@ -1343,7 +1344,8 @@ fn a_file_opens_from_its_diff() {
     s.settings.open_in_side_pane = [OpenSource::DiffFiles].into();
     let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
     rt.frame(0.);
-    rt.click(&format!("working-diff-open-{path}"));
+    file_menu(&mut rt, &path);
+    rt.click("diff-file-open");
     let panes = panes(&rt.state);
     assert_eq!(
         panes.last().unwrap().1,
@@ -1405,6 +1407,214 @@ fn opening_to_the_side_takes_an_open_tab_along() {
     };
     assert_eq!((left, &right[..]), (&main, &[file, diff.clone()][..]));
     assert_eq!(s.active_slot(), Some(diff));
+}
+
+/// Opens the menu of the header of a file in the working diff.
+fn file_menu(rt: &mut rune::Runtime<State>, path: &str) {
+    let key = format!("working-diff-header-{path}");
+    let elements = rt.elements();
+    let header = elements.iter().find(|e| e.key.as_ref() == Some(&key));
+    let [x, y, w, h] = header.unwrap().rect;
+    rt.secondary_down(x + w / 2., y + h / 2.);
+    rt.secondary_up(x + w / 2., y + h / 2.);
+    rt.frame(1.);
+}
+
+#[test]
+fn the_header_of_a_file_tells_what_changed_and_has_its_actions() {
+    let actions = [
+        "open",
+        "copy-path",
+        "copy-relative-path",
+        "reveal",
+        "download",
+        "duplicate",
+        "revert",
+    ];
+    let shown = |rt: &rune::Runtime<State>| -> Vec<&str> {
+        let found = |key: &&str| rt.find(&format!("diff-file-{key}")).is_some();
+        actions.into_iter().filter(found).collect()
+    };
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    s.set_explorer_open(false);
+    s.row_actions.local = true;
+    let Some(Ok(files)) = &mut s.explorer_model_mut().changes else {
+        unreachable!()
+    };
+    let files = std::sync::Arc::make_mut(files);
+    files.retain(|file| file.path == "src/main.rs");
+    files[0].hunks.clear();
+    files[0].additions = 1234.;
+    let mut gone = files[0].clone();
+    gone.path = "gone.rs".into();
+    gone.is_deleted = true;
+    files.push(gone);
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.);
+    let elements = rt.elements();
+    let texts: Vec<_> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
+    for text in ["main.rs", "src", "+1.2k", "gone.rs"] {
+        assert!(texts.contains(&text), "{text}: {texts:?}");
+    }
+    file_menu(&mut rt, "src/main.rs");
+    assert_eq!(
+        shown(&rt),
+        [
+            "open",
+            "copy-path",
+            "copy-relative-path",
+            "reveal",
+            "download",
+            "duplicate"
+        ]
+    );
+    rt.click("diff-file-copy-relative-path");
+    rt.frame(2.);
+    assert!(working_view(&rt).menu.is_none());
+    assert_eq!(
+        clipboard.text().as_deref().map(|text| &**text),
+        Some("src/main.rs")
+    );
+    assert_eq!(
+        crate::sidebar_archive::take_toast(&mut rt.state).as_deref(),
+        Some("相対パスをコピーしました")
+    );
+    assert!(working_view(&rt).collapsed.is_empty());
+    // Nothing is left of a deleted file to open.
+    file_menu(&mut rt, "gone.rs");
+    assert_eq!(shown(&rt), ["copy-path", "copy-relative-path", "reveal"]);
+}
+
+#[test]
+fn a_file_of_the_diff_is_found_from_the_directory_of_the_workspace() {
+    use paseo_protocol::OptionalNullable::{self, Missing, Null, Value};
+    let (mut s, rx) = fixture();
+    s.server_info.as_mut().unwrap().features = ["fsEntryDuplicate".into()].into();
+    let id = s.selected_workspace.clone();
+    let place = |s: &mut State, path: &str, root: &str, cwd: OptionalNullable<String>| {
+        let ws = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+        ws.path = path.into();
+        let git = ws.git.get_or_insert_default();
+        git.repo_root = Some(root.into());
+        git.worktree_relative_cwd = cwd;
+    };
+    let find = |s: &State, path: &str| {
+        let file = s.diff_file(path).unwrap();
+        (file.target().to_owned(), file.absolute)
+    };
+    let own = ("src/a.rs".to_owned(), "/repo/app/src/a.rs".to_owned());
+    let other = ("/repo/apple/a.rs".to_owned(), "/repo/apple/a.rs".to_owned());
+    for (path, cwd) in [
+        ("/repo/app", Missing),
+        ("/repo/app", Value("app".into())),
+        ("/link", Value("app".into())),
+    ] {
+        place(&mut s, path, "/repo", cwd);
+        assert_eq!(find(&s, "app/src/a.rs"), own);
+        assert_eq!(find(&s, "apple/a.rs"), other);
+    }
+    place(&mut s, "/elsewhere", "/repo", Null);
+    assert_eq!(find(&s, "apple/a.rs"), other);
+    place(&mut s, r"C:\repo\App", r"C:\repo", Value("App".into()));
+    assert_eq!(find(&s, "app/src/a.rs").0, "src/a.rs");
+    assert_eq!(find(&s, "lib/a.rs").0, r"C:\repo\lib\a.rs");
+    place(&mut s, "/repo", "/repo", Value(String::new()));
+    assert_eq!(find(&s, "apple/a.rs").0, "apple/a.rs");
+
+    place(&mut s, "/repo/app", "/repo", Missing);
+    rx.try_iter().for_each(drop);
+    s.duplicate_diff_file("app/src/a.rs");
+    s.duplicate_diff_file("apple/a.rs");
+    let sent: Vec<_> = rx
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::ExplorerDuplicate {
+                cwd,
+                path,
+                generation,
+                ..
+            } => Some((cwd, path, generation)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((&*sent[0].0, &*sent[0].1), ("/repo/app", "src/a.rs"));
+    assert_eq!((&*sent[1].0, &*sent[1].1), ("/repo", "apple/a.rs"));
+    // The explorer does not read a folder it does not have.
+    s.apply_explorer(
+        &s.selected_workspace.clone(),
+        "apple/a.rs",
+        sent[1].2,
+        Ok(ExplorerReply::Duplicated("apple/a copy.rs".into())),
+    );
+    assert!(
+        !rx.try_iter()
+            .any(|command| matches!(command, BridgeCommand::ExplorerList { .. }))
+    );
+    s.open_diff_file("app/src/a.rs");
+    let tab = |path: &str| {
+        crate::state::ActiveTab::Other(crate::state::WorkspaceTab::File { path: path.into() })
+    };
+    assert_eq!(s.active_tab, tab("src/a.rs"));
+    s.open_diff_file("apple/a.rs");
+    assert_eq!(s.active_tab, tab("/repo/apple/a.rs"));
+}
+
+#[test]
+fn a_file_attaches_to_the_chat_beside_it() {
+    use crate::state::{PaneDirection, WorkspaceTab, open_workspace_tab};
+    let mut s = State::default();
+    open_workspace_tab(&mut s, WorkspaceTab::NewAgent { id: 7 });
+    let first = s.selected_composer_key();
+    let left = s.selected_workspace_layout().unwrap().focused_pane_id;
+    let chat = |s: &State| s.file_chat().map(|(key, _)| key);
+    assert_eq!(chat(&s), first);
+    assert!(s.split_pane(PaneDirection::Right));
+    open_workspace_tab(&mut s, WorkspaceTab::NewAgent { id: 8 });
+    let second = s.selected_composer_key();
+    assert_ne!(first, second);
+    let parent = s.active_slot();
+    // The diff covers the second chat, so the first is the one that shows.
+    s.open_working_diff("");
+    let right = s.selected_workspace_layout().unwrap().focused_pane_id;
+    assert_eq!(chat(&s), first);
+    s.toggle_pane_maximized(right);
+    assert!(s.maximized_pane().is_some());
+    assert_eq!(chat(&s), first);
+    // A tab goes with the chat it was opened from.
+    let workspace = s.selected_workspace.clone();
+    s.remember_parent_tab(&workspace, parent);
+    assert_eq!(chat(&s), second);
+    s.explorer_add_to_chat("src/lib.rs");
+    assert_eq!(s.compose.attachments[second.as_ref().unwrap()].len(), 1);
+    // The chat comes to the front, whatever pane has it.
+    assert_eq!(s.selected_composer_key(), second);
+    s.open_working_diff("");
+    s.tab_parents.clear();
+    s.explorer_add_to_chat("src/lib.rs");
+    assert_eq!(s.selected_composer_key(), first);
+    assert_eq!(s.focused_pane_id(), Some(left));
+    assert_eq!(s.compose.attachments[first.as_ref().unwrap()].len(), 1);
+    // In a narrow window the diff covers the chat, as the Explorer does.
+    s.narrow_window.set(Some(true));
+    s.set_explorer_open(true);
+    s.open_explorer_target("src/lib.rs", true, OpenSource::Diffs, true);
+    assert!(s.explorer_sheet().is_some());
+    assert_eq!(chat(&s), first);
+    s.explorer_add_to_chat("src/main.rs");
+    assert_eq!(s.selected_composer_key(), first);
+    assert!(!s.explorer_open());
+    assert_eq!(s.compose.attachments[first.as_ref().unwrap()].len(), 2);
+    s.narrow_window.set(Some(false));
+    // Without a chat in sight there is none.
+    s.focus_pane(right);
+    s.open_working_diff("");
+    s.focus_pane(left);
+    open_workspace_tab(&mut s, WorkspaceTab::Setup);
+    assert_eq!(chat(&s), None);
 }
 
 #[test]
@@ -1514,7 +1724,8 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     assert_eq!(copied().as_deref(), Some("    serve(3000);"));
     assert!(working_view(&rt).menu.is_none());
     // A press beside the lines has none.
-    let header = texts(&rt, "working-diff-header-src/main.rs")[0];
+    let mut header = texts(&rt, "working-diff-header-src/main.rs")[0];
+    header[1] += 500.;
     press(&mut rt, header);
     settle(&mut rt);
     let menu = working_view(&rt).menu.clone().unwrap();
@@ -1596,7 +1807,8 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     assert_eq!(copied().as_deref(), Some("\n"));
     // Beside the lines, all of the side that is selected in.
     drag(&mut rt, old[1], old[3]);
-    let header = texts(&rt, "working-diff-header-src/main.rs")[0];
+    let mut header = texts(&rt, "working-diff-header-src/main.rs")[0];
+    header[1] += 500.;
     press(&mut rt, header);
     rt.frame(21.4);
     rt.frame(21.6);

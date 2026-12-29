@@ -7,7 +7,8 @@ use crate::{
     i18n::{Lang, tr, trf},
     preferences::{OpenSource, PullRequestLocation},
     state::{
-        ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab,
+        ActiveTab, ComposerDraftKey, ConnectionStatus, EXPLORER_PANE, Page, WorkspaceTab,
+        WorkspaceTabSlot, open_workspace_tab,
     },
 };
 use paseo_protocol::{CheckoutDiffMode, OptionalNullable};
@@ -123,6 +124,8 @@ pub(crate) struct DiffMenu {
     pub(crate) point: rune::PointerPress,
     pub(crate) selected: Option<String>,
     pub(crate) line: Option<DiffSource>,
+    /// The file whose header it was opened on. It has a menu of its own.
+    pub(crate) file: Option<String>,
 }
 
 /// One of the diffs of a workspace, and which of its tabs shows it.
@@ -576,13 +579,22 @@ impl State {
         }
     }
 
+    /// Where a file of the working diff is.
+    pub(crate) fn diff_file(&self, path: &str) -> Option<crate::sidebar_actions::DiffFile> {
+        let workspace = self.selected_workspace()?;
+        Some(crate::sidebar_actions::diff_file(workspace, path))
+    }
+
     /// Opens a file of the working diff, in place of the diff where that shows in a sheet.
     pub(crate) fn open_diff_file(&mut self, path: &str) {
+        let Some(file) = self.diff_file(path) else {
+            return;
+        };
         let sheet = self.explorer_sheet().is_some();
         if sheet {
             self.close_explorer_sheet();
         }
-        self.open_explorer_target(path, false, OpenSource::DiffFiles, sheet);
+        self.open_explorer_target(file.target(), false, OpenSource::DiffFiles, sheet);
     }
 
     pub(crate) fn explorer_sheet(&self) -> Option<&WorkspaceTab> {
@@ -1399,6 +1411,25 @@ impl State {
         }
     }
 
+    /// Duplicates a file of the working diff, which may lie outside the workspace's directory.
+    pub(crate) fn duplicate_diff_file(&mut self, path: &str) {
+        let Some(file) = self.diff_file(path) else {
+            return;
+        };
+        if let Some(path) = &file.in_workspace {
+            self.explorer_duplicate(path);
+        } else if self.explorer_can_duplicate() {
+            self.mutate_explorer(
+                |workspace, _, generation| BridgeCommand::ExplorerDuplicate {
+                    workspace,
+                    cwd: file.root,
+                    generation,
+                    path: path.into(),
+                },
+            );
+        }
+    }
+
     pub(crate) fn explorer_request_delete(&mut self, path: &str) {
         if self.explorer_can_edit() {
             self.explorer_model_mut().pending_delete = Some(path.into());
@@ -1422,24 +1453,75 @@ impl State {
         }
     }
 
-    pub(crate) fn explorer_chat_target(&self) -> bool {
-        use crate::state::{ActiveTab, WorkspaceTab};
-        matches!(
-            self.active_tab,
-            ActiveTab::Agent | ActiveTab::Other(WorkspaceTab::NewAgent { .. })
-        ) && self.workspace_composer_key().is_some()
+    /// The chat a file attaches to, with its tab unless that is the open one: the open one, the
+    /// one the open tab was opened from, or any in front of its pane, also while another pane is
+    /// maximized (upstream `resolveFocusedChatTarget`).
+    pub(crate) fn file_chat(&self) -> Option<(ComposerDraftKey, Option<WorkspaceTabSlot>)> {
+        if self.shows_chat() {
+            return Some((self.workspace_composer_key()?, None));
+        }
+        let layout = self.selected_workspace_layout()?;
+        // A sheet covers the tab that is open.
+        let sheet = self
+            .explorer_sheet()
+            .and(self.explorer_model()?.sheet.as_ref());
+        let (active, pane) = match sheet {
+            Some(sheet) => (
+                match &sheet.previous {
+                    ActiveTab::Agent => self
+                        .selected_agent()
+                        .map(|agent| WorkspaceTabSlot::Agent(agent.id.clone())),
+                    ActiveTab::Other(tab) => Some(WorkspaceTabSlot::Other(tab.clone())),
+                },
+                sheet.previous_pane,
+            ),
+            None => (self.active_slot(), None),
+        };
+        let pane = pane.unwrap_or(layout.focused_pane_id);
+        let parent = self
+            .tab_parents
+            .iter()
+            .find(|(workspace, tab, _)| {
+                *workspace == self.selected_workspace && Some(tab) == active.as_ref()
+            })
+            .map(|(_, _, parent)| parent)
+            .filter(|parent| layout.panes().any(|(pane, _)| pane.slots.contains(parent)));
+        let explorer = self.explorer_open() && matches!(self.explorer_tab(), ExplorerTab::Slot(_));
+        let shown = layout
+            .panes()
+            .map(|(pane, _)| pane)
+            .filter(|shown| shown.id != pane && (shown.id != EXPLORER_PANE || explorer))
+            .filter_map(|pane| pane.selected.as_ref());
+        active
+            .iter()
+            .chain(parent)
+            .chain(shown)
+            .find_map(|slot| Some((self.chat_key(slot)?, Some(slot.clone()))))
     }
 
+    /// Attaches a file and shows the chat that has it (upstream `useAddFileToChat`).
     pub(crate) fn explorer_add_to_chat(&mut self, path: &str) {
-        if self.explorer_chat_target()
-            && let Some(key) = self.workspace_composer_key()
-        {
+        if let Some((key, tab)) = self.file_chat() {
             crate::composer::attach_workspace_file(
                 self,
                 &key,
                 path,
                 crate::composer::WorkspaceFileSelection::WholeFile,
             );
+            if self.explorer_sheet().is_some() {
+                self.close_explorer_sheet();
+            }
+            let tab = tab.or_else(|| self.active_slot());
+            let pane = tab.as_ref().and_then(|tab| self.pane_of(tab));
+            if pane != Some(EXPLORER_PANE) {
+                self.uncover_workspace();
+            }
+            if let Some(pane) = pane {
+                self.focus_pane(pane);
+            }
+            if tab != self.active_slot() {
+                self.select_slot(tab);
+            }
         }
     }
 
@@ -1485,6 +1567,12 @@ impl State {
             Ok(_) => self.pending_editors.push(receive),
             Err(error) => self.explorer_model_mut().error = Some(error.to_string()),
         }
+    }
+
+    /// Shows a file in the file manager of this machine.
+    pub(crate) fn reveal_in_file_manager(&mut self, path: String) {
+        let editor = Some(crate::editors::FILE_MANAGER.0.into());
+        crate::sidebar_actions::open_file_in(self, editor, path, None);
     }
 
     pub(crate) fn explorer_open_external(&mut self, path: &str, directory: bool) {
@@ -1536,7 +1624,7 @@ impl State {
         items.extend([Copy, Relative]);
         if *kind == Kind::File {
             items.push(Download);
-            if self.explorer_chat_target() {
+            if self.file_chat().is_some() {
                 items.push(AddToChat);
             }
         }
@@ -1552,16 +1640,28 @@ impl State {
         items
     }
 
-    /// Pass the result to Rune’s tx.copy in the menu callback.
+    /// Copies a file's path and says so (upstream `createWorkspaceFileActions`).
+    pub(crate) fn copy_file_path(&mut self, path: String, relative: bool, tx: &mut rune::Tx) {
+        tx.copy_then(path, move |state: &mut State, result, _| {
+            if result.is_ok() {
+                let copied = if relative {
+                    "相対パスをコピーしました"
+                } else {
+                    "パスをコピーしました"
+                };
+                let message = tr(state.settings.lang(), copied);
+                crate::sidebar_archive::toast(state, message);
+            }
+        });
+    }
+
+    /// A path of the Explorer as [`Self::copy_file_path`] takes it.
     pub(crate) fn explorer_copy_path(&self, path: &str, relative: bool) -> String {
         if relative {
             return path.into();
         }
         self.selected_workspace().map_or_else(String::new, |ws| {
-            std::path::Path::new(&ws.path)
-                .join(path)
-                .to_string_lossy()
-                .into_owned()
+            crate::file_links::entry_path(&ws.path, path)
         })
     }
 
@@ -1739,6 +1839,13 @@ impl State {
             Ok(ExplorerReply::Deleted) => {
                 m.invalidate(path, None);
                 parent(path)
+            }
+            // A file of the diff may be in a folder the explorer does not show.
+            Ok(ExplorerReply::Duplicated(_)) if !m.listings.contains_key(parent(path)) => {
+                if id == self.selected_workspace {
+                    self.search_explorer();
+                }
+                return;
             }
             Ok(ExplorerReply::Duplicated(_)) => parent(path),
             Ok(ExplorerReply::Discarded(old_path)) => {

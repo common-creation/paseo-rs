@@ -15,7 +15,7 @@ use crate::composer;
 use crate::explorer::ExplorerTab;
 use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_model::{CheckKind, PrCheck, PrPipeline, PullRequestHint};
-use crate::state::{ComposerDraftKey, Page, WorkspaceTab, WorkspaceTabSlot};
+use crate::state::{ActiveTab, ComposerDraftKey, Page, WorkspaceTab, WorkspaceTabSlot};
 
 /// One workspace's pull request tab.
 #[derive(Debug, Default)]
@@ -470,22 +470,35 @@ impl State {
         self.explorer_model().map(|m| &m.pull_request)
     }
 
+    /// Whether the active tab is a chat.
+    pub(crate) fn shows_chat(&self) -> bool {
+        matches!(
+            self.active_tab,
+            ActiveTab::Agent | ActiveTab::Other(WorkspaceTab::NewAgent { .. })
+        ) && self.workspace_composer_key().is_some()
+    }
+
+    /// The composer of a chat's tab in the selected workspace.
+    pub(crate) fn chat_key(&self, slot: &WorkspaceTabSlot) -> Option<ComposerDraftKey> {
+        match slot {
+            WorkspaceTabSlot::Agent(id) => {
+                Some(ComposerDraftKey::new(&self.selected_workspace, id))
+            }
+            WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }) => {
+                Some(ComposerDraftKey::draft_tab(&self.selected_workspace, *id))
+            }
+            _ => None,
+        }
+    }
+
     /// The chat that gets what the pane adds: the open one, or under another tab the last one
     /// used.
     pub(crate) fn pull_request_chat(&self) -> Option<ComposerDraftKey> {
-        if self.explorer_chat_target() {
+        if self.shows_chat() {
             return self.workspace_composer_key();
         }
         self.last_chat()
-            .and_then(|slot| match slot {
-                WorkspaceTabSlot::Agent(id) => {
-                    Some(ComposerDraftKey::new(&self.selected_workspace, id))
-                }
-                WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }) => {
-                    Some(ComposerDraftKey::draft_tab(&self.selected_workspace, *id))
-                }
-                _ => None,
-            })
+            .and_then(|slot| self.chat_key(slot))
             .or_else(|| self.workspace_composer_key())
     }
 

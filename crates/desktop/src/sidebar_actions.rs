@@ -1576,6 +1576,69 @@ pub(crate) fn choose_editor(state: &mut State, editor_id: &str) {
     }
 }
 
+/// The workspace's directory from the repository's root, empty for the root itself and `None`
+/// outside it (upstream `resolveEffectiveWorktreeRelativeCwd`).
+fn directory_in_repository(git: &crate::state::GitSummary, workspace: &str) -> Option<String> {
+    use paseo_protocol::OptionalNullable;
+    match &git.worktree_relative_cwd {
+        OptionalNullable::Value(directory) => Some(directory.clone()),
+        OptionalNullable::Null => None,
+        OptionalNullable::Missing => Some(
+            git.repo_root
+                .as_deref()
+                .and_then(|root| file_links::relative_to(root, std::path::Path::new(workspace)))
+                .filter(|relative| relative != ".")
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// Where a file of the working diff is, which Git names from the repository's root.
+pub(crate) struct DiffFile {
+    /// The repository's root, or the workspace's directory while that is not known.
+    pub root: String,
+    pub absolute: String,
+    /// From the workspace's directory, `None` for a file outside it.
+    pub in_workspace: Option<String>,
+}
+
+impl DiffFile {
+    /// The path the file's tab and attachments have.
+    pub(crate) fn target(&self) -> &str {
+        self.in_workspace.as_deref().unwrap_or(&self.absolute)
+    }
+}
+
+/// Upstream `resolveWorktreeDiffFilePaths`.
+pub(crate) fn diff_file(workspace: &crate::state::Workspace, path: &str) -> DiffFile {
+    let git = workspace.git.as_ref();
+    let root = git
+        .and_then(|git| git.repo_root.as_deref())
+        .unwrap_or(&workspace.path);
+    let directory = git.map_or_else(
+        || Some(String::new()),
+        |git| directory_in_repository(git, &workspace.path),
+    );
+    let windows = [root, &workspace.path]
+        .into_iter()
+        .any(file_links::is_windows_absolute_path);
+    let in_workspace = directory.and_then(|directory| {
+        if directory.is_empty() {
+            return Some(path.to_owned());
+        }
+        let (head, rest) = path.split_at_checked(directory.len())?;
+        let same = head == directory || windows && head.eq_ignore_ascii_case(&directory);
+        rest.strip_prefix('/')
+            .filter(|rest| same && !rest.is_empty())
+            .map(str::to_owned)
+    });
+    DiffFile {
+        root: root.to_owned(),
+        absolute: file_links::entry_path(root, path),
+        in_workspace,
+    }
+}
+
 /// A file's path from the repository's root (upstream `resolveWorktreeRepoRelativeFilePath`),
 /// which the workspace may reach through a symlink.
 fn path_in_repository(
@@ -1583,17 +1646,8 @@ fn path_in_repository(
     workspace: &str,
     file: &std::path::Path,
 ) -> Option<String> {
-    use paseo_protocol::OptionalNullable;
     let root = git.repo_root.as_deref()?;
-    let directory = match &git.worktree_relative_cwd {
-        OptionalNullable::Value(directory) => Some(directory.clone()),
-        OptionalNullable::Null => None,
-        OptionalNullable::Missing => Some(
-            file_links::relative_to(root, std::path::Path::new(workspace))
-                .filter(|relative| relative != ".")
-                .unwrap_or_default(),
-        ),
-    };
+    let directory = directory_in_repository(git, workspace);
     match (directory, file_links::relative_to(workspace, file)) {
         (Some(directory), Some(relative)) if directory.is_empty() => Some(relative),
         (Some(directory), Some(relative)) => Some(format!("{directory}/{relative}")),
@@ -2835,7 +2889,7 @@ pub(crate) fn open_file_external(state: &mut State, path: String, cwd: Option<&s
 }
 
 /// Opens a path in the given editor. The file manager shows where it is.
-fn open_file_in(
+pub(crate) fn open_file_in(
     state: &mut State,
     editor_id: Option<String>,
     path: String,

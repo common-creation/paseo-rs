@@ -1165,7 +1165,9 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
                             Action::Download => s.explorer_download(&path),
                             Action::AddToChat => s.explorer_add_to_chat(&path),
                             Action::Copy | Action::Relative => {
-                                tx.copy(s.explorer_copy_path(&path, action == Action::Relative))
+                                let relative = action == Action::Relative;
+                                let path = s.explorer_copy_path(&path, relative);
+                                s.copy_file_path(path, relative, tx);
                             }
                             Action::Rename => s.explorer_begin_rename(&path),
                             Action::Duplicate => s.explorer_duplicate(&path),

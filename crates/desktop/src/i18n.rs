@@ -2196,6 +2196,7 @@ static EN: &[(&str, &str)] = &[
     ("直接作業します", "Work on it directly"),
     ("直接接続", "Direct connection"),
     ("相対パスをコピー", "Copy relative path"),
+    ("相対パスをコピーしました", "Relative path copied"),
     ("省略: {0}", "Trimmed: {0}"),
     ("破棄", "Discard"),
     ("確認", "Check"),
