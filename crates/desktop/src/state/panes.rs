@@ -567,6 +567,24 @@ impl State {
         layout.root.pane_node(*id)
     }
 
+    /// The pane that shows alone: the one with the focus in the focus mode and in a narrow window
+    /// (upstream `resolveSplitLayoutRoot`).
+    fn lone_pane(&self) -> Option<u64> {
+        let alone = self.focus_mode() || self.narrow_window.get() == Some(true);
+        let layout = self.selected_workspace_layout().filter(|_| alone)?;
+        Some(layout.main_pane_id())
+    }
+
+    /// The part of the split tree that is on screen.
+    pub(crate) fn shown_root(&self) -> Option<&SplitNode> {
+        let layout = self.selected_workspace_layout()?;
+        let shown = match self.lone_pane() {
+            Some(id) => layout.root.pane_node(id),
+            None => self.maximized_pane(),
+        };
+        Some(shown.unwrap_or(&layout.root))
+    }
+
     pub(crate) fn toggle_pane_maximized(&mut self, id: u64) {
         if self.can_maximize_pane()
             && self
@@ -594,10 +612,14 @@ impl State {
     /// there.
     pub(crate) fn viewed_panes(&self) -> impl Iterator<Item = (&Pane, bool)> {
         let explorer = self.explorer_shows_slot();
+        let alone = self.lone_pane();
         self.selected_workspace_layout()
             .into_iter()
             .flat_map(|layout| layout.panes())
-            .filter(move |(pane, _)| explorer || pane.id != EXPLORER_PANE)
+            .filter(move |(pane, _)| match pane.id {
+                EXPLORER_PANE => explorer,
+                id => alone.is_none_or(|alone| alone == id),
+            })
     }
 
     pub(crate) fn visible_panes(&self) -> impl Iterator<Item = &Pane> {
@@ -605,9 +627,9 @@ impl State {
             .selected_workspace_layout()
             .map(|layout| &layout.explorer)
             .filter(|_| self.explorer_shows_slot());
-        self.selected_workspace_layout()
+        self.shown_root()
             .into_iter()
-            .flat_map(|layout| self.maximized_pane().unwrap_or(&layout.root).leaves())
+            .flat_map(SplitNode::leaves)
             .chain(explorer)
     }
 
@@ -1104,6 +1126,57 @@ mod tests {
         assert!(!s.can_maximize_pane());
         s.toggle_focus_mode();
         assert!(s.maximized_pane().is_none());
+    }
+
+    #[test]
+    fn only_the_focused_pane_shows_in_the_focus_mode_and_in_a_narrow_window() {
+        let shown = |s: &State| {
+            let agents = |slots: Vec<Option<&Slot>>| -> Vec<String> {
+                let agents = slots
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|slot| slot.agent_id());
+                agents.map(str::to_owned).collect()
+            };
+            let visible = agents(s.visible_panes().map(|p| p.selected.as_ref()).collect());
+            let viewed = agents(s.viewed_panes().map(|(p, _)| p.selected.as_ref()).collect());
+            assert_eq!(visible, viewed);
+            visible
+        };
+        let mut s = two_agents();
+        assert_eq!(shown(&s), [B, A]);
+        s.toggle_focus_mode();
+        assert_eq!(shown(&s), [A]);
+        // The focus takes the view along.
+        assert!(s.focus_adjacent_pane(Left));
+        assert_eq!(shown(&s), [B]);
+        s.toggle_focus_mode();
+        assert_eq!(shown(&s), [B, A]);
+
+        let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let panes: Vec<_> = rt
+            .state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .collect();
+        let keys: Vec<_> = panes[..2]
+            .iter()
+            .map(|(p, _)| format!("pane-{}", p.id))
+            .collect();
+        let on_screen = |rt: &rune::Runtime<State>| -> Vec<bool> {
+            keys.iter().map(|key| rt.find(key).is_some()).collect()
+        };
+        assert_eq!(on_screen(&rt), [true, true]);
+        rt.update(|s, _| s.toggle_focus_mode());
+        rt.frame(0.);
+        assert_eq!(on_screen(&rt), [true, false]);
+        rt.update(|s, _| s.toggle_focus_mode());
+        rt.set_viewport((590., 800.), 1.);
+        rt.frame(0.);
+        assert_eq!(on_screen(&rt), [true, false]);
+        assert_eq!(shown(&rt.state), [B]);
     }
 
     #[test]

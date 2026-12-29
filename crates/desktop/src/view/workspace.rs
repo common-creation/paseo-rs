@@ -132,7 +132,7 @@ pub(super) fn main_pane(
     };
     let content = if let Some(layout) = split {
         // One pane, maximized or the only one beside the Explorer's, fills the workspace.
-        let root = state.maximized_pane().unwrap_or(&layout.root);
+        let root = state.shown_root().unwrap_or(&layout.root);
         let node = view.node(root, layout.focused_pane_id, layer);
         match root {
             SplitNode::Pane(_) => node.w_full().grow(1.),
