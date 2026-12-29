@@ -7949,6 +7949,7 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 label,
                 metadata: None,
                 source_key: None,
+                merge: Some(true),
             };
             let result = async {
                 manager_client(connector, &server_id)

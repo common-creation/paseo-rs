@@ -1,6 +1,7 @@
 mod client;
 pub(crate) mod link;
 mod route;
+mod scout;
 mod session;
 mod target;
 mod virtual_socket;
@@ -18,7 +19,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{
-    sync::{Mutex, broadcast},
+    sync::{Mutex, broadcast, watch},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -45,6 +46,9 @@ struct Saved {
     /// Other ways to the same daemon, which pairing links added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     others: Vec<String>,
+    /// Whether it joins a registration that has the same daemon already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge: bool,
 }
 
 /// What a saved connection is called. A host has no two with the same name.
@@ -93,6 +97,49 @@ impl Saved {
         self.host.server_id.0 = Some(offer.server_id.clone());
     }
 
+    fn joins(&self, first: &Self) -> bool {
+        self.merge && self.host.source.id == first.host.source.id
+    }
+
+    /// Takes over the ways of another registration of the same daemon, which were tried (upstream
+    /// `upsertHostConnectionInProfiles`).
+    fn take(&mut self, other: Self) {
+        let offer = other
+            .routes()
+            .find_map(|route| read_offer(route))
+            .map(|(offer, _)| offer);
+        let password = other
+            .routes()
+            .find_map(|route| target::parse(route).ok()?.password);
+        let count = self.others.len();
+        let mut routes: Vec<_> = self.routes().cloned().collect();
+        routes.retain(|route| match (&offer, read_offer(route)) {
+            (Some(offer), Some((saved, _))) => saved.key_hash() == offer.key_hash(),
+            _ => true,
+        });
+        let replaced = routes.len() <= count;
+        for route in &mut routes {
+            if let Some(password) = &password {
+                *route = target::with_password(route, password);
+            } else if replaced {
+                // The password was for the daemon with the other key.
+                *route = target::without_credentials(route);
+            }
+        }
+        for route in other.routes() {
+            let name = route_name(route);
+            match routes.iter_mut().find(|saved| route_name(saved) == name) {
+                Some(saved) => saved.clone_from(route),
+                None => routes.push(route.clone()),
+            }
+        }
+        self.connection = routes.remove(0);
+        self.others = routes;
+        if self.host.label.0.is_none() {
+            self.host.label = other.host.label;
+        }
+    }
+
     fn reset(&mut self) {
         self.host.status = if self.host.enabled {
             HostStatus::Connecting
@@ -108,6 +155,8 @@ struct State {
     rows: Vec<Saved>,
     tasks: HashMap<String, JoinHandle<()>>,
     live: HashMap<String, Arc<LiveLink>>,
+    /// The names of the connections that hosts are to move to.
+    chosen: HashMap<String, String>,
     stopping: bool,
 }
 
@@ -149,6 +198,7 @@ impl State {
         if let Some(task) = self.tasks.remove(id) {
             task.abort();
         }
+        self.chosen.remove(id);
     }
 }
 
@@ -163,6 +213,8 @@ pub(crate) struct ConnectedHostsService {
     load_failed: bool,
     state: Mutex<State>,
     changes: broadcast::Sender<Arc<HostDirectory>>,
+    /// Tells the hosts that saved connections changed.
+    rerouted: watch::Sender<()>,
 }
 
 fn load(path: &Path) -> Result<Vec<Saved>, ()> {
@@ -252,6 +304,7 @@ impl ConnectedHostsService {
                 ..Default::default()
             }),
             changes: broadcast::channel(128).0,
+            rerouted: watch::channel(()).0,
         })
     }
 
@@ -509,11 +562,45 @@ impl ConnectedHostsService {
             host,
             connection: input.connection,
             others: Vec::new(),
+            merge: input.merge == Some(true),
         });
         self.commit(&mut state, rows).await?;
         self.start(&mut state, index);
         self.changed(&state);
         Ok(state.summary(&state.rows[index]))
+    }
+
+    /// Has the registration at `first` take over the one at `index`, whose task ends with it.
+    async fn join(
+        self: &Arc<Self>,
+        state: &mut State,
+        first: usize,
+        index: usize,
+    ) -> Result<(), Error> {
+        let mut rows = state.rows.clone();
+        let other = rows.remove(index);
+        let gone = other.host.registration_id.clone();
+        let added = route_name(&other.connection);
+        let row = &mut rows[first];
+        row.take(other);
+        let id = row.host.registration_id.clone();
+        // A session that goes on stays until the added connection takes its place.
+        let live = state.live.contains_key(&id);
+        if !live {
+            row.reset();
+            row.host.error.0 = None;
+        }
+        self.commit(state, rows).await?;
+        state.tasks.remove(&gone);
+        if live {
+            state.chosen.extend(added.map(|name| (id, name)));
+            self.rerouted.send_replace(());
+        } else {
+            state.stop(&id, "host_offline");
+            self.start(state, first);
+        }
+        self.changed(state);
+        Ok(())
     }
 
     fn manages(&self, ctx: &SessionContext, row: &Saved) -> bool {
@@ -708,6 +795,7 @@ impl ConnectedHostsService {
             );
             self.start(&mut state, index);
         }
+        self.rerouted.send_replace(());
         self.changed(&state);
         Ok(state.summary(&state.rows[index]))
     }
@@ -741,4 +829,45 @@ impl ConnectedHostsService {
 async fn fail(ctx: &SessionContext, id: String, kind: &str, e: Error) {
     ctx.send_rpc_error(id, Some(kind.into()), e.message, Some(e.code))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(routes: &[&str]) -> Saved {
+        serde_json::from_value(serde_json::json!({
+            "registrationId": "hst", "source": {"id": "cli", "key": "k"}, "metadata": {},
+            "serverId": "srv", "label": null, "enabled": true, "status": "online",
+            "targetDescription": "", "lastOnlineAt": null, "nextRetryAt": null, "error": null,
+            "connection": routes[0], "others": routes[1..],
+        }))
+        .unwrap()
+    }
+
+    fn relay(key: &str, password: Option<&str>) -> String {
+        let uri = format!("relay://relay.example:443/srv?key={key}");
+        read_offer(&uri).expect("an address").0.uri(password)
+    }
+
+    #[test]
+    fn a_host_takes_over_the_ways_of_another_registration() {
+        let old = relay("a", Some("old"));
+        let mut host = saved(&[&old, "tcp://a:1?password=old"]);
+        host.take(saved(&["tcp://b:1"]));
+        assert_eq!(host.connection, old);
+        assert_eq!(host.others, ["tcp://a:1?password=old", "tcp://b:1"]);
+        // One address is saved once, and a new password is good for all.
+        host.take(saved(&["tcp://a:1?password=new"]));
+        assert_eq!(host.connection, relay("a", Some("new")));
+        assert_eq!(
+            host.others,
+            ["tcp://a:1?password=new", "tcp://b:1?password=new"]
+        );
+        // Another key is another identity, which the password was not for.
+        let next = relay("b", None);
+        host.take(saved(&[&next]));
+        assert_eq!(host.connection, "tcp://a:1");
+        assert_eq!(host.others, ["tcp://b:1", &next]);
+    }
 }

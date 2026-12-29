@@ -132,6 +132,14 @@ pub struct HostsAddInput {
         deserialize_with = "optional_bounded::<_, 1, 256>"
     )]
     pub source_key: Option<String>,
+    /// If the daemon turns out to be registered already, by the same source, the connection joins
+    /// that registration and this one goes. Only Paseo.rs daemons know it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt"
+    )]
+    pub merge: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

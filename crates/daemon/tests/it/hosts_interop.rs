@@ -64,6 +64,7 @@ async fn route(upstream: String, rust_manager: bool) {
             label: None,
             metadata: None,
             source_key: None,
+            merge: None,
         })
         .await
         .unwrap()

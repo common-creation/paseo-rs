@@ -1206,6 +1206,7 @@ async fn routed_chunked_reply_over_protected_unix_carrier() {
             label: None,
             metadata: None,
             source_key: None,
+            merge: None,
         })
         .await
         .unwrap();
@@ -1410,4 +1411,146 @@ async fn liveness_heartbeat_disconnects_when_link_writes_stall() {
     })
     .await
     .expect("link should expire liveness while blocked on writes");
+}
+
+/// Another address of a daemon, `delay` away in each direction.
+async fn detour(to: std::net::SocketAddr, delay: Duration) -> (String, tokio::task::JoinSet<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("tcp://{}", listener.local_addr().unwrap());
+    let mut accepting = tokio::task::JoinSet::new();
+    accepting.spawn(async move {
+        let mut copies = tokio::task::JoinSet::new();
+        while let Ok((near, _)) = listener.accept().await {
+            let far = tokio::net::TcpStream::connect(to).await.unwrap();
+            let (near_read, near_write) = near.into_split();
+            let (far_read, far_write) = far.into_split();
+            for (mut from, mut to) in [(near_read, far_write), (far_read, near_write)] {
+                copies.spawn(async move {
+                    let mut bytes = vec![0; 65536];
+                    while let Ok(read @ 1..) = from.read(&mut bytes).await {
+                        tokio::time::sleep(delay).await;
+                        if to.write_all(&bytes[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (address, accepting)
+}
+
+async fn add_merging(client: &mut Client, address: &str) {
+    let input = json!({"connection": address, "merge": true});
+    let add = json!({"type": "hosts.add.request", "input": input});
+    client.request(add, "hosts.add.response").await;
+}
+
+/// Waits for the hosts to be as wanted. The first one is never without a connection until then,
+/// if it `stays`.
+async fn wait_hosts(client: &mut Client, stays: bool, wanted: impl Fn(&[Value]) -> bool) {
+    let settled = async {
+        loop {
+            let change = client.event("hosts.changed").await;
+            let hosts = change["directory"]["hosts"].as_array().unwrap();
+            assert!(!stays || hosts[0]["status"] == "online", "{hosts:?}");
+            if wanted(hosts) {
+                return;
+            }
+        }
+    };
+    timeout(Duration::from_secs(20), settled)
+        .await
+        .expect("hosts settle");
+}
+
+#[tokio::test]
+async fn another_way_to_a_saved_host_joins_it_and_is_used() {
+    let ah = tempfile::tempdir().unwrap();
+    let bh = tempfile::tempdir().unwrap();
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let (slow, _proxy) = detour(b.local_addr(), Duration::from_millis(60)).await;
+    let id = add(&mut client, slow.clone()).await;
+    let online = wait(&mut client, &sid, &id, "online").await;
+    assert_eq!(online["targetDescription"], slow);
+
+    let direct = format!("tcp://{}", b.local_addr());
+    add_merging(&mut client, &direct).await;
+    let both = json!([slow, direct]);
+    wait_hosts(&mut client, true, |hosts| {
+        hosts.len() == 1
+            && hosts[0]["registrationId"] == id
+            && hosts[0]["routes"] == both
+            && hosts[0]["targetDescription"] == direct
+    })
+    .await;
+    let route = open(&mut client, &online["serverId"], "faster").await;
+    assert_eq!(
+        handshake(&mut client, &route).await["status"],
+        "server_info"
+    );
+    rpc(&mut client, &route, json!({"type":"ping"}), "pong").await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_moves_to_its_faster_connection() {
+    let ah = tempfile::tempdir().unwrap();
+    let bh = tempfile::tempdir().unwrap();
+    let timing = json!({"intervalMs": 50, "timeoutMs": 5000, "probeMs": 50});
+    std::fs::write(
+        ah.path().join("hosts-liveness-test.json"),
+        timing.to_string(),
+    )
+    .unwrap();
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let fast = format!("tcp://{}", b.local_addr());
+    let id = add(&mut client, fast.clone()).await;
+    wait(&mut client, &sid, &id, "online").await;
+    // It goes over what was added, and then back.
+    let (slow, _proxy) = detour(b.local_addr(), Duration::from_millis(60)).await;
+    add_merging(&mut client, &slow).await;
+    for used in [&slow, &fast] {
+        wait_hosts(&mut client, true, |hosts| {
+            hosts.len() == 1 && hosts[0]["targetDescription"] == *used
+        })
+        .await;
+    }
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn another_way_brings_a_lost_host_back() {
+    let ah = tempfile::tempdir().unwrap();
+    let bh = tempfile::tempdir().unwrap();
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let (first, proxy) = detour(b.local_addr(), Duration::ZERO).await;
+    let id = add(&mut client, first).await;
+    wait(&mut client, &sid, &id, "online").await;
+    drop(proxy);
+    wait(&mut client, &sid, &id, "offline").await;
+    let direct = format!("tcp://{}", b.local_addr());
+    add_merging(&mut client, &direct).await;
+    wait_hosts(&mut client, false, |hosts| {
+        hosts.len() == 1
+            && hosts[0]["registrationId"] == id
+            && hosts[0]["status"] == "online"
+            && hosts[0]["targetDescription"] == direct
+    })
+    .await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
 }

@@ -40,6 +40,8 @@ const LIVENESS_TEST_OVERRIDE_FILE: &str = "hosts-liveness-test.json";
 pub(super) struct LivenessTiming {
     pub(super) interval: Duration,
     pub(super) timeout: Duration,
+    /// Until the other connections are tried for a better one.
+    pub(super) probe: Duration,
 }
 
 impl Default for LivenessTiming {
@@ -47,6 +49,7 @@ impl Default for LivenessTiming {
         Self {
             interval: LIVENESS_HEARTBEAT_INTERVAL,
             timeout: LIVENESS_HEARTBEAT_TIMEOUT,
+            probe: scout::FIRST_PROBE,
         }
     }
 }
@@ -68,14 +71,32 @@ pub(super) fn liveness_timing(home: &std::path::Path) -> LivenessTiming {
     LivenessTiming {
         interval: millis("intervalMs", default.interval),
         timeout: millis("timeoutMs", default.timeout),
+        probe: millis("probeMs", default.probe),
     }
 }
 
-fn is_pong(frame: &Message) -> bool {
+pub(super) fn is_pong(frame: &Message) -> bool {
     matches!(frame, Message::Text(text) if serde_json::from_str::<Value>(text).is_ok_and(|value| value["type"] == "pong"))
 }
 
 type Socket = paseo_relay::Socket<paseo_relay::WebSocket>;
+/// A daemon that let this one in.
+pub(super) struct Connected {
+    pub(super) socket: Socket,
+    info: ServerInfoStatusPayload,
+    process: Option<Arc<SshProcess>>,
+    /// The connection for the next time, once its invitation is used up.
+    next: Option<String>,
+}
+
+impl Connected {
+    pub(super) async fn end(self) {
+        if let Some(process) = self.process {
+            process.shutdown().await;
+        }
+    }
+}
+
 type Handler = mpsc::Sender<Result<Message, Error>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -845,7 +866,7 @@ impl ConnectedHostsService {
     }
 
     async fn accept(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         info: ServerInfoStatusPayload,
         tx: mpsc::Sender<Message>,
@@ -866,10 +887,12 @@ impl ConnectedHostsService {
         if server == self.identity.server_id {
             return Err(self_host());
         }
-        if state.rows[..index]
-            .iter()
-            .any(|row| row.host.server_id.0.as_deref() == Some(server))
-        {
+        let same = |row: &Saved| row.host.server_id.0.as_deref() == Some(server);
+        if let Some(first) = state.rows[..index].iter().position(same) {
+            if state.rows[index].joins(&state.rows[first]) {
+                self.join(&mut state, first, index).await?;
+                return Err(error("host_unknown", "The host was registered already"));
+            }
             return Err(error(
                 "duplicate_host",
                 "Another registration already owns this daemon. Remove the duplicate registration.",
@@ -889,7 +912,9 @@ impl ConnectedHostsService {
         host.next_retry_at.0 = None;
         self.commit(&mut state, rows).await?;
         let link = Arc::new(LiveLink::new(info, tx));
-        state.live.insert(id.into(), link.clone());
+        if let Some(before) = state.live.insert(id.into(), link.clone()) {
+            before.close(error("host_offline", "Host moved to another connection"));
+        }
         self.changed(&state);
         Ok(link)
     }
@@ -916,26 +941,17 @@ impl ConnectedHostsService {
         }
     }
 
-    /// Dials the host and uses the invitation up, if the connection has one. The last of the
-    /// result is the connection for the next time then.
-    async fn sign_in(
-        &self,
-        id: &str,
-        connection: &str,
-    ) -> Result<
-        (
-            Socket,
-            ServerInfoStatusPayload,
-            Option<Arc<SshProcess>>,
-            Option<String>,
-        ),
-        Error,
-    > {
+    /// Dials the host and uses the invitation up, if the connection has one.
+    async fn sign_in(&self, id: &str, connection: &str) -> Result<Connected, Error> {
         let invited = target::parse(connection)?.invite.is_some();
         let refused = match self.dial_in_time(id, connection).await {
             Ok((socket, info, process)) => {
-                let next = invited.then(|| target::without_invite(connection));
-                return Ok((socket, info, process, next));
+                return Ok(Connected {
+                    socket,
+                    info,
+                    process,
+                    next: invited.then(|| target::without_invite(connection)),
+                });
             }
             Err(failure) => failure,
         };
@@ -956,7 +972,51 @@ impl ConnectedHostsService {
             }
             return Err(refused);
         }
-        Ok((socket, info, process, Some(next)))
+        Ok(Connected {
+            socket,
+            info,
+            process,
+            next: Some(next),
+        })
+    }
+
+    /// As [`Self::sign_in`], but only to the daemon that the host is known as.
+    pub(super) async fn sign_in_to(
+        &self,
+        id: &str,
+        route: &str,
+        pinned: Option<&str>,
+    ) -> Result<Connected, Error> {
+        let found = self.sign_in(id, route).await?;
+        if pinned.is_some_and(|pin| pin != found.info.server_id.as_str()) {
+            found.end().await;
+            return Err(server_changed());
+        }
+        Ok(found)
+    }
+
+    /// Signs in over one of the saved connections, which is the one in use then.
+    pub(super) async fn sign_in_over(
+        &self,
+        id: &str,
+        route: &str,
+        pinned: Option<&str>,
+    ) -> Result<Connected, Error> {
+        let found = self.sign_in_to(id, route, pinned).await?;
+        self.in_use(id, route, &found).await?;
+        Ok(found)
+    }
+
+    async fn in_use(&self, id: &str, route: &str, found: &Connected) -> Result<(), Error> {
+        if let Some(next) = &found.next {
+            self.invite_used(id, route, next).await?;
+        }
+        let mut state = self.writable().await?;
+        let index = state.index(id)?;
+        if let Some(name) = super::route_name(route) {
+            state.rows[index].host.target_description = name;
+        }
+        Ok(())
     }
 
     /// Saves the connection without the invitation that was used up.
@@ -977,10 +1037,7 @@ impl ConnectedHostsService {
 
     /// Gets in to the host. Of several ways, it is the first that does (upstream
     /// `maybeActivateFirstAvailable`).
-    async fn sign_in_first(
-        &self,
-        id: &str,
-    ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
+    async fn sign_in_first(&self, id: &str) -> Result<Connected, Error> {
         let (routes, pinned) = {
             let state = self.state.lock().await;
             let row = &state.rows[state.index(id)?];
@@ -991,22 +1048,13 @@ impl ConnectedHostsService {
         let mut tries: FuturesUnordered<_> = routes
             .iter()
             .map(|route| async move {
-                let (socket, info, process, next) = self.sign_in(id, route).await?;
-                if pinned
-                    .as_deref()
-                    .is_some_and(|pin| pin != info.server_id.as_str())
-                {
-                    if let Some(process) = process {
-                        process.shutdown().await;
-                    }
-                    return Err(server_changed());
-                }
-                Ok((route, socket, info, process, next))
+                let found = self.sign_in_to(id, route, pinned.as_deref()).await?;
+                Ok((route, found))
             })
             .collect();
         let mut failure: Option<Error> = None;
         while let Some(tried) = tries.next().await {
-            let (route, socket, info, process, next) = match tried {
+            let (route, found) = match tried {
                 Ok(found) => found,
                 Err(error) => {
                     // A way that may work later is worth waiting for.
@@ -1016,15 +1064,8 @@ impl ConnectedHostsService {
                     continue;
                 }
             };
-            if let Some(next) = &next {
-                self.invite_used(id, route, next).await?;
-            }
-            let mut state = self.writable().await?;
-            let index = state.index(id)?;
-            if let Some(name) = super::route_name(route) {
-                state.rows[index].host.target_description = name;
-            }
-            return Ok((socket, info, process));
+            self.in_use(id, route, &found).await?;
+            return Ok(found);
         }
         Err(failure.unwrap_or_else(offline))
     }
@@ -1048,7 +1089,12 @@ impl ConnectedHostsService {
         }
         // The session of the host itself goes on under its own client ID.
         let tried = self.sign_in(&format!("{id}-pairing"), connection).await;
-        let (mut socket, info, _, next) = tried.map_err(|failure| match failure.code.as_str() {
+        let Connected {
+            mut socket,
+            info,
+            next,
+            ..
+        } = tried.map_err(|failure| match failure.code.as_str() {
             "host_offline" => error("host_offline", "Cannot reach host. Check the connection."),
             _ => failure,
         })?;
@@ -1071,8 +1117,26 @@ impl ConnectedHostsService {
         Ok(next.unwrap_or_else(|| connection.to_owned()))
     }
 
-    async fn connect(&self, id: &str) -> Result<(), Error> {
-        let (socket, info, ssh_process) = self.sign_in_first(id).await?;
+    async fn connect(self: &Arc<Self>, id: &str) -> Result<(), Error> {
+        let mut found = self.sign_in_first(id).await?;
+        while let Some(better) = self.serve(id, found).await? {
+            found = better;
+        }
+        Ok(())
+    }
+
+    /// Goes on until the connection ends, or a better one is there to go on with.
+    async fn serve(
+        self: &Arc<Self>,
+        id: &str,
+        found: Connected,
+    ) -> Result<Option<Connected>, Error> {
+        let Connected {
+            socket,
+            info,
+            process: ssh_process,
+            ..
+        } = found;
         let (tx, rx) = mpsc::channel(256);
         let link = match self.accept(id, info, tx.clone()).await {
             Ok(link) => link,
@@ -1100,15 +1164,18 @@ impl ConnectedHostsService {
         let mut probe_deadline: Option<Instant> = None;
         let mut received_activity = false;
         let mut failures = 0u32;
+        let trips = scout::RoundTrips::default();
+        let mut better = Box::pin(self.find_better(id, &trips));
         let outcome = async {
             loop {
                 let ping_due = probe_deadline.is_none().then_some(next_ping);
                 let probe_due = probe_deadline;
                 tokio::select! {
-                    _ = &mut writer => return Ok(()),
+                    better = &mut better => return Ok(Some(better)),
+                    _ = &mut writer => return Ok(None),
                     incoming=incoming.next()=>match incoming{
                         Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
-                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
+                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(None),
                         Some(Ok(message))=>{
                             // Any inbound frame proves the link is alive, matching upstream's
                             // transport activity reset. Only a pong settles an outstanding probe.
@@ -1116,7 +1183,10 @@ impl ConnectedHostsService {
                             if probe_deadline.is_some() {
                                 received_activity = true;
                             }
-                            if is_pong(&message) && probe_deadline.take().is_some() {
+                            if is_pong(&message)
+                                && let Some(deadline) = probe_deadline.take()
+                            {
+                                trips.record((Instant::now() + timing.timeout) - deadline);
                                 received_activity = false;
                                 next_ping = Instant::now() + timing.interval;
                             }
@@ -1129,7 +1199,7 @@ impl ConnectedHostsService {
                         let ping = Message::text(json!({"type":"ping"}).to_string());
                         match tx.try_send(ping) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
                         }
                         probe_deadline = Some(Instant::now() + timing.timeout);
                         received_activity = false;
@@ -1138,7 +1208,7 @@ impl ConnectedHostsService {
                         if !received_activity {
                             failures += 1;
                             if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
-                                return Ok(());
+                                return Ok(None);
                             }
                         }
                         probe_deadline = None;

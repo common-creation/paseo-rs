@@ -184,6 +184,7 @@ async fn execute(
             label: args.get_one::<String>("label").cloned(),
             metadata: Some(metadata(args)?),
             source_key: None,
+            merge: None,
         };
         return Ok(vec![client.hosts_add(input).await?.host]);
     }
