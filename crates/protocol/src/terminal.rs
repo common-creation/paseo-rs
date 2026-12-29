@@ -802,6 +802,50 @@ pub struct KillTerminalResponsePayload {
     pub request_id: String,
 }
 
+/// `close_items_request`: archives agents and ends terminals in one go.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseItemsRequestPayload {
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub terminal_ids: Vec<String>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedAgent {
+    pub agent_id: String,
+    pub archived_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnclosedAgent {
+    pub agent_id: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedTerminal {
+    pub terminal_id: String,
+    pub success: bool,
+}
+
+/// `close_items_response`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseItemsResponsePayload {
+    pub agents: Vec<ClosedAgent>,
+    /// Absent when every agent was archived, and from older daemons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_agents: Vec<UnclosedAgent>,
+    pub terminals: Vec<ClosedTerminal>,
+    pub request_id: String,
+}
+
 /// `capture_terminal_response`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

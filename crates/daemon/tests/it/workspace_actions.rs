@@ -1884,6 +1884,78 @@ async fn agent_tab_actions_persist_and_notify_only_the_selected_agent() {
 }
 
 #[tokio::test]
+async fn close_items_archives_agents_and_ends_terminals_past_a_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let workspace_id = client.directory(dir.path()).await;
+    daemon.shutdown().await.unwrap();
+    let ids: Vec<String> = (0..7).map(|n| format!("agent-{n}")).collect();
+    for id in ids.iter().map(String::as_str).chain(["kept"]) {
+        let cwd = dir.path().to_str().unwrap();
+        let mut record = StoredAgentRecord::minimal(id, "claude", cwd, "2026-01-01T00:00:00.000Z");
+        record.workspace_id = Some(workspace_id.as_str().unwrap().to_owned());
+        AgentStorage::new(home.path().join("agents"))
+            .upsert(record)
+            .unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let created = client
+        .request(
+            json!({"type":"create_terminal_request","cwd":dir.path(),"workspaceId":workspace_id,
+                "command":"/bin/sh"}),
+            "create_terminal_response",
+        )
+        .await;
+    let terminal = created["terminal"]["id"].as_str().unwrap();
+    let mut asked = ids.clone();
+    asked.insert(1, "missing".into());
+    let closed = client
+        .request(
+            json!({"type":"close_items_request","agentIds":asked,"terminalIds":[terminal]}),
+            "close_items_response",
+        )
+        .await;
+    let agents = closed["agents"].as_array().unwrap();
+    let names: Vec<_> = agents.iter().map(|agent| &agent["agentId"]).collect();
+    assert_eq!(json!(names), json!(ids));
+    for agent in agents {
+        let id = agent["agentId"].as_str().unwrap();
+        let stored = read(agent_file(home.path(), dir.path(), id));
+        assert_eq!(stored["archivedAt"], agent["archivedAt"]);
+    }
+    assert_eq!(
+        closed["failedAgents"],
+        json!([{"agentId":"missing","error":"Unknown agent 'missing'"}])
+    );
+    assert_eq!(
+        closed["terminals"],
+        json!([{"terminalId":terminal,"success":true}])
+    );
+    let kept = read(agent_file(home.path(), dir.path(), "kept"));
+    assert_eq!(kept.get("archivedAt").unwrap_or(&Value::Null), &Value::Null);
+    let listed = client
+        .request(
+            json!({"type":"list_terminals_request","workspaceId":workspace_id}),
+            "list_terminals_response",
+        )
+        .await;
+    assert_eq!(listed["terminals"], json!([]));
+    // Both lists may be left out, and a full success names no failures.
+    let empty = client
+        .request(
+            json!({"type":"close_items_request"}),
+            "close_items_response",
+        )
+        .await;
+    assert_eq!(empty["agents"], json!([]));
+    assert!(empty.get("failedAgents").is_none(), "{empty}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn agent_tab_actions_errors() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;

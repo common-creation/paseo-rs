@@ -1566,6 +1566,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProjectGithubClone(_)
         | SessionInboundMessage::CreatePaseoWorktree(_)
         | SessionInboundMessage::PaseoWorktreeArchive(_)
+        | SessionInboundMessage::CloseItems(_)
         | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
@@ -1892,6 +1893,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::UnsubscribeTerminal(_) => "unsubscribe_terminal_request",
         SessionInboundMessage::TerminalInput(_) => "terminal_input",
         SessionInboundMessage::KillTerminal(_) => "kill_terminal_request",
+        SessionInboundMessage::CloseItems(_) => "close_items_request",
         SessionInboundMessage::CaptureTerminal(_) => "capture_terminal_request",
         SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
         SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
@@ -2767,6 +2769,12 @@ fn request_handler(
         }
         SessionInboundMessage::KillTerminal(payload) => {
             crate::services::terminal::kill_terminal(&ctx, &services.workspace, *payload).await;
+        }
+        SessionInboundMessage::CloseItems(payload) => {
+            services
+                .agent
+                .close_items(&ctx, services.workspace.clone(), *payload)
+                .await;
         }
         SessionInboundMessage::CaptureTerminal(payload) => {
             crate::services::terminal::capture_terminal(&ctx, &services.workspace, *payload)

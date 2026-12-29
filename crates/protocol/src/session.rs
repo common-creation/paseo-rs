@@ -1577,6 +1577,8 @@ pub enum SessionInboundMessage {
     TerminalInput(Box<crate::TerminalInputPayload>),
     #[serde(rename = "kill_terminal_request")]
     KillTerminal(Box<crate::KillTerminalRequestPayload>),
+    #[serde(rename = "close_items_request")]
+    CloseItems(Box<crate::CloseItemsRequestPayload>),
     #[serde(rename = "capture_terminal_request")]
     CaptureTerminal(Box<crate::CaptureTerminalRequestPayload>),
     #[serde(rename = "paseo_worktree_list_request")]
@@ -2434,6 +2436,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "kill_terminal_response")]
     KillTerminalResponse {
         payload: Box<crate::KillTerminalResponsePayload>,
+    },
+    #[serde(rename = "close_items_response")]
+    CloseItemsResponse {
+        payload: Box<crate::CloseItemsResponsePayload>,
     },
     #[serde(rename = "capture_terminal_response")]
     CaptureTerminalResponse {
@@ -5805,6 +5811,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "unsubscribe_terminal_request"
                         | "terminal_input"
                         | "kill_terminal_request"
+                        | "close_items_request"
                         | "capture_terminal_request"
                         | "paseo_worktree_list_request"
                         | "create_paseo_worktree_request"
@@ -6109,6 +6116,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "terminal.rename.response"
                     | "subscribe_terminal_response"
                     | "kill_terminal_response"
+                    | "close_items_response"
                     | "capture_terminal_response"
                     | "terminal_stream_exit"
                     | "paseo_worktree_list_response"
@@ -6680,6 +6688,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::RenameTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::KillTerminal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CloseItems(payload) => Some(&payload.request_id),
         SessionInboundMessage::CaptureTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::PaseoWorktreeList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CreatePaseoWorktree(payload) => Some(&payload.request_id),
