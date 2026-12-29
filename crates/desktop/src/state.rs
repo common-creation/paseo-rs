@@ -2575,6 +2575,8 @@ pub struct State {
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
     pub(crate) quit_guard: crate::tab_menu::QuitGuard,
+    /// The first window was closed: it is hidden, and its state lives on.
+    pub(crate) window_closed: bool,
     pub(crate) quit_confirmation: Option<crate::tab_menu::QuitConfirmation>,
     pub(crate) files: file_tab::Files,
     pub(crate) vim: crate::vim::Memory,
@@ -3140,6 +3142,7 @@ impl Default for State {
             explorers: Default::default(),
             explorer_generation: 0,
             quit_guard: Default::default(),
+            window_closed: false,
             quit_confirmation: None,
             files: Default::default(),
             vim: Default::default(),
@@ -3966,7 +3969,8 @@ impl State {
         let mut open_panels = BTreeSet::new();
         let mut workspace_id = String::new();
         let mut workspace_name = String::new();
-        if let Some(workspace) = self.selected_workspace() {
+        // A closed window has no panels.
+        if let Some(workspace) = self.selected_workspace().filter(|_| !self.window_closed) {
             workspace_id.clone_from(&workspace.id);
             workspace_name.clone_from(&workspace.name);
             for slot in self
@@ -4005,7 +4009,9 @@ impl State {
                 }
             }
         }
-        if let Some((plugin, screen)) = &self.mounted_settings_screen {
+        if let Some((plugin, screen)) = &self.mounted_settings_screen
+            && !self.window_closed
+        {
             open_panels.insert((plugin.clone(), screen.as_str().into(), "settings".into()));
         }
         let _ = commands.send(BridgeCommand::PluginWorkspaceInput {

@@ -178,6 +178,21 @@ pub(crate) fn drain_click(state: &mut State, tx: &mut rune::Tx) -> bool {
     let Some(target) = latest else {
         return false;
     };
+    if state.window_closed {
+        crate::windows::open_in_front(state, |state, _| {
+            open_target(state, target);
+            crate::internal_link::resolve(state);
+        });
+        return true;
+    }
+    open_target(state, target);
+    if let Some(key) = tx.window_key() {
+        tx.focus_window(key.to_owned());
+    }
+    true
+}
+
+fn open_target(state: &mut State, target: NotificationTarget) {
     match target {
         NotificationTarget::Agent {
             server_id,
@@ -203,10 +218,6 @@ pub(crate) fn drain_click(state: &mut State, tx: &mut rune::Tx) -> bool {
             crate::plugin_notifications::show_host(state, &server_id);
         }
     }
-    if let Some(key) = tx.window_key() {
-        tx.focus_window(key.to_owned());
-    }
-    true
 }
 
 #[derive(Clone, Copy)]

@@ -55,7 +55,7 @@ pub(crate) fn onboarding_store_readable(path: &std::path::Path) -> bool {
     }
 }
 
-/// Only the primary window owns the notification click waker: it lives for the whole app, so a
+/// Only the primary window owns the notification click waker: its state lives for the whole app, so a
 /// project window closing later cannot leave a dead waker behind.
 fn registers_click_waker(role: WindowRole) -> bool {
     role == WindowRole::Primary
@@ -222,6 +222,7 @@ fn browser_host_availability_is_per_window() {
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     state.prune_workspace_browsers(true);
     let mut changed = composer::poll_lightbox(&mut state.compose);
+    crate::windows::poll(state, tx);
     changed |= crate::notifications::drain_click(state, tx);
     changed |= crate::notifications::poll_permission(state);
     let (expired, next_load) = state.poll_browser_loads();

@@ -621,6 +621,7 @@ fn save(s: &mut State, tx: &mut Tx) {
 pub(crate) struct QuitGuard {
     total: Arc<AtomicUsize>,
     local: usize,
+    pub(crate) windows: crate::windows::AppWindows,
     /// The release that the primary window found, for the windows opened later.
     pub(crate) update: Arc<std::sync::Mutex<Option<crate::updates::AvailableUpdate>>>,
     pub(crate) role: crate::live::WindowRole,
@@ -631,6 +632,7 @@ impl QuitGuard {
         Self {
             total: self.total.clone(),
             local: 0,
+            windows: self.windows.sibling(),
             update: self.update.clone(),
             role: crate::live::WindowRole::Project,
         }
@@ -659,9 +661,6 @@ pub(crate) enum QuitConfirmation {
 }
 
 pub(crate) fn request_window_close(s: &mut State) -> rune::QuitResponse {
-    if s.quit_guard.role == crate::live::WindowRole::Primary {
-        return request_quit(s);
-    }
     let count = s.publish_unsaved();
     request_discard(s, QuitConfirmation::Window(count))
 }
@@ -1027,7 +1026,8 @@ mod tests {
             .headless_runtime((1280., 800.), rune::Env::default());
         let project = &mut rt.state;
         open_dirty_file(project, "project.txt");
-        assert_eq!(request_window_close(&mut primary), Defer);
+        assert_eq!(request_window_close(&mut primary), rune::QuitResponse::Quit);
+        assert_eq!(request_quit(&mut primary), Defer);
         assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(1)));
         assert!(project.quit_confirmation.is_none());
         cancel_confirmation(&mut primary, true);

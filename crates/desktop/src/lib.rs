@@ -124,6 +124,7 @@ mod updates;
 mod view;
 mod vim;
 mod window_size;
+mod windows;
 mod workspace_switcher;
 mod worktree_callout;
 
@@ -277,13 +278,20 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
                 rune::QuitResponse::Defer => rune::CloseResponse::Defer,
             }
         })
-        .on_quit_request(|state, tx| focus_on_defer(tab_menu::request_quit(state), tx))
+        .on_quit_request(|state, tx| {
+            // The first window stays after it closed. The windows that show ask about their edits.
+            if state.window_closed {
+                return rune::QuitResponse::Quit;
+            }
+            focus_on_defer(tab_menu::request_quit(state), tx)
+        })
         .on_ime(terminal::on_ime)
         .on_modifiers(|state, mods, tx| {
             shortcuts::badge_modifiers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);
         })
         .on_focus(|state, focused, _| {
+            state.quit_guard.windows.focus(focused);
             if !focused {
                 state.switcher = None;
                 state.badge_hold = Default::default();
@@ -639,29 +647,26 @@ pub fn start_with(
         #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
         load_shell_env(&rune_args);
         app_icon::install();
-        // Dynamic Rune windows otherwise keep the event loop alive after the
-        // primary (which owns any managed daemon) closes.
         browser_tabs::install(live_app(), move || {
             let mut state = State::default();
             state.pending_agent_link = pending_agent_link;
             state.launch = launch.map(open_project::Launch::new);
             state
         })
-        .on_open_url(|state, url, tx| {
+        .on_open_url(|state, url, _| {
             if let Some(link) = internal_link::parse_agent_link(url) {
-                state.pending_agent_link = Some(link);
-                internal_link::resolve(state);
-                if let Some(key) = tx.window_key().map(str::to_owned) {
-                    tx.focus_window(key);
-                }
+                windows::open_in_front(state, |state, _| {
+                    state.pending_agent_link = Some(link);
+                    internal_link::resolve(state);
+                });
             }
         })
         .on_open_files(|state, paths, _| open_project::folders_opened(state, paths))
         .on_open_args(|state, launch, _| open_project::launched_again(state, launch.args()))
-        .on_close(|state, tx| {
-            window_size::flush(state);
-            tx.quit();
-        })
+        .keep_running()
+        // Its web views go too, as those of a closed window.
+        .release_gpu_when_closed()
+        .on_close(windows::first_closed)
     };
     let app = if cfg!(debug_assertions) {
         app.args(rune_args)
@@ -771,10 +776,7 @@ fn additional_window(
 ) -> rune::WindowSpec<State> {
     static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
     let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
-    let app = browser_tabs::install(app, init).on_close(|state, tx| {
-        window_size::flush(state);
-        live::disconnect_bridge(state, tx);
-    });
+    let app = browser_tabs::install(app, init).on_close(windows::additional_closed);
     rune::WindowSpec::from_app(key, app)
 }
 

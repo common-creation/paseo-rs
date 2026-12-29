@@ -76,7 +76,7 @@ pub(crate) fn launched_again<A: AsRef<OsStr>>(state: &mut State, args: &[A]) {
 /// Folders the system opens with the app: the one it was started for, or one for the running app.
 pub(crate) fn folders_opened(state: &mut State, paths: &[PathBuf]) {
     for folder in paths.iter().filter_map(|path| existing_folder(path)) {
-        if !state.directory_loaded && state.launch.is_none() {
+        if !state.directory_loaded && state.launch.is_none() && !state.window_closed {
             state.launch = Some(Launch::new(folder));
         } else {
             open_window(state, Some(folder));

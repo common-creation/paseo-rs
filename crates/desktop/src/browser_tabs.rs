@@ -610,22 +610,29 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
         ..Default::default()
     }));
     let shared = controller.clone();
+    let window = handle.clone();
     let app = app.init(move || {
         let mut state = init();
         state.browser_tabs = shared;
+        state.quit_guard.windows.join(window);
         state
     });
-    #[cfg(target_os = "macos")]
     let app = {
+        #[cfg(target_os = "macos")]
         let shared = controller.clone();
         let handle = handle.clone();
-        app.on_window(move |window| {
+        app.on_window(move |_window| {
+            #[cfg(target_os = "macos")]
             shared.borrow_mut().set_factory(Some(Box::new(
-                crate::browser_webview::WryWebviewFactory::new(window.clone()),
+                crate::browser_webview::WryWebviewFactory::new(_window.clone()),
             )));
             handle.update(|state, _| {
-                state.browser_webview_available = true;
-                crate::live::sync_browser_host(state);
+                crate::windows::created(state);
+                #[cfg(target_os = "macos")]
+                {
+                    state.browser_webview_available = true;
+                    crate::live::sync_browser_host(state);
+                }
             });
         })
     };

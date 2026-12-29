@@ -1007,6 +1007,19 @@ impl State {
         }
     }
 
+    /// Reads the files with unsaved edits again.
+    pub(crate) fn discard_unsaved(&mut self) {
+        self.files.retain(|_, file| {
+            let keep = !file.unsaved();
+            if !keep {
+                file.close(self.bridge_commands.as_ref());
+            }
+            keep
+        });
+        self.ensure_file_tabs();
+        self.publish_unsaved();
+    }
+
     pub(crate) fn file_tab(&self, path: &str) -> Option<&Model> {
         self.files
             .get(&(self.selected_workspace.clone(), path.into()))
