@@ -195,12 +195,12 @@ impl State {
 
     /// Whether the Explorer shows one of the workspace's own tabs.
     pub(crate) fn explorer_shows_slot(&self) -> bool {
-        self.explorer_open && matches!(self.explorer_tab(), ExplorerTab::Slot(_))
+        self.explorer_open() && matches!(self.explorer_tab(), ExplorerTab::Slot(_))
     }
 
     /// Shows the tab of the Explorer's pane that is selected there.
     pub(crate) fn show_explorer_slot(&mut self) {
-        self.explorer_open = true;
+        self.set_explorer_open(true);
         let selected = self
             .selected_workspace_layout()
             .and_then(|layout| layout.explorer.selected.clone());
@@ -376,7 +376,7 @@ impl State {
         }
         // A narrow window has no room to show it beside the workspace.
         if self.narrow_window.get() != Some(true) {
-            self.explorer_open = true;
+            self.set_explorer_open(true);
         }
         self.select_explorer_tab(tab);
     }
@@ -789,7 +789,7 @@ impl State {
                 self.explorer_strip_mut().show(next.clone());
             }
         }
-        if next.is_none() && self.explorer_open {
+        if next.is_none() && self.explorer_open() {
             self.toggle_explorer();
         } else {
             self.explorer_pane_changed();
@@ -863,7 +863,7 @@ mod tests {
     use rune::{PointerButton, Runtime};
 
     fn runtime(mut state: State) -> Runtime<State> {
-        state.explorer_open = true;
+        state.set_explorer_open(true);
         let mut rt = Runtime::new(state, crate::view, (1200., 800.), rune::Env::default());
         rt.frame(0.);
         rt.frame(0.1);
@@ -882,12 +882,12 @@ mod tests {
             ws.pull_request = Some(crate::state::mock_pull_request(12));
         }
         crate::state::open_workspace_tab(&mut state, crate::state::WorkspaceTab::PullRequest);
-        state.explorer_open = true;
+        state.set_explorer_open(true);
         for narrow in [false, true] {
             state.narrow_window.set(Some(narrow));
             state.launch_explorer_tab(ExplorerTab::PullRequest);
             assert!(state.pull_request_in_main());
-            assert_eq!(state.explorer_open, !narrow);
+            assert_eq!(state.explorer_open(), !narrow);
         }
     }
 
@@ -943,7 +943,7 @@ mod tests {
 
         // The last one closes the Explorer, which then offers what it can open.
         rt.state.request_explorer_tabs_close(vec![Files], None);
-        assert!(!rt.state.explorer_open);
+        assert!(!rt.state.explorer_open());
         rt.state.toggle_explorer();
         rt.frame(1.);
         assert_eq!(rt.state.explorer_tab(), Launcher);
@@ -951,9 +951,9 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.explorer_tabs(), [Changes]);
 
-        rt.state.explorer_open = false;
+        rt.state.set_explorer_open(false);
         assert!(closed_tabs::reopen(&mut rt.state));
-        assert!(rt.state.explorer_open);
+        assert!(rt.state.explorer_open());
         assert_eq!(rt.state.explorer_tabs(), [Files, Changes]);
         // The tab of the changes is open again already.
         assert!(!closed_tabs::reopen(&mut rt.state));
@@ -1074,7 +1074,7 @@ mod tests {
     #[test]
     fn closing_a_tab_shows_the_one_it_was_opened_from() {
         let mut s = State::default();
-        s.explorer_open = true;
+        s.set_explorer_open(true);
         let parent = agent("agent-review");
         let ws = s.selected_workspace.clone();
         crate::state::open_new_agent_tab(&mut s);
@@ -1170,7 +1170,7 @@ mod tests {
     #[test]
     fn closing_an_agent_in_the_explorer_archives_it() {
         let mut s = State::default();
-        s.explorer_open = true;
+        s.set_explorer_open(true);
         let dragged = DraggedTab {
             workspace: s.selected_workspace.clone(),
             pane: s.focused_pane_id().unwrap(),

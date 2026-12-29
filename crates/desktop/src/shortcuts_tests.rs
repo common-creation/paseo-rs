@@ -508,7 +508,7 @@ fn held_close_and_toggle_shortcuts_do_not_repeat() {
         rt.repeat_key(event);
         rt.frame(0.);
     }
-    assert!(!rt.state.explorer_open);
+    assert!(!rt.state.explorer_open());
     assert_eq!(rt.state.selected_workspace_tabs(), tabs);
     assert!(rt.state.selected_workspace().unwrap().pinned_at.is_none());
     assert_eq!(rt.state.page, Page::Workspace);
@@ -566,7 +566,7 @@ fn modal_dialogs_guard_workspace_shortcuts() {
     assert_eq!(rt.state.page, Page::Schedules);
     rt.state.schedules_cancel_delete();
     rt.state.page = Page::Workspace;
-    rt.state.explorer_open = true;
+    rt.state.set_explorer_open(true);
     rt.state.explorer_model_mut().pending_delete = Some("file".into());
     press(&mut rt, cmd('1'));
     assert_eq!(rt.state.selected_workspace, ids[1]);
@@ -581,10 +581,10 @@ fn explorer_toggle_and_shortcut() {
     assert!(rt.find("explorer").is_none());
     rt.click("explorer-toggle");
     rt.frame(0.);
-    assert!(rt.state.explorer_open);
+    assert!(rt.state.explorer_open());
     assert!(rt.find("explorer-tab-files").is_some());
     press(&mut rt, cmd('e'));
-    assert!(!rt.state.explorer_open);
+    assert!(!rt.state.explorer_open());
     assert!(rt.find("explorer").is_none());
 }
 

@@ -138,6 +138,11 @@ pub(crate) enum WorkerCommand {
     SidebarView(Option<String>),
     Entities(Arc<crate::PluginEntities>),
     LayoutsChanged,
+    ResolvePanel {
+        panel_id: String,
+        params: crate::PanelParams,
+        respond: Sender<Result<Option<crate::ResolvedPanel>, String>>,
+    },
     SetLocale {
         locale: String,
         respond: Sender<()>,
@@ -171,7 +176,37 @@ pub struct PluginUiRuntime {
     accepting_control: AtomicBool,
 }
 
+/// Asks a plugin about its panels from the thread of another one.
+#[derive(Clone)]
+pub struct PanelResolver(Sender<WorkerCommand>);
+
+impl PanelResolver {
+    /// What the panel makes of `params`, or nothing without the panel or an answer in time. An
+    /// error is the one its `identity` or its schema threw.
+    pub fn resolve(
+        &self,
+        panel_id: &str,
+        params: &crate::PanelParams,
+        wait: std::time::Duration,
+    ) -> Result<Option<crate::ResolvedPanel>, String> {
+        let (respond, response) = channel();
+        let command = WorkerCommand::ResolvePanel {
+            panel_id: panel_id.to_owned(),
+            params: params.clone(),
+            respond,
+        };
+        if self.0.send(command).is_err() {
+            return Ok(None);
+        }
+        response.recv_timeout(wait).unwrap_or(Ok(None))
+    }
+}
+
 impl PluginUiRuntime {
+    pub fn panel_resolver(&self) -> PanelResolver {
+        PanelResolver(self.commands.clone())
+    }
+
     /// Compile-time client graphs normally enter here. Only the client entry
     /// and its compiler-resolved graph are used; the server graph is untouched.
     pub fn start(
@@ -860,6 +895,18 @@ fn worker_main(
                 worker.set_entities(entities);
             }
             WorkerCommand::LayoutsChanged => worker.layouts_changed(),
+            WorkerCommand::ResolvePanel {
+                panel_id,
+                params,
+                respond,
+            } => {
+                let resolved =
+                    crate::workspace_layout::resolve_for(&panel_id, &params, &mut worker.context);
+                let _ = respond.send(resolved.map_err(|error| {
+                    let message = |message: String| PluginError::job("panel params", message);
+                    js_error_as_plugin("panel params", &error, message).to_string()
+                }));
+            }
             WorkerCommand::SidebarView(selection) => {
                 worker.set_sidebar_view(selection.as_deref());
             }

@@ -580,7 +580,7 @@ fn the_header_is_compact_when_little_is_left_of_the_window() {
     let scene = scenes.iter().find(|scene| scene.0 == "workspace-scripts");
     (scene.unwrap().1)(&mut state);
     state.open_menu = None;
-    state.explorer_open = false;
+    state.set_explorer_open(false);
     state.set_sidebar_width(300.);
     let mut rt = runtime(state);
     for (width, explorer, compact) in [
@@ -589,7 +589,7 @@ fn the_header_is_compact_when_little_is_left_of_the_window() {
         (1130., true, false),
         (1110., true, true),
     ] {
-        rt.update(|state, _| state.explorer_open = explorer);
+        rt.update(|state, _| state.set_explorer_open(explorer));
         rt.set_viewport((width, 900.), 1.);
         rt.frame(0.016);
         rt.frame(0.016);
@@ -597,12 +597,12 @@ fn the_header_is_compact_when_little_is_left_of_the_window() {
         assert_eq!(shown, !compact, "{width}");
     }
     // A menu goes with its button.
-    rt.update(|state, _| state.explorer_open = false);
+    rt.update(|state, _| state.set_explorer_open(false));
     rt.frame(0.016);
     rt.frame(0.016);
     rt.click("workspace-scripts");
     assert_eq!(rt.state.open_menu, Some(ShellMenu::Scripts));
-    rt.update(|state, _| state.explorer_open = true);
+    rt.update(|state, _| state.set_explorer_open(true));
     for _ in 0..3 {
         rt.frame(0.016);
     }
@@ -637,7 +637,7 @@ fn resize_is_only_saved_on_release() {
 #[test]
 fn the_explorer_is_resized_for_its_workspace() {
     let mut state = State::default();
-    state.explorer_open = true;
+    state.set_explorer_open(true);
     let mut rt = runtime(state);
     let width = |rt: &rune::Runtime<State>| rt.presented("explorer").unwrap().0[2];
     let drag = |rt: &mut rune::Runtime<State>, by: f32| {
@@ -660,7 +660,10 @@ fn the_explorer_is_resized_for_its_workspace() {
     assert_eq!(drag(&mut rt, -400.), 600.);
     assert_eq!(drag(&mut rt, 700.), 240.);
     assert_eq!(rt.state.explorer_widths["ws-paseo"], 240.);
-    rt.update(|state, _| state.selected_workspace = "ws-plugins".into());
+    rt.update(|state, _| {
+        state.selected_workspace = "ws-plugins".into();
+        state.set_explorer_open(true);
+    });
     rt.frame(0.016);
     rt.settle_all();
     rt.frame(0.016);
@@ -672,7 +675,7 @@ fn the_sidebar_gives_way_to_the_explorer_in_a_narrow_window() {
     let mut state = State::default();
     assert_eq!(state.sidebar_layout.width, 320.);
     for (window, open, shown) in [(900., false, true), (900., true, false), (920., true, true)] {
-        state.explorer_open = open;
+        state.set_explorer_open(open);
         assert_eq!(state.sidebar_visible_at(window), shown, "{window}");
     }
     // Not while it is dragged, and not where the Explorer does not show.

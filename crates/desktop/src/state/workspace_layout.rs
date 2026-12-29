@@ -55,6 +55,9 @@ struct Document<T = WorkspaceLayout<Tabs>> {
     /// The Explorer's width in the workspaces where it was changed.
     #[serde(default)]
     explorer_widths: BTreeMap<String, f32>,
+    /// The workspaces that have the Explorer beside them.
+    #[serde(default)]
+    explorers_shown: BTreeSet<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -363,6 +366,7 @@ impl Document {
                             visits: old.visits,
                             explorers: old.explorers,
                             explorer_widths: old.explorer_widths,
+                            explorers_shown: old.explorers_shown,
                         };
                     }
                     match result {
@@ -383,6 +387,7 @@ impl Document {
             visits: BTreeMap::new(),
             explorers: BTreeMap::new(),
             explorer_widths: BTreeMap::new(),
+            explorers_shown: BTreeSet::new(),
         }
     }
 
@@ -557,6 +562,9 @@ impl State {
                 && *width > 0.0
             {
                 self.explorer_widths.entry(ws.id.clone()).or_insert(*width);
+            }
+            if store.saved.explorers_shown.contains(&key) {
+                self.explorers_shown.entry(ws.id.clone()).or_insert(true);
             }
             // One that was changed since the app opened is more recent.
             if let Some(saved) = store.saved.explorers.get(&key)
@@ -763,7 +771,7 @@ impl State {
         };
         // A narrow window has the explorer only, and nowhere to show it while that is closed.
         if self.page != Page::Workspace
-            || (narrow && !self.explorer_open)
+            || (narrow && !self.explorer_open())
             || self.selected_pull_request().is_none()
         {
             return false;
@@ -858,6 +866,7 @@ impl State {
             doc.explorers.retain(|key, _| !key.starts_with(&prefix));
             doc.explorer_widths
                 .retain(|key, _| !key.starts_with(&prefix));
+            doc.explorers_shown.retain(|key| !key.starts_with(&prefix));
             for ws in &self.workspaces {
                 let shown = Shown {
                     workspace: &ws.id,
@@ -867,6 +876,9 @@ impl State {
                 if let Some(width) = self.explorer_widths.get(&ws.id) {
                     let key = format!("{prefix}{}", ws.id);
                     doc.explorer_widths.insert(key, *width);
+                }
+                if self.explorers_shown.get(&ws.id) == Some(&true) {
+                    doc.explorers_shown.insert(format!("{prefix}{}", ws.id));
                 }
                 let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &shown);
                 if self.explorer_strips.contains_key(&ws.id) {
@@ -1062,7 +1074,7 @@ impl State {
     pub(crate) fn select_slot(&mut self, slot: Option<WorkspaceTabSlot>) -> bool {
         match slot {
             Some(WorkspaceTabSlot::Agent(id)) => {
-                select_agent(self, &self.selected_workspace.clone(), &id)
+                super::show_agent(self, &self.selected_workspace.clone(), &id)
             }
             Some(WorkspaceTabSlot::Other(tab)) => select_workspace_tab(self, &tab),
             _ => return false,
@@ -1443,6 +1455,45 @@ mod tests {
     }
 
     #[test]
+    fn each_workspace_keeps_whether_the_explorer_is_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let rows = s.workspaces.clone();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        let first = s.selected_workspace.clone();
+        let other = s.workspaces.iter().find(|ws| ws.id != first).unwrap();
+        let second = other.id.clone();
+        assert!(!s.explorer_open());
+        s.toggle_explorer();
+        crate::state::select_workspace(&mut s, &second);
+        assert!(!s.explorer_open());
+        // Over a narrow window it is another matter, and going elsewhere uncovers that.
+        s.narrow_window.set(Some(true));
+        s.toggle_explorer();
+        assert!(s.explorer_open());
+        crate::state::select_workspace(&mut s, &first);
+        assert!(!s.explorer_open());
+        s.narrow_window.set(Some(false));
+        assert!(s.explorer_open());
+        s.flush_layout();
+
+        let mut s = restart();
+        assert!(s.explorer_open_in(&first));
+        assert!(!s.explorer_open_in(&second));
+        crate::state::select_workspace(&mut s, &first);
+        s.toggle_explorer();
+        s.flush_layout();
+        assert!(!restart().explorer_open_in(&first));
+    }
+
+    #[test]
     fn a_found_pull_request_gets_one_tab_in_the_background() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-layout.json");
@@ -1473,7 +1524,7 @@ mod tests {
         let active = s.active_tab.clone();
         // Nor in a narrow window without the explorer.
         s.narrow_window.set(Some(true));
-        s.explorer_open = false;
+        s.set_explorer_open(false);
         find(&mut s);
         assert!(!s.pull_request_in_main());
         s.narrow_window.set(Some(false));
@@ -1557,8 +1608,8 @@ mod tests {
             } else {
                 PullRequestLocation::Explorer
             });
-            s.explorer_open = true;
             s.narrow_window.set(Some(narrow));
+            s.set_explorer_open(true);
             find(&mut s);
             s.settings.pull_request_location = PullRequestLocation::Main;
             s.narrow_window.set(Some(false));

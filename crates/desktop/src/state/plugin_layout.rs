@@ -557,7 +557,8 @@ impl State {
             .iter()
             .find(|pane| pane.id == pane_name(focused))
             .and_then(|pane| pane.active_tab_id.clone());
-        if self.explorer_open {
+        let explorer = self.explorer_open_in(workspace);
+        if explorer {
             panes.push(of_pane(EXPLORER_PANE, self.explorer_selected(workspace)));
         }
         let describe_tab = |(pane, tab): &(u64, ExplorerTab)| {
@@ -579,9 +580,7 @@ impl State {
             panes,
             focused_pane_id: Some(pane_name(focused)),
             focused_tab_id,
-            explorer: LayoutExplorer {
-                visible: self.explorer_open,
-            },
+            explorer: LayoutExplorer { visible: explorer },
         })
     }
 
@@ -707,13 +706,13 @@ impl State {
                 return Ok(self.locate_layout_tab(workspace, &tab_id));
             }
             LayoutCommand::ClosePane { pane_id } => self.close_layout_pane(workspace, &pane_id),
-            // The app has one Explorer for all workspaces.
-            LayoutCommand::ShowExplorer if shown && !self.explorer_open => self.toggle_explorer(),
-            LayoutCommand::HideExplorer if shown && self.explorer_open => self.toggle_explorer(),
-            LayoutCommand::ToggleExplorer if shown => self.toggle_explorer(),
-            LayoutCommand::ShowExplorer
-            | LayoutCommand::HideExplorer
-            | LayoutCommand::ToggleExplorer => {}
+            LayoutCommand::ToggleExplorer => self.toggle_explorer_of(workspace),
+            LayoutCommand::ShowExplorer | LayoutCommand::HideExplorer => {
+                let show = matches!(command, LayoutCommand::ShowExplorer);
+                if self.explorer_open_in(workspace) != show {
+                    self.toggle_explorer_of(workspace);
+                }
+            }
         }
         Ok(None)
     }
@@ -747,20 +746,13 @@ impl State {
         let (own, host) = split_host_plugin(caller);
         let plugin_id = host.map_or_else(|| plugin.to_owned(), |host| host_plugin_id(host, plugin));
         let (launch, places) = match locations {
-            Some(locations) if plugin == own => (launch, Places::named(&locations)),
-            // Only the panel's own runtime can check params, so another plugin opens it as the
-            // menus do.
-            _ => {
-                let registered = self
-                    .registered_panel(&plugin_id, panel)
-                    .ok_or_else(unknown)?;
-                let plain = launch.params.is_empty() && launch.agent_id.is_none();
-                let launch = registered.launch.clone().filter(|_| plain);
-                (
-                    launch.ok_or_else(refused)?,
-                    Places::named(&registered.locations),
-                )
+            // The panel's own runtime has checked them.
+            Some(locations)
+                if plugin == own || self.registered_panel(&plugin_id, panel).is_some() =>
+            {
+                (launch, Places::named(&locations))
             }
+            _ => return Err(unknown()),
         };
         Ok(Wanted {
             tab: ExplorerTab::Plugin {
@@ -1090,9 +1082,11 @@ impl State {
     fn reveal_layout_tab(&mut self, workspace: &str, pane: u64, tab: &ExplorerTab) {
         if pane == EXPLORER_PANE {
             self.show_in_explorer(workspace, tab.clone());
-            // The app has one Explorer for all workspaces.
-            self.explorer_open |= workspace == self.selected_workspace;
+            self.set_explorer_open_in(workspace, true);
             return;
+        }
+        if self.workspace_on_screen(workspace) {
+            self.uncover_workspace();
         }
         let Some(layout) = self.workspace_tabs.get_mut(workspace) else {
             return;
@@ -1170,8 +1164,8 @@ impl State {
     fn close_layout_pane(&mut self, workspace: &str, id: &str) {
         let shown = workspace == self.selected_workspace;
         if id == EXPLORER {
-            if shown && self.explorer_open {
-                self.toggle_explorer();
+            if self.explorer_open_in(workspace) {
+                self.toggle_explorer_of(workspace);
             }
             return;
         }

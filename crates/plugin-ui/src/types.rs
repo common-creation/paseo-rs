@@ -69,6 +69,14 @@ pub struct PanelLaunch {
     pub key: Option<String>,
 }
 
+/// What a panel makes of the params another plugin opens it with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPanel {
+    /// Nothing when it does not accept them.
+    pub launch: Option<PanelLaunch>,
+    pub locations: Vec<String>,
+}
+
 /// What a workspace panel's tab gives it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PanelTabInput {

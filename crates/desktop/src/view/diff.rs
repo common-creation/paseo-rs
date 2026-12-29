@@ -66,7 +66,7 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .explorer_model()
         .and_then(|m| m.error.as_deref())
         .filter(|_| {
-            !state.explorer_open
+            !state.explorer_open()
                 || !matches!(
                     state.explorer_tab(),
                     ExplorerTab::Files | ExplorerTab::Changes

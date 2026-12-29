@@ -273,7 +273,7 @@ fn uncommitted_changes_are_discarded_after_a_confirmation() {
     );
 
     // The diff asks for itself, so it also works with the explorer closed.
-    rt.state.explorer_open = false;
+    rt.state.set_explorer_open(false);
     rt.frame(1.);
     rt.click("working-diff-discard-src/main.rs");
     rt.frame(1.2);
@@ -827,7 +827,7 @@ fn independent_capabilities_and_mock_isolation() {
 #[test]
 fn refresh_defers_expanded_descendants_until_visible() {
     let (mut s, rx) = fixture();
-    s.explorer_open = true;
+    s.set_explorer_open(true);
     let id = s.selected_workspace.clone();
     let m = s.explorer_model_mut();
     m.listings.insert(ROOT.into(), root());
@@ -852,7 +852,7 @@ fn refresh_defers_expanded_descendants_until_visible() {
 #[test]
 fn reconnect_retries_visible_failed_and_missing_expansions() {
     let (mut s, rx) = fixture();
-    s.explorer_open = true;
+    s.set_explorer_open(true);
     let m = s.explorer_model_mut();
     m.listings.insert(ROOT.into(), root());
     s.explorer_press_row("z");
@@ -930,7 +930,7 @@ fn explorer_agent_plugin_requests_its_target_before_the_first_snapshot() {
         "explorer",
         Default::default(),
     );
-    assert!(s.explorer_open);
+    assert!(s.explorer_open());
     assert!(rx.try_iter().any(|cmd| matches!(cmd,
         BridgeCommand::PluginWorkspaceInput { open_panels, .. }
         if open_panels.iter().any(|(_, target, location)| {
@@ -1085,6 +1085,9 @@ fn live_poll_routes_to_original_workspace_and_prunes_removed_trees() {
     s.toggle_explorer();
     let generation = listing(&commands, ROOT);
     crate::state::select_workspace(&mut s, &second);
+    // Each workspace has its own Explorer.
+    assert!(!s.explorer_open());
+    s.toggle_explorer();
     assert_ne!(generation, listing(&commands, ROOT));
     events
         .send(crate::bridge::BridgeEvent::Explorer {
@@ -1115,11 +1118,16 @@ fn explorer_overlay_and_dock_at_compact_breakpoint() {
     crate::scenes::explorer_files(&mut state);
     state.sidebar_open = false;
     let mut rt = Runtime::new(state, crate::spec().view, (599., 720.), Env::new(true, 1.));
+    rt.frame(0.);
+    // What is beside a workspace in a wide window does not cover a narrow one.
+    assert!(!rt.state.explorer_open());
+    rt.click("explorer-toggle");
     for width in [599., 600.] {
         rt.set_viewport((width, 720.), 1.);
         rt.frame(0.);
         rt.settle_all();
         rt.frame(0.016);
+        assert!(rt.state.explorer_open());
         let [left, _, available, _] = rt.presented("main-pane").unwrap().0;
         let [x, _, panel, _] = rt.presented("explorer").unwrap().0;
         let content = rt.presented("workspace-content").unwrap().0[2];
@@ -1133,7 +1141,7 @@ fn explorer_overlay_and_dock_at_compact_breakpoint() {
         }
         rt.click("explorer-toggle");
         rt.frame(0.016);
-        assert!(!rt.state.explorer_open);
+        assert!(!rt.state.explorer_open());
         assert!(rt.find("explorer").is_none());
         rt.click("explorer-toggle");
     }
@@ -1146,6 +1154,7 @@ fn explorer_sheet_discard_restores_agent() {
     let mut state = State::default();
     crate::scenes::explorer_files(&mut state);
     state.sidebar_open = false;
+    state.explorer_over = true;
     state.open_file_tab("other.rs");
     state.active_tab = ActiveTab::Agent;
     let mut rt = Runtime::new(state, crate::spec().view, (599., 720.), Env::new(true, 1.));
@@ -1181,6 +1190,7 @@ fn explorer_sheet_keeps_files_and_changes_open_at_compact_width() {
                 crate::scenes::explorer_files(&mut state);
             }
             state.sidebar_open = false;
+            state.explorer_over = true;
             let mut rt = Runtime::new(state, crate::spec().view, (width, 720.), Env::new(true, 1.));
             rt.frame(0.);
             rt.settle_all();
@@ -1199,7 +1209,7 @@ fn explorer_sheet_keeps_files_and_changes_open_at_compact_width() {
                 rt.click("explorer-sheet-close");
                 rt.frame(0.016);
                 assert!(rt.find("explorer-sheet").is_none());
-                assert!(rt.state.explorer_open);
+                assert!(rt.state.explorer_open());
                 rt.click(key);
                 rt.frame(0.016);
                 assert!(rt.find("explorer-sheet").is_some());
@@ -1316,7 +1326,7 @@ fn the_side_panel_leaves_a_draft_without_a_tab_in_its_pane() {
 fn the_diff_pill_opens_the_diff_beside_an_open_explorer() {
     let (mut s, _rx) = fixture();
     let diff = ActiveTab::Other(WorkspaceTab::WorkingDiff);
-    s.explorer_open = false;
+    s.set_explorer_open(false);
     s.open_changes();
     assert_eq!(s.explorer_tab(), ExplorerTab::Changes);
     assert_ne!(s.active_tab, diff);
@@ -1454,7 +1464,7 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
 
     let mut s = State::default();
     crate::scenes::working_diff_scene(&mut s);
-    s.explorer_open = false;
+    s.set_explorer_open(false);
     let Some(Ok(files)) = &mut s.explorer_model_mut().changes else {
         unreachable!()
     };

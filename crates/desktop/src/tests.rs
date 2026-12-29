@@ -2696,7 +2696,7 @@ fn explorer_tab_strip_scrolls_horizontally_on_vertical_wheel() {
 
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
-    state.explorer_open = true;
+    state.set_explorer_open(true);
     let template = state.plugin_runtime_snapshots[0].panels[0].clone();
     for i in 0..6 {
         let mut panel = template.clone();
@@ -5373,7 +5373,7 @@ fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     assert!(state.file_tab("/elsewhere/sibling/README.md").is_some());
 
     crate::sidebar_actions::open_timeline_link(&mut state, None, "docs/");
-    assert!(state.explorer_open);
+    assert!(state.explorer_open());
     assert_eq!(state.explorer_tab(), crate::explorer::ExplorerTab::Files);
     assert_eq!(
         state.explorer_model().unwrap().selected.as_deref(),
@@ -5674,7 +5674,7 @@ fn a_reply_link_has_a_menu_that_opens_it_to_the_side() {
 
     // The Files panel shows where the file is.
     pick_link_action(&mut rt, code, "link-menu-reveal");
-    assert!(rt.state.explorer_open);
+    assert!(rt.state.explorer_open());
     let model = rt.state.explorer_model().unwrap();
     assert_eq!(model.selected.as_deref(), Some("src/query/filter.rs"));
     assert_eq!(model.reveal.as_deref(), Some("src/query/filter.rs"));

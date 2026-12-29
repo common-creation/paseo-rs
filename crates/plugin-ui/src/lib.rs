@@ -56,7 +56,7 @@ mod workspace_layout_tests;
 
 pub use bundle::ClientPluginBundle;
 pub use notification_open::PluginNotificationOpened;
-pub use runtime::{PluginUiRuntime, PluginUiShutdownReport, is_render_error};
+pub use runtime::{PanelResolver, PluginUiRuntime, PluginUiShutdownReport, is_render_error};
 pub use schema::PluginSchemaShape;
 pub use sidebar_view::PluginSidebarView;
 pub use themes::{PluginThemeAppearance, PluginThemeColors, PluginThemeContribution};
@@ -76,8 +76,8 @@ pub use types::{
     PluginFileTarget, PluginHostSummary, PluginIcon, PluginLegacySidebarItem, PluginPanelTab,
     PluginScreen, PluginSessionRequest, PluginSidebarFooterItem, PluginSidebarHeaderItem,
     PluginTabChange, PluginTextSelection, PluginToast, PluginUiDiagnostic, PluginUiDiagnosticKind,
-    PluginUiEvent, PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput,
-    RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, SlashCommandContribution,
+    PluginUiEvent, PluginWorkspaceRowBadgeItem, ResolvedPanel, RpcEventSink, RpcInvocation,
+    RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, SlashCommandContribution,
     SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration, ToastVariant,
     WorkspacePanelContribution,
 };

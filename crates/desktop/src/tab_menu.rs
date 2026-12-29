@@ -6,7 +6,7 @@ use crate::i18n::{Lang, tr, trf};
 use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
     ActiveTab, AgentSession, ComposerDraftKey, EXPLORER_PANE, State, WorkspaceTab,
-    WorkspaceTabSlot as Slot, remove_workspace_tab, select_agent, select_workspace_tab,
+    WorkspaceTabSlot as Slot, remove_workspace_tab, select_workspace_tab, show_agent,
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
@@ -597,7 +597,7 @@ pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: boo
         return;
     }
     match fallback {
-        Some(Slot::Agent(id)) => select_agent(s, &ws, id),
+        Some(Slot::Agent(id)) => show_agent(s, &ws, id),
         other => {
             if let Some(Slot::Other(tab)) = other {
                 select_workspace_tab(s, tab);
@@ -677,8 +677,10 @@ pub(crate) fn close_hidden(s: &mut State, workspace: &str, pane: u64, tab: &Expl
         });
         if selected.as_ref() == Some(tab) {
             strip.selected = None;
-            if let Some(next) = next {
-                s.show_in_explorer(workspace, next);
+            match next {
+                Some(next) => s.show_in_explorer(workspace, next),
+                // Without tabs it has nothing to show.
+                None => s.dock_explorer(workspace, false),
             }
         }
     }
@@ -1577,7 +1579,7 @@ mod tests {
         assert!(s.tab_actions.confirm.is_none());
         assert!(!s.selected_workspace_tabs().contains(&tab));
         let ws = s.selected_workspace.clone();
-        select_agent(&mut s, &ws, "agent-review");
+        crate::state::select_agent(&mut s, &ws, "agent-review");
         s.reconcile_workspace_tabs();
         assert!(s.selected_workspace_tabs().contains(&tab));
     }

@@ -108,7 +108,7 @@ fn a_files_panel_widens_the_explorer() {
     let tab = ExplorerTab::Slot(state.active_slot().unwrap());
     let workspace = state.selected_workspace.clone();
     let pane = state.focused_pane_id().unwrap();
-    state.explorer_open = true;
+    state.set_explorer_open(true);
     state.move_tab(&workspace, pane, &tab, crate::state::EXPLORER_PANE, None);
     assert_eq!(state.explorer_tab(), tab);
     assert_eq!(state.explorer_width(1000.), 400.);

@@ -4143,7 +4143,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             .is_some()
     );
     rt.click("composer-diff-pill");
-    assert!(rt.state.explorer_open);
+    assert!(rt.state.explorer_open());
     assert_eq!(
         rt.state.explorer_tab(),
         crate::explorer::ExplorerTab::Changes

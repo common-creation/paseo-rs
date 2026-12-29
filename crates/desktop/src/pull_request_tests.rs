@@ -43,7 +43,7 @@ fn fixture() -> (State, Receiver<BridgeCommand>) {
     let id = state.selected_workspace.clone();
     let workspace = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
     workspace.pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
-    state.explorer_open = true;
+    state.set_explorer_open(true);
     state.select_explorer_tab(ExplorerTab::PullRequest);
     (state, received)
 }
@@ -426,7 +426,7 @@ fn the_pull_request_opens_where_the_setting_says() {
 fn a_pull_request_found_for_the_side_panel_loads_its_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, received) = fixture();
-    state.explorer_open = false;
+    state.set_explorer_open(false);
     state.explorer_strips.clear();
     state.settings.pull_request_location = crate::preferences::PullRequestLocation::Side;
     state.set_layout_store_path(dir.path().join("desktop-layout.json"));

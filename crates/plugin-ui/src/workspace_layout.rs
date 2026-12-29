@@ -140,6 +140,27 @@ pub(crate) fn resolve(
         .map_err(|error| type_error(error.to_string()))
 }
 
+/// What a panel of the plugin makes of the params another one opens it with.
+pub(crate) fn resolve_for(
+    panel_id: &str,
+    params: &crate::PanelParams,
+    context: &mut Context,
+) -> JsResult<Option<crate::ResolvedPanel>> {
+    let (panel, locations) = {
+        let state = HostStateHandle::get(context)?;
+        let state = state.0.borrow();
+        let panel = state.panel_definitions.get(panel_id).cloned();
+        let registered = state.workspace_panels.get(panel_id);
+        let Some((panel, registered)) = panel.zip(registered) else {
+            return Ok(None);
+        };
+        (panel, registered.metadata.locations.clone())
+    };
+    let params = JsValue::from_json(&serde_json::json!(params), context)?;
+    let launch = resolve(&panel, params, context)?;
+    Ok(Some(crate::ResolvedPanel { launch, locations }))
+}
+
 /// Gives a panel its `params`, checked by its schema, and its `revision`.
 pub(crate) fn extend_props(
     props: &JsObject,

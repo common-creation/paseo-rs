@@ -2360,7 +2360,7 @@ pub(crate) fn explorer_files(s: &mut State) {
         features: ["fsEntryOps".into(), "fsEntryDuplicate".into()].into(),
         ..Default::default()
     });
-    s.explorer_open = true;
+    s.set_explorer_open(true);
     let m = s.explorer_model_mut();
     let entry = |path: &str, kind| Entry {
         name: path.rsplit('/').next().unwrap().into(),
@@ -2498,7 +2498,7 @@ fn pull_request_scene(s: &mut State) {
     let id = s.selected_workspace.clone();
     let workspace = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
     workspace.pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
-    s.explorer_open = true;
+    s.set_explorer_open(true);
     s.select_explorer_tab(crate::explorer::ExplorerTab::PullRequest);
 }
 

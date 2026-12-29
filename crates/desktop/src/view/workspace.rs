@@ -84,10 +84,9 @@ pub(super) fn main_pane(
             t,
         ));
     };
-    let overlay = chrome.window_width < 600.0;
-    state.narrow_window.set(Some(overlay));
+    let overlay = super::is_compact(chrome.window_width);
     if show_tabs
-        && state.explorer_open
+        && state.explorer_open()
         && overlay
         && let Some(target) = state.explorer_sheet()
     {
@@ -160,7 +159,7 @@ pub(super) fn main_pane(
             content
         }
     };
-    if show_tabs && state.explorer_open {
+    if show_tabs && state.explorer_open() {
         let available = (!overlay).then(|| {
             let sidebar = if state.sidebar_visible_at(chrome.window_width) {
                 state.visible_sidebar_width()
@@ -1988,7 +1987,7 @@ fn compact_header(state: &State, chrome: Chrome) -> bool {
     if state.sidebar_visible_at(chrome.window_width) {
         center -= state.visible_sidebar_width();
     }
-    if state.explorer_open {
+    if state.explorer_open() {
         center -= state.explorer_width(center);
     }
     center < COMPACT_CONTENT_WIDTH
@@ -2091,14 +2090,14 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
             tr(lang, "サイドパネルを切り替え"),
             metrics::HEADER_BUTTON,
             metrics::ICON_MD,
-            if state.explorer_open {
+            if state.explorer_open() {
                 t.foreground
             } else {
                 t.foreground_muted
             },
             t,
         );
-        if state.explorer_open {
+        if state.explorer_open() {
             toggle = toggle.fill(t.surface_selected);
         }
         bar.push_child(toggle.on_press(State::toggle_explorer));

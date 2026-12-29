@@ -325,7 +325,7 @@ fn the_agents_tab_takes_the_keys_back_from_a_chat_beside_it() {
     rt.update(|state, _| {
         crate::state::select_agent(state, "ws-paseo", "agent-claude");
         state.plugin_runtime_snapshots[0].panels[0].location = "explorer".into();
-        state.explorer_open = true;
+        state.set_explorer_open(true);
         state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
             plugin_id: "local-example".into(),
             panel_id: "counter".into(),

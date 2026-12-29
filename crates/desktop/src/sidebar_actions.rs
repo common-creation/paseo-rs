@@ -3348,7 +3348,7 @@ mod timeline_link_tests {
             })
             .unwrap();
         poll(&mut state);
-        assert!(state.explorer_open);
+        assert!(state.explorer_open());
         assert_eq!(
             state.explorer_model().unwrap().selected.as_deref(),
             Some("docs/api.v2")
@@ -3395,7 +3395,7 @@ mod timeline_link_tests {
         let mut state = State::default();
         state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
         open_timeline_link(&mut state, None, "docs/api.v2");
-        assert!(state.explorer_open);
+        assert!(state.explorer_open());
         assert_eq!(
             state.explorer_model().unwrap().selected.as_deref(),
             Some("docs/api.v2")
@@ -3443,7 +3443,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert_eq!(state.active_tab, ActiveTab::Agent);
 
         // A suffix lookup waiting on the daemon is discarded the same way.
@@ -3516,7 +3516,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
     }
 
     #[test]
@@ -3558,7 +3558,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert_eq!(state.active_tab, ActiveTab::Agent);
     }
 
@@ -3674,7 +3674,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         // A directory outside the workspace is not revealed in the explorer and opens no tab.
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert!(state.file_tab("/opt/docs/api.v2").is_none());
         assert_eq!(state.active_tab, ActiveTab::Agent);
 
@@ -3737,7 +3737,7 @@ mod timeline_link_tests {
             })
             .unwrap();
         poll(&mut state);
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert!(state.file_tab("docs/api.v2").is_none());
     }
 
@@ -4068,7 +4068,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert_eq!(state.active_tab, ActiveTab::Agent);
         assert!(state.visible_error.is_none());
     }

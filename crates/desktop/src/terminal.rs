@@ -3536,13 +3536,13 @@ mod tests {
             hovered(&rt).unwrap().target,
             Target::File(format!("paseo-path:{root}/app/src/"))
         );
-        rt.state.explorer_open = false;
+        rt.state.set_explorer_open(false);
         let tab = rt.state.active_tab.clone();
         let (x, y) = cell_point(&rt, 0, 8);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.explorer_open);
+        assert!(rt.state.explorer_open());
         assert_eq!(rt.state.active_tab, tab);
     }
 

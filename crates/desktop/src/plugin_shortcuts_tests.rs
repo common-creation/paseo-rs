@@ -159,7 +159,7 @@ fn a_key_runs_its_action_where_the_user_is() {
         let mut panel = state.plugin_surfaces.pop().unwrap();
         panel.location = "explorer".into();
         state.plugin_runtime_snapshots[0].panels.push(panel);
-        state.explorer_open = true;
+        state.set_explorer_open(true);
         state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
             plugin_id: PLUGIN.into(),
             panel_id: "item-3".into(),

@@ -753,18 +753,18 @@ impl State {
         self.file_discard = Some(Discard {
             workspace: self.selected_workspace.clone(),
             path: path.to_owned(),
-            explorer_was_open: self.explorer_open,
+            explorer_was_open: self.explorer_open(),
             was_active: matches!(&self.active_tab, ActiveTab::Other(WorkspaceTab::File { path: active }) if active == path),
         });
         // Mount the explorer's dialog layer even when its tree is hidden.
-        self.explorer_open = true;
+        self.set_explorer_open(true);
     }
 
     pub(crate) fn resolve_file_discard(&mut self, discard: bool) {
         let Some(pending) = self.file_discard.take() else {
             return;
         };
-        self.explorer_open = pending.explorer_was_open;
+        self.set_explorer_open_in(&pending.workspace, pending.explorer_was_open);
         if pending.workspace != self.selected_workspace {
             return;
         }
@@ -1313,7 +1313,7 @@ impl State {
     /// The editor key of the workspace's focused pane, matching the view's keying.
     pub(crate) fn file_editor_key(&self) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
-            (layout.is_split() && !(self.explorer_open && self.explorer_sheet().is_some()))
+            (layout.is_split() && !(self.explorer_open() && self.explorer_sheet().is_some()))
                 .then_some(layout.focused_pane_id)
         });
         // The input field is keyed `input` inside the code beside the line numbers.

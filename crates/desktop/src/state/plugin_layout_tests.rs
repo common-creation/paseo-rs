@@ -240,7 +240,7 @@ fn a_placement_decides_where_a_new_tab_goes() {
         // Into the Explorer, which stays hidden, and back.
         let moved = arrange(&mut s, ws, to(json!({ "type": "explorer" }))).unwrap();
         assert_eq!(moved.unwrap().pane_id, "explorer");
-        assert!(!s.explorer_open);
+        assert!(!s.explorer_open());
         assert_eq!(
             s.explorer_selected(ws).as_ref().map(tab_id),
             Some(diff.tab_id.clone())
@@ -305,10 +305,10 @@ fn a_tab_of_the_explorer_shows_it() {
     let background = json!({ "intent": "background" });
     let done = open(&mut s, WS, "paseo/changes", json!({}), background).unwrap();
     assert_eq!(done.unwrap().pane_id, "explorer");
-    assert!(!s.explorer_open);
+    assert!(!s.explorer_open());
     let reveal = json!({ "reveal": "src\\main.rs" });
     open(&mut s, WS, "paseo/files", reveal, json!({})).unwrap();
-    assert!(s.explorer_open);
+    assert!(s.explorer_open());
     assert_eq!(s.explorer_tab(), ExplorerTab::Files);
     let selected = s.explorer_model().unwrap().selected.clone();
     assert_eq!(selected.as_deref(), Some("src/main.rs"));
@@ -322,17 +322,45 @@ fn a_tab_of_the_explorer_shows_it() {
     arrange(&mut s, WS, json!({ "type": "close", "tabId": diff.tab_id })).unwrap();
     assert_eq!(s.explorer_tab(), ExplorerTab::Changes);
 
+    // Each workspace has its own, which a command shows or hides without going there.
     let simple = |s: &mut State, ws: &str, kind: &str| {
         arrange(s, ws, json!({ "type": kind })).unwrap();
-        s.explorer_open
+        let layout = read(s, ws);
+        let listed = layout.panes.iter().any(|pane| pane.id == "explorer");
+        assert_eq!(layout.explorer.visible, listed);
+        listed
     };
     assert!(!simple(&mut s, WS, "hideExplorer"));
-    assert!(!simple(&mut s, HIDDEN, "toggleExplorer"));
+    assert!(simple(&mut s, HIDDEN, "toggleExplorer"));
+    assert!(!read(&s, WS).explorer.visible);
     assert!(simple(&mut s, WS, "toggleExplorer"));
     assert!(simple(&mut s, WS, "showExplorer"));
-    let close = json!({ "type": "closePane", "paneId": "explorer" });
-    arrange(&mut s, WS, close).unwrap();
-    assert!(!s.explorer_open);
+    for ws in [WS, HIDDEN] {
+        let close = json!({ "type": "closePane", "paneId": "explorer" });
+        arrange(&mut s, ws, close).unwrap();
+        assert!(!read(&s, ws).explorer.visible);
+        assert!(simple(&mut s, ws, "showExplorer"));
+    }
+    // A narrow window has room for one, of the workspace on screen.
+    s.narrow_window.set(Some(true));
+    assert!(!simple(&mut s, HIDDEN, "showExplorer"));
+    assert!(!read(&s, WS).explorer.visible);
+    assert!(simple(&mut s, WS, "showExplorer"));
+    assert!(!simple(&mut s, WS, "hideExplorer"));
+    // Behind another page it stays as it is.
+    s.page = Page::Schedules;
+    assert!(!simple(&mut s, WS, "showExplorer"));
+    s.page = Page::Workspace;
+    assert!(simple(&mut s, WS, "showExplorer"));
+    // A tab beside it comes to the front, unless it opens in the background.
+    let background = json!({ "intent": "background" });
+    let path = json!({ "path": "a" });
+    open(&mut s, WS, "paseo/file", path.clone(), background).unwrap();
+    assert!(s.explorer_open());
+    open(&mut s, WS, "paseo/file", path, json!({})).unwrap();
+    assert!(!s.explorer_open());
+    s.narrow_window.set(Some(false));
+    assert!(read(&s, WS).explorer.visible);
 }
 
 #[test]
@@ -468,4 +496,26 @@ fn what_a_plugin_opened_is_restored() {
         assert_eq!(of_plugin(&restored), of_plugin(&s));
         assert!(!of_plugin(&restored).is_empty());
     }
+}
+
+#[test]
+fn a_registered_panel_of_another_plugin_opens_as_its_plugin_resolved_it() {
+    let mut s = State::default();
+    crate::scenes::live_plugin_panel_scene(&mut s);
+    let panel = "local-example/counter";
+    let resolved = json!({ "key": "7", "locations": ["workspace"] });
+    let params = json!({ "pr": "7" });
+    let done = open(&mut s, WS, panel, params.clone(), resolved.clone());
+    let layout = read(&s, WS);
+    let opened = tab(&layout, &done.unwrap().unwrap().tab_id);
+    assert_eq!(opened.panel_id, panel);
+    assert_eq!(json!(opened.params), params);
+    // One that its plugin did not resolve, or that shows no more, is not there.
+    let unknown = format!("Panel \"{panel}\" is not registered");
+    assert_eq!(
+        error(open(&mut s, WS, panel, params.clone(), json!({}))),
+        unknown
+    );
+    s.plugin_runtime_snapshots.clear();
+    assert_eq!(error(open(&mut s, WS, panel, params, resolved)), unknown);
 }

@@ -261,6 +261,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_rows.borrow_mut().clear();
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let t = theme::theme(state.theme_preference.is_dark(cx.system_dark()));
+    let narrow = is_compact(cx.window_size().0);
+    state.narrow_window.set(Some(narrow));
     state.sync_plugin_layout(cx.window_size().0);
     state.sync_plugin_composer();
     state.sync_file_panels();

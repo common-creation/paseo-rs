@@ -2611,8 +2611,12 @@ pub struct State {
     pub plugin_actions: BTreeMap<String, PluginActionState>,
     pub plugin_logs: BTreeMap<String, Vec<PluginLogEntry>>,
     pub plugin_log_states: BTreeMap<String, PluginLogRequestState>,
-    pub(crate) explorer_open: bool,
+    /// Whether the Explorer is beside a workspace, for each where that was chosen or saved.
+    pub(crate) explorers_shown: BTreeMap<String, bool>,
+    /// Whether the Explorer covers a narrow window, whatever workspace that has.
+    pub(crate) explorer_over: bool,
     explorer_on_workspace_page: bool,
+    explorer_was_narrow: bool,
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
     pub(crate) quit_guard: crate::tab_menu::QuitGuard,
@@ -3184,8 +3188,10 @@ impl Default for State {
             plugin_logs: BTreeMap::new(),
             plugin_log_states: BTreeMap::new(),
             plugin_icons: Default::default(),
-            explorer_open: false,
+            explorers_shown: BTreeMap::new(),
+            explorer_over: false,
             explorer_on_workspace_page: true,
+            explorer_was_narrow: false,
             explorers: Default::default(),
             explorer_generation: 0,
             quit_guard: Default::default(),
@@ -3485,7 +3491,8 @@ impl State {
     /// Clears deterministic mock session data before the first live daemon projection arrives.
     pub(crate) fn enter_live_mode(&mut self) {
         self.live_mode = true;
-        self.explorer_open = false;
+        self.explorers_shown.clear();
+        self.explorer_over = false;
         self.explorers.clear();
         self.files.clear();
         self.publish_unsaved();
@@ -4049,7 +4056,7 @@ impl State {
                     open_panels.insert((plugin_id.clone(), target, "workspace".into()));
                 }
             }
-            if self.page == Page::Workspace && self.explorer_open {
+            if self.page == Page::Workspace && self.explorer_open() {
                 let shown = self.explorer_tab();
                 for tab in self.explorer_tabs() {
                     let mounted = tab == shown;
@@ -4318,11 +4325,20 @@ impl State {
     }
 
     pub(crate) fn sync_explorer_page(&mut self) {
+        let narrow = self.narrow_window.get() == Some(true);
+        if self.explorer_was_narrow != narrow {
+            self.explorer_was_narrow = narrow;
+            if !self.explorer_open() {
+                self.leave_explorer();
+            }
+            self.ensure_explorer_root();
+            self.notify_plugin_workspace();
+        }
         let workspace = self.page == Page::Workspace;
         if self.explorer_on_workspace_page != workspace {
             self.explorer_on_workspace_page = workspace;
             self.sync_changes();
-            if self.explorer_open {
+            if self.explorer_open() {
                 self.notify_plugin_workspace();
             }
         }
@@ -4833,7 +4849,7 @@ impl State {
             self.flush_pending_plugin_text_inputs();
             self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
-            if self.explorer_open && previous != self.explorer_tab() {
+            if self.explorer_open() && previous != self.explorer_tab() {
                 self.ensure_explorer_root();
                 self.notify_plugin_workspace();
             }
@@ -5075,6 +5091,7 @@ impl State {
         });
         self.explorer_strips.retain(|id, _| retained(id));
         self.explorer_widths.retain(|id, _| retained(id));
+        self.explorers_shown.retain(|id, _| retained(id));
         self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -7770,6 +7787,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.uncover_workspace();
         state.close_remote_agent();
         state.initial_project = None;
         state.layout.explicit = true;
@@ -7788,7 +7806,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.link_menu = None;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
-        if !state.explorer_open
+        if !state.explorer_open()
             && let Some(layout) = state.workspace_tabs.get_mut(workspace_id)
         {
             layout.focus(layout.main_pane_id());
@@ -7804,6 +7822,12 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
 
 /// Selects an agent session after verifying that it belongs to its workspace.
 pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
+    state.uncover_workspace();
+    show_agent(state, workspace_id, agent_id);
+}
+
+/// As [`select_agent`], but an Explorer that covers a narrow window stays there.
+pub(crate) fn show_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
     state.history_controls.reopening = None;
     let exists = state
         .workspaces
@@ -8659,7 +8683,7 @@ impl State {
         let sidebar = crate::sidebar_layout::visible_width(preferred, width);
         // The Explorer and the workspace come before it, once it is let go.
         let beside = self.page == Page::Workspace
-            && self.explorer_open
+            && self.explorer_open()
             && self.sidebar_drag_width.is_none()
             && !crate::view::is_compact(width);
         if beside && width - sidebar < self.explorer_minimum() + MIN_WORKSPACE_BODY {
@@ -9919,7 +9943,7 @@ fn open_targeted_panel_tab(
     } = target;
     let plugin_id = plugin_id.to_owned();
     if explorer {
-        state.explorer_open = true;
+        state.set_explorer_open(true);
         state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
             plugin_id,
             panel_id,

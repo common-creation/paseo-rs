@@ -633,6 +633,7 @@ enum RenderScope<'a> {
 
 struct SupervisorState {
     lang: LangHandle,
+    panel_owners: PanelOwners,
     workspace_ids: Arc<Mutex<BTreeSet<String>>>,
     server_id: String,
     settings: Arc<Mutex<PreferenceStore>>,
@@ -687,6 +688,7 @@ impl SupervisorState {
     ) -> Self {
         Self {
             lang: LangHandle::default(),
+            panel_owners: Arc::default(),
             control_commands,
             events,
             waker,
@@ -1429,6 +1431,7 @@ impl SupervisorState {
         host.timelines = self.timelines.clone();
         host.lang = self.lang.get();
         host.entities = self.entities.clone();
+        host.panel_owners = self.panel_owners.clone();
         let host = Arc::new(host);
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
             Ok(runtime) => runtime,
@@ -1442,6 +1445,7 @@ impl SupervisorState {
             }
         };
         let _ = runtime.set_sidebar_view(self.sidebar_view.selection.as_deref());
+        lock(&self.panel_owners).insert(plugin_id.to_owned(), runtime.panel_resolver());
         entry.host = Some(host);
         entry.runtime = Some(runtime);
         entry.publish_composers(plugin_id, &self.composer);
@@ -3027,6 +3031,9 @@ impl PendingShutdown {
     }
 }
 
+/// The plugins that run for one host, by the id they have there.
+type PanelOwners = Arc<Mutex<BTreeMap<String, paseo_plugin_ui::PanelResolver>>>;
+
 struct DesktopPluginHost {
     server_id: String,
     workspace_ids: Arc<Mutex<BTreeSet<String>>>,
@@ -3040,6 +3047,7 @@ struct DesktopPluginHost {
     ui: Option<(Sender<BridgeEvent>, BridgeWaker)>,
     /// The workspace layouts the plugin read.
     layouts: Arc<LayoutMirror>,
+    panel_owners: PanelOwners,
     lang: Lang,
     /// The directory the plugin starts with.
     entities: Arc<PluginEntities>,
@@ -3064,6 +3072,7 @@ impl DesktopPluginHost {
             timelines: tokio_mpsc::unbounded_channel().0,
             ui: None,
             layouts: Arc::default(),
+            panel_owners: Arc::default(),
             lang: Lang::En,
             entities: Arc::default(),
         }
@@ -3082,6 +3091,41 @@ impl DesktopPluginHost {
 
     fn reads_layouts(&self) -> bool {
         !self.layouts.is_empty()
+    }
+
+    /// Has the plugin of a panel check the params that this one opens it with: only its own
+    /// runtime has the schema and the identity.
+    fn ask_panel_owner(&self, command: &mut LayoutCommand) -> Result<(), LayoutError> {
+        const WAIT: Duration = Duration::from_secs(2);
+        let LayoutCommand::Open {
+            panel_id,
+            launch,
+            locations,
+            ..
+        } = command
+        else {
+            return Ok(());
+        };
+        let Some((plugin, panel)) = panel_id.split_once('/') else {
+            return Ok(());
+        };
+        if plugin == self.plugin_id {
+            return Ok(());
+        }
+        let owner = lock(&self.panel_owners).get(plugin).cloned();
+        let resolved = match owner {
+            Some(owner) => owner.resolve(panel, &launch.params, WAIT),
+            None => Ok(None),
+        };
+        // The UI turns down a panel that nobody has.
+        let Some(resolved) = resolved.map_err(LayoutError::Rejected)? else {
+            return Ok(());
+        };
+        *launch = resolved.launch.ok_or_else(|| {
+            LayoutError::Rejected(format!("Panel \"{panel_id}\" does not accept these params"))
+        })?;
+        *locations = Some(resolved.locations);
+        Ok(())
     }
 
     /// Asks the UI, which answers with its next frame.
@@ -3288,8 +3332,9 @@ impl PluginClientHost for DesktopPluginHost {
     fn arrange_workspace(
         &self,
         workspace_id: &str,
-        command: LayoutCommand,
+        mut command: LayoutCommand,
     ) -> Result<Option<LayoutTabLocation>, LayoutError> {
+        self.ask_panel_owner(&mut command)?;
         self.ask_layout(workspace_id, Some(command))
     }
 
@@ -4981,6 +5026,113 @@ mod tests {
         assert!(open);
         drop(tell);
         supervisor.join().unwrap();
+    }
+
+    /// The panel's plugin checks the params; the one that opens it has no schema for them.
+    #[test]
+    fn a_plugin_opens_the_panel_of_another_one() {
+        const OWNER: &str = "owner";
+        let owner = r#"
+            const params = { safeParse: ({ pr }) => typeof pr === "string"
+                ? { success: true, data: { pr, page: 1 } } : { success: false } };
+            export default function contribute(client) {
+                const Component = () => null;
+                const remove = client.addWorkspacePanel({
+                    id: "review", title: "Review", params, locations: ["explorer"],
+                    identity: ({ pr }) => { if (pr === "0") throw new Error("no such one"); return pr; },
+                    Component,
+                });
+                client.addWorkspacePanel({ id: "chat", title: "Chat", context: "agent", Component });
+                return remove;
+            }"#;
+        let caller = r#"
+            export default function contribute(client) {
+                const layout = client.workspaceLayout("ws-paseo");
+                const errors = [];
+                for (const target of [
+                    { panelId: "owner/review", params: { pr: "7" } },
+                    { panelId: "owner/chat", params: { agentId: "a" } },
+                    { panelId: "owner/review", params: { pr: 7 } },
+                    { panelId: "owner/review", params: { pr: "0" } },
+                    { panelId: "owner/none" },
+                ]) {
+                    try { layout.open(target); } catch (error) { errors.push(error.message); }
+                }
+                client.addCommandCenterItem({
+                    context: "workspace", id: "errors", title: errors.join("|"), onSelect() {},
+                });
+                return () => {};
+            }"#;
+        let mut window = crate::state::State::default();
+        crate::scenes::live_plugin_panel_scene(&mut window);
+        window.set_plugin_approval(ID, true);
+        let (events, received) = channel();
+        let supervisor = std::thread::spawn(move || {
+            let (control, _requests) = tokio_mpsc::channel(8);
+            let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+            let mut plugins = vec![plugin(), plugin()];
+            plugins[1].id = OWNER.into();
+            let approved = plugins.iter().map(|plugin| plugin.id.clone());
+            state.approved_plugins.extend(approved);
+            state.replace_plugins(plugins);
+            let mut first = catalog_entry_of("owner", owner);
+            first.id = paseo_protocol::PluginId::new(OWNER.to_owned()).unwrap();
+            state.catalog_loaded(vec![first, catalog_entry_of("caller", caller)]);
+            for id in [OWNER, ID] {
+                assert_eq!(state.entries[id].error, None);
+            }
+            let runtime = state.entries[ID].runtime.as_ref().unwrap();
+            let errors = runtime.contributions().command_center_items[0]
+                .title
+                .clone();
+            state.shutdown_all_runtimes();
+            errors
+        });
+        let mut opened = Vec::new();
+        for event in received {
+            let BridgeEvent::PluginLayoutCall(mut call) = event else {
+                continue;
+            };
+            match call.command.take() {
+                None => window.answer_plugin_layout(*call),
+                Some(LayoutCommand::Open {
+                    panel_id,
+                    launch,
+                    locations,
+                    ..
+                }) => {
+                    opened.push((panel_id, launch, locations));
+                    let _ = call.reply.try_send(Ok(None));
+                }
+                command => panic!("{command:?}"),
+            }
+        }
+        let json = |value: Value| serde_json::from_value(value).unwrap();
+        let text = |places: &[&str]| Some(places.iter().map(|at| (*at).to_owned()).collect());
+        assert_eq!(
+            opened,
+            [
+                (
+                    "owner/review".to_owned(),
+                    json(serde_json::json!({ "params": { "pr": "7", "page": 1 }, "key": "7" })),
+                    text(&["explorer"]),
+                ),
+                (
+                    "owner/chat".to_owned(),
+                    json(serde_json::json!({ "agentId": "a" })),
+                    text(&["workspace"]),
+                ),
+                ("owner/none".to_owned(), Default::default(), None),
+            ]
+        );
+        let errors = supervisor.join().unwrap();
+        let errors: Vec<_> = errors.split('|').collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(
+            errors[0],
+            "Panel \"owner/review\" does not accept these params"
+        );
+        assert!(errors[1].contains("no such one"), "{errors:?}");
     }
 
     #[test]

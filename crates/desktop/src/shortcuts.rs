@@ -1282,7 +1282,7 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
         || (state.page == Page::Schedules
             && (state.schedules.form.is_some() || state.schedules.pending_delete.is_some()))
         || (state.page == Page::Workspace
-            && state.explorer_open
+            && state.explorer_open()
             && state
                 .explorer_model()
                 .is_some_and(|m| m.pending_delete.is_some()))

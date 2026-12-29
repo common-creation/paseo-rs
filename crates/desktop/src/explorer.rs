@@ -540,19 +540,75 @@ impl State {
         self.sync_composer_owner();
     }
 
+    /// Whether the Explorer shows: over a narrow window, or beside the selected workspace.
+    pub(crate) fn explorer_open(&self) -> bool {
+        self.explorer_open_in(&self.selected_workspace)
+    }
+
+    /// Upstream `isExplorerSidebarOpen`.
+    pub(crate) fn explorer_open_in(&self, workspace: &str) -> bool {
+        if self.narrow_window.get() == Some(true) {
+            return self.explorer_over;
+        }
+        self.explorers_shown.get(workspace) == Some(&true)
+    }
+
+    pub(crate) fn set_explorer_open(&mut self, open: bool) {
+        self.set_explorer_open_in(&self.selected_workspace.clone(), open);
+    }
+
+    /// Only the workspace on screen has a say in what covers a narrow window.
+    pub(crate) fn set_explorer_open_in(&mut self, workspace: &str, open: bool) {
+        if self.narrow_window.get() != Some(true) {
+            self.dock_explorer(workspace, open);
+        } else if self.workspace_on_screen(workspace) {
+            self.explorer_over = open;
+        }
+    }
+
+    pub(crate) fn workspace_on_screen(&self, workspace: &str) -> bool {
+        self.page == Page::Workspace && workspace == self.selected_workspace
+    }
+
+    /// Has the Explorer beside a workspace, or not, once the window has room for both.
+    pub(crate) fn dock_explorer(&mut self, workspace: &str, open: bool) {
+        if !workspace.is_empty()
+            && self.explorers_shown.insert(workspace.to_owned(), open) != Some(open)
+        {
+            self.mark_layout_dirty();
+        }
+    }
+
+    /// Goes back to the workspace from an Explorer that covers it, as opening one does.
+    pub(crate) fn uncover_workspace(&mut self) {
+        if self.narrow_window.get() == Some(true) && self.explorer_over {
+            self.explorer_over = false;
+            self.explorer_toggled(&self.selected_workspace.clone());
+        }
+    }
+
     pub(crate) fn toggle_explorer(&mut self) {
-        if self.explorer_open {
-            self.explorer_model_mut().sheet = None;
-        }
-        self.explorer_open = !self.explorer_open;
-        if !self.explorer_open {
-            // What is hidden has no use for the keys, in no workspace.
-            self.leave_explorer();
-            for layout in self.workspace_tabs.values_mut() {
-                layout.focus(layout.main_pane_id());
+        self.toggle_explorer_of(&self.selected_workspace.clone());
+    }
+
+    pub(crate) fn toggle_explorer_of(&mut self, workspace: &str) {
+        let open = !self.explorer_open_in(workspace);
+        self.set_explorer_open_in(workspace, open);
+        self.explorer_toggled(workspace);
+    }
+
+    fn explorer_toggled(&mut self, workspace: &str) {
+        let open = self.explorer_open_in(workspace);
+        if workspace == self.selected_workspace {
+            if !open {
+                self.explorer_model_mut().sheet = None;
+                // What is hidden has no use for the keys.
+                self.leave_explorer();
             }
+            self.ensure_explorer_root();
+        } else if !open && let Some(layout) = self.workspace_tabs.get_mut(workspace) {
+            layout.focus(layout.main_pane_id());
         }
-        self.ensure_explorer_root();
         self.notify_plugin_workspace();
     }
 
@@ -571,7 +627,7 @@ impl State {
             return self.select_explorer_tab(ExplorerTab::PullRequest);
         }
         self.take_explorer_pull_request();
-        if narrow && self.explorer_open {
+        if narrow && self.explorer_open() {
             self.toggle_explorer();
         }
         if location == PullRequestLocation::Side {
@@ -582,7 +638,7 @@ impl State {
 
     pub(crate) fn ensure_explorer_root(&mut self) {
         self.sync_changes();
-        if self.explorer_open
+        if self.explorer_open()
             && self.explorer_tab() == ExplorerTab::Files
             && self.selected_workspace().is_some()
         {
@@ -596,7 +652,7 @@ impl State {
             m.changes_request = None;
         }
         self.sync_changes();
-        if self.explorer_open
+        if self.explorer_open()
             && self.explorer_tab() == ExplorerTab::Files
             && self.selected_workspace().is_some()
         {
@@ -709,7 +765,7 @@ impl State {
     /// `revealDirectory` then the explorer sidebar in its files view).
     pub(crate) fn reveal_explorer_folder(&mut self, path: &str) {
         self.page = Page::Workspace;
-        self.explorer_open = true;
+        self.set_explorer_open(true);
         self.select_explorer_tab(ExplorerTab::Files);
         self.reveal_explorer_directory(path);
     }
@@ -771,10 +827,10 @@ impl State {
     /// Shows the changes as the composer's diff pill does: the explorer lists them, and beside
     /// an open explorer the diff itself opens (upstream `openComposerChanges`).
     pub(crate) fn open_changes(&mut self) {
-        if self.explorer_open && self.narrow_window.get() != Some(true) {
+        if self.explorer_open() && self.narrow_window.get() != Some(true) {
             return self.open_working_diff("");
         }
-        self.explorer_open = true;
+        self.set_explorer_open(true);
         self.select_explorer_tab(ExplorerTab::Changes);
     }
 
@@ -911,7 +967,7 @@ impl State {
         self.sync_children();
         let needed = self.page == Page::Workspace
             && self.is_connected()
-            && ((self.explorer_open && self.explorer_tab() == ExplorerTab::Changes)
+            && ((self.explorer_open() && self.explorer_tab() == ExplorerTab::Changes)
                 || self.viewed_panes().any(|(pane, _)| {
                     matches!(
                         pane.selected,
