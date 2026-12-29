@@ -514,17 +514,10 @@ fn settle(
     host: Option<String>,
 ) -> Vec<UnconfirmedTerminal> {
     let mut programs = programs;
-    let left = match left_programs(path).with_descendants() {
-        Ok(earlier) => {
-            programs.extend(earlier);
-            programs.finish()
-        }
-        Err(earlier) => {
-            let mut left = programs.finish();
-            left.extend(earlier);
-            left
-        }
-    };
+    let (earlier, kept) = left_programs(path).with_descendants();
+    programs.extend(earlier);
+    let mut left = programs.finish();
+    left.extend(kept);
     if left.is_empty() && host.is_none() {
         forget(path, record);
     } else {

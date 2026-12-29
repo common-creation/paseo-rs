@@ -28,6 +28,9 @@ struct Program {
     session: Option<u32>,
     /// Tells a program from a later one with the same pid.
     started: String,
+    /// The terminal its environment names, which only Linux tells.
+    #[serde(default)]
+    terminal: Option<String>,
 }
 
 fn parse(line: &str) -> Option<Program> {
@@ -51,7 +54,40 @@ fn parse(line: &str) -> Option<Program> {
         parent,
         session,
         started: started.get(..DATE).unwrap_or(started).to_owned(),
+        terminal: None,
     })
+}
+
+/// The terminal that the environment of a process names. Linux has the file only.
+fn terminal_of(pid: u32) -> io::Result<Option<String>> {
+    let environment = std::fs::read(format!("/proc/{pid}/environ"))?;
+    let mut named = environment
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.strip_prefix(b"PASEO_TERMINAL_ID="));
+    Ok(named
+        .next()
+        .map(|id| String::from_utf8_lossy(id).into_owned()))
+}
+
+/// What still runs in the session of a program that ended. A later session may have its number,
+/// so the environment has to name the terminal (upstream `proveTerminalMember`). Also tells
+/// whether that is unknown of a member.
+fn left_behind(
+    table: &[Program],
+    ended: &Program,
+    terminal_of: impl Fn(u32) -> io::Result<Option<String>>,
+) -> (Vec<Program>, bool) {
+    let mut found = Vec::new();
+    let mut unknown = false;
+    for member in below(table, &[ended.pid]) {
+        match terminal_of(member.pid) {
+            Ok(Some(terminal)) if Some(&terminal) == ended.terminal.as_ref() => found.push(member),
+            Ok(Some(_)) => {}
+            Ok(None) => unknown = true,
+            Err(_) => unknown |= process_exists(member.pid),
+        }
+    }
+    (found, unknown)
 }
 
 fn table() -> io::Result<Vec<Program>> {
@@ -137,17 +173,24 @@ impl Programs {
 
     /// As [`Self::below`], for a caller that must not end the host without knowing them.
     pub(super) fn try_below(host: u32) -> io::Result<Self> {
-        Ok(Self(below(&table()?, &[host])))
+        Ok(Self(below(&table()?, &[host])).named())
     }
 
     fn find(select: impl Fn(&[Program]) -> Vec<Program>) -> Self {
         match table() {
-            Ok(table) => Self(select(&table)),
+            Ok(table) => Self(select(&table)).named(),
             Err(error) => {
                 tracing::warn!(%error, "Cannot list the programs of the terminals");
                 Self(Vec::new())
             }
         }
+    }
+
+    fn named(mut self) -> Self {
+        for program in &mut self.0 {
+            program.terminal = terminal_of(program.pid).ok().flatten();
+        }
+        self
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -156,7 +199,8 @@ impl Programs {
 
     pub(super) fn extend(&mut self, other: Self) {
         for program in other.0 {
-            if !self.0.contains(&program) {
+            let same = |own: &Program| own.pid == program.pid && own.started == program.started;
+            if !self.0.iter().any(same) {
                 self.0.push(program);
             }
         }
@@ -168,21 +212,48 @@ impl Programs {
         self
     }
 
-    /// Those that still run, and what they started since. Fails with the programs unchanged when
-    /// nothing tells what they started: ending them would hide it.
-    pub(super) fn with_descendants(mut self) -> Result<Self, Self> {
-        // The same listing has to tell both: a pid may mean another program in the next one.
-        let mut listed = Vec::new();
-        let verified = self.keep_listed(|| {
-            listed = table()?;
-            Ok(listed.clone())
-        });
-        if !verified {
-            return Err(self);
+    /// Those that still run with what they started since, and those to keep for another try:
+    /// nothing tells what they started, and ending them would hide it.
+    pub(super) fn with_descendants(self) -> (Self, Self) {
+        if self.is_empty() {
+            return Default::default();
         }
-        let pids: Vec<u32> = self.0.iter().map(|program| program.pid).collect();
-        self.extend(Self(below(&listed, &pids)));
-        Ok(self)
+        // The same listing has to tell both: a pid may mean another program in the next one.
+        match table() {
+            Ok(table) => self.split(&table, terminal_of),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot tell whether the programs of a terminal ended");
+                (Self::default(), self)
+            }
+        }
+    }
+
+    fn split(
+        self,
+        table: &[Program],
+        terminal_of: impl Fn(u32) -> io::Result<Option<String>>,
+    ) -> (Self, Self) {
+        let (mut running, mut kept) = (Self::default(), Self::default());
+        let mut found = Vec::new();
+        for program in self.0 {
+            match table.iter().find(|now| now.pid == program.pid) {
+                Some(now) if now.started == program.started => running.0.push(program),
+                // The number of a session is not given away while a member runs.
+                Some(_) => {}
+                None if program.session.is_none() || program.terminal.is_none() => {}
+                None => {
+                    let (members, unknown) = left_behind(table, &program, &terminal_of);
+                    found.extend(members);
+                    if unknown {
+                        kept.0.push(program);
+                    }
+                }
+            }
+        }
+        let pids: Vec<u32> = running.0.iter().map(|program| program.pid).collect();
+        running.extend(Self(below(table, &pids)));
+        running.extend(Self(found));
+        (running, kept)
     }
 
     /// Ends what the terminals left running, and returns what may still run.
@@ -248,7 +319,46 @@ mod tests {
             parent,
             session,
             started: String::new(),
+            terminal: None,
         }
+    }
+
+    #[test]
+    fn what_a_program_that_ended_left_in_its_session_is_found() {
+        let shell = |pid| Program {
+            terminal: Some("ours".into()),
+            ..program(pid, 1, Some(pid))
+        };
+        let table = [
+            program(12, 1, Some(10)),
+            program(13, 12, Some(13)),
+            program(14, 1, Some(10)),
+            program(22, 1, Some(20)),
+            program(31, 1, Some(30)),
+            program(32, 1, Some(30)),
+            program(40, 1, Some(40)),
+        ];
+        let reused = Program {
+            started: "earlier".into(),
+            ..shell(40)
+        };
+        let unnamed = Program {
+            terminal: None,
+            ..shell(20)
+        };
+        let recorded = Programs(vec![shell(10), unnamed, shell(30), reused]);
+        let (running, kept) = recorded.split(&table, |pid| {
+            Ok(match pid {
+                14 => Some("other".into()),
+                32 => None,
+                _ => Some("ours".into()),
+            })
+        });
+        let pids =
+            |programs: &Programs| -> Vec<u32> { programs.0.iter().map(|own| own.pid).collect() };
+        assert_eq!(pids(&running), [12, 13, 31]);
+        // One member does not tell where it belongs.
+        assert_eq!(pids(&kept), [30]);
     }
 
     #[test]

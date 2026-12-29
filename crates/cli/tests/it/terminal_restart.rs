@@ -195,10 +195,12 @@ impl Client {
 }
 
 fn runs(pid: impl AsRef<str>) -> bool {
-    let probe = Command::new("/bin/kill")
-        .args(["-0", pid.as_ref()])
+    let listed = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.as_ref()])
         .output();
-    probe.unwrap().status.success()
+    let state = String::from_utf8(listed.unwrap().stdout).unwrap();
+    // Nobody may wait for one that ended, as in a container without an init.
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
 #[tokio::test]
