@@ -18,7 +18,7 @@ async fn terminal_tools_lifecycle() {
         )
         .await;
     assert_eq!(created["isError"], false, "{created}");
-    let terminal = &created["structuredContent"]["terminal"];
+    let terminal = &created["structuredContent"];
     let id = terminal["id"].as_str().unwrap().to_owned();
     assert_eq!(terminal["name"], "mcp-shell");
 
@@ -36,7 +36,7 @@ async fn terminal_tools_lifecycle() {
         )
         .await;
     assert_eq!(sent["isError"], false, "{sent}");
-    assert_eq!(sent["structuredContent"]["sent"], true);
+    assert_eq!(sent["structuredContent"]["success"], true);
 
     let captured = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -48,7 +48,7 @@ async fn terminal_tools_lifecycle() {
                 )
                 .await;
             assert_eq!(reply["isError"], false, "{reply}");
-            let content = reply["structuredContent"]["content"].as_str().unwrap();
+            let content = reply["structuredContent"]["lines"].to_string();
             if content.contains("mcp-ok") {
                 break reply;
             }
@@ -63,7 +63,7 @@ async fn terminal_tools_lifecycle() {
         .call_tool(&caller, "kill_terminal", json!({"terminalId": id}))
         .await;
     assert_eq!(killed["isError"], false, "{killed}");
-    assert_eq!(killed["structuredContent"]["killed"], true);
+    assert_eq!(killed["structuredContent"]["success"], true);
 
     let after = f.call_tool(&caller, "list_terminals", json!({})).await;
     assert_eq!(after["structuredContent"]["terminals"], json!([]));

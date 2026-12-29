@@ -7,13 +7,15 @@
 //! list the tool in HOST_TOOLS when hosts.rs can run it on another host.
 //! Trust scope for session identity. Use ctx.agent()?, ctx.workspace()?,
 //! ctx.schedule()?, ctx.config(), ctx.browser() and ctx.server_id().
-//! Return Ok(ToolOutput::structured(json!(...))) or Err(message) for a tool error.
+//! Return Ok(ToolOutput::structured(json!(...))) or Err(message) for a tool error, and describe
+//! the result in output.rs.
 mod agent_messaging;
 mod agents;
 mod browser;
 mod change_requests;
 mod hosts;
 pub(crate) mod mcp;
+mod output;
 pub(super) mod plugin_tools;
 mod providers;
 mod schedules;
@@ -50,6 +52,8 @@ pub(crate) struct ToolDefinition<T = &'static str> {
     #[serde(skip)]
     pub agent_only: bool,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub output_schema: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -368,6 +372,13 @@ mod tests {
                 "{}",
                 tool.name
             );
+        }
+    }
+
+    #[test]
+    fn every_tool_describes_its_result() {
+        for tool in definitions(true).into_iter().chain(definitions(false)) {
+            assert_eq!(tool.output_schema["type"], "object", "{}", tool.name);
         }
     }
 

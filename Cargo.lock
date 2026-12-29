@@ -5076,6 +5076,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "image",
+ "jsonschema",
  "notify",
  "paseo-agent",
  "paseo-client",

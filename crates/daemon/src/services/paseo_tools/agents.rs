@@ -21,6 +21,7 @@ pub(super) fn tool(
         agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":name == "create_agent"}),
+        output_schema: super::output::schema(name),
     }
 }
 

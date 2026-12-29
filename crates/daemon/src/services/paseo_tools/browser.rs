@@ -11,6 +11,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             group: ToolGroup::Browser,
             agent_only: true,
             input_schema: tool.input_schema,
+            output_schema: super::output::schema(tool.name),
         })
         .collect()
 }

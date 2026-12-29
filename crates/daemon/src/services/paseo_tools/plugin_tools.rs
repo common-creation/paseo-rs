@@ -468,6 +468,7 @@ fn merge(attachments: &[PluginAgentTools]) -> (Vec<Arc<PluginTool>>, Vec<String>
                         title: tool.title,
                         description: tool.description,
                         input_schema: tool.input_schema,
+                        output_schema: Value::Null,
                         group: ToolGroup::Plugin,
                         agent_only: true,
                     },

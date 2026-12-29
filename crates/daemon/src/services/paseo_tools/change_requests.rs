@@ -15,6 +15,7 @@ pub(super) fn definitions() -> [ToolDefinition; 2] {
             "properties":{"url":{"type":"string","minLength":1,"description":"URL of a pull request or merge request on a supported forge."}},
             "required":["url"]
         }),
+        output_schema: super::output::schema(name),
     };
     [
         tool(

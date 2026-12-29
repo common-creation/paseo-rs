@@ -26,6 +26,7 @@ fn tool(
         agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema,
+        output_schema: super::output::schema(name),
     }
 }
 

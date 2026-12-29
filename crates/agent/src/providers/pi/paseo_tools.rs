@@ -147,14 +147,20 @@ fn definitions(connection: &McpConnection) -> Vec<Value> {
                 }
             }
             // An empty schema leaves the result to be read as it comes.
-            let output = Some(&tool.output_schema).filter(|schema| !schema.is_null());
+            let mut output = tool.output_schema.clone();
+            if output.is_null() {
+                output = json!({});
+            }
+            if tool.name == "browser_screenshot" {
+                describe_image(&mut output);
+            }
             let direct = DIRECT.contains(&tool.name.as_str());
             json!({
                 "name": tool.name,
                 "label": tool.title.as_ref().unwrap_or(&tool.name),
                 "description": tool.description,
                 "parameters": parameters,
-                "outputSchema": output.cloned().unwrap_or_else(|| json!({})),
+                "outputSchema": output,
                 "exposure": if direct { "direct" } else { "deferred" },
             })
         })
@@ -214,6 +220,25 @@ fn show_image(result: &mut Value) {
     }
 }
 
+/// What [`show_image`] adds to a screenshot that worked.
+fn describe_image(schema: &mut Value) {
+    let outcomes = schema["oneOf"].as_array_mut().into_iter().flatten();
+    for outcome in outcomes.filter(|outcome| outcome["properties"]["ok"]["const"] == true) {
+        outcome["properties"]["image"] = json!({
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "const": "image"},
+                "data": {"type": "string", "minLength": 1},
+                "mimeType": {"type": "string", "const": "image/png"},
+            },
+            "required": ["type", "data", "mimeType"],
+        });
+        if let Some(required) = outcome["required"].as_array_mut() {
+            required.push(json!("image"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +258,16 @@ mod tests {
         let mut failed = json!({"content": [image], "structuredContent": {"ok": false}});
         show_image(&mut failed);
         assert_eq!(failed["structuredContent"], json!({"ok": false}));
+    }
+
+    #[test]
+    fn a_screenshot_describes_its_image_to_scripts() {
+        let outcome = |ok: bool| json!({"properties": {"ok": {"const": ok}}, "required": ["ok"]});
+        let mut schema = json!({"oneOf": [outcome(true), outcome(false)]});
+        describe_image(&mut schema);
+        assert_eq!(schema["oneOf"][0]["required"], json!(["ok", "image"]));
+        assert!(schema["oneOf"][0]["properties"]["image"].is_object());
+        assert_eq!(schema["oneOf"][1], outcome(false));
+        describe_image(&mut json!({}));
     }
 }

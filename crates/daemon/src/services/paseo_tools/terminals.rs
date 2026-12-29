@@ -29,6 +29,7 @@ fn tool(
         agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema,
+        output_schema: super::output::schema(name),
     }
 }
 
@@ -99,10 +100,6 @@ fn terminal_summary(session: &TerminalSession) -> Value {
         "id": session.id,
         "name": session.name,
         "cwd": session.cwd,
-        "workspaceId": session.workspace_id,
-        "title": session.title(),
-        "isScript": session.is_script,
-        "createdAt": session.created_at,
     })
 }
 
@@ -239,7 +236,7 @@ async fn execute(
                     remove_env: Vec::new(),
                 })
                 .await?;
-            Ok(json!({"terminal": terminal_summary(&session)}))
+            Ok(terminal_summary(&session))
         }
         "kill_terminal" => {
             let terminal_id = nonempty(&args, "terminalId")?.ok_or("terminalId is required")?;
@@ -247,7 +244,7 @@ async fn execute(
                 return Err(format!("Terminal not found: {terminal_id}"));
             }
             terminals.kill(terminal_id).await;
-            Ok(json!({"terminalId": terminal_id, "killed": true}))
+            Ok(json!({"success": true}))
         }
         "capture_terminal" => {
             let terminal_id = nonempty(&args, "terminalId")?.ok_or("terminalId is required")?;
@@ -257,12 +254,10 @@ async fn execute(
             let start = optional::<i64>(&args, "start")?;
             let end = optional::<i64>(&args, "end")?;
             let (lines, total) = capture_range(session.capture(), start, end);
-            let content = lines.join("\n");
             Ok(json!({
                 "terminalId": terminal_id,
                 "lines": lines,
                 "totalLines": total,
-                "content": content,
             }))
         }
         "send_terminal_keys" => {
@@ -280,7 +275,7 @@ async fn execute(
                 bytes.push(b'\r');
             }
             session.write_input(&bytes);
-            Ok(json!({"terminalId": terminal_id, "sent": true}))
+            Ok(json!({"success": true}))
         }
         _ => unreachable!(),
     }

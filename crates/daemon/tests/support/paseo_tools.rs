@@ -57,6 +57,22 @@ pub fn recorded_tools(record: &Path) -> Option<Vec<Value>> {
         })
 }
 
+/// Refuses the fields that a schema does not name.
+fn close(schema: &mut Value) {
+    match schema {
+        Value::Object(fields) => {
+            if fields.get("properties").is_some_and(Value::is_object)
+                && fields.get("type").is_some_and(|kind| kind == "object")
+            {
+                fields.insert("additionalProperties".into(), json!(false));
+            }
+            fields.values_mut().for_each(close);
+        }
+        Value::Array(items) => items.iter_mut().for_each(close),
+        _ => {}
+    }
+}
+
 impl Fixture {
     pub async fn new(config: Option<Value>) -> Self {
         Self::with_launch(config, |_, _, _| {}).await
@@ -175,6 +191,29 @@ impl Fixture {
         }
     }
 
+    /// The result is what the tool said it would be, with nothing left undescribed.
+    fn check_output(&self, agent_id: &str, name: &str, answer: &Value) {
+        let output = &answer["structuredContent"];
+        if answer["isError"] != false || output.is_null() {
+            return;
+        }
+        let tools = recorded_tools(&self.records[agent_id]).unwrap_or_default();
+        let tool = tools.into_iter().find(|tool| tool["name"] == name);
+        let Some(mut schema) = tool.map(|mut tool| tool["outputSchema"].take()) else {
+            return;
+        };
+        if schema.is_null() {
+            return;
+        }
+        close(&mut schema);
+        let validator = jsonschema::draft202012::new(&schema).unwrap();
+        let errors: Vec<_> = validator
+            .iter_errors(output)
+            .map(|error| format!("{}: {error}", error.instance_path()))
+            .collect();
+        assert!(errors.is_empty(), "{name}: {errors:#?}\n{output}");
+    }
+
     pub async fn call_tool(&mut self, agent_id: &str, name: &str, args: Value) -> Value {
         let input = self.records[agent_id].join("stdin.jsonl");
         let before = fs::read_to_string(&input).unwrap();
@@ -193,6 +232,7 @@ impl Fixture {
                 })
                 .next_back();
             if let Some(answer) = answer {
+                self.check_output(agent_id, name, &answer);
                 return answer;
             }
             eprintln!("waiting for the MCP response of {name}");
