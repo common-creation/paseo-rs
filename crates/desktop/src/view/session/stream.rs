@@ -278,7 +278,7 @@ fn overlay_owner<'a>(
     entries: &[TimelineEntry],
 ) -> Option<&'a Slot> {
     let owns = |row: &StreamRow, slot: &Slot| match &state.turn_overlay {
-        TurnOverlay::Closed => false,
+        TurnOverlay::Closed | TurnOverlay::Returning(_) => false,
         TurnOverlay::Rewind(open) => row.prompt.as_ref().is_some_and(|id| {
             open == id || *open == session.key(&format!("timeline-entry-{id}-rewind"))
         }),

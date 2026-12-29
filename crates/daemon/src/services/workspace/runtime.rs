@@ -382,6 +382,8 @@ fn observation_order(
             Some(&workspace.created_at),
             status.map(|(_, entered_at)| entered_at),
             activity.messages.get(id),
+            activity.work.get(id).map(|work| &work.updated_at),
+            activity.terminals.get(id),
         ];
         (
             workspace.background,
@@ -525,6 +527,17 @@ mod tests {
             format!("/g-prompted-{old}"),
             "2026-01-07T00:00:00.000Z".into(),
         );
+        activity.work.insert(
+            format!("/h-worked-{old}"),
+            crate::services::agent::WorkspaceWork {
+                updated_at: "2026-01-06T00:00:00.000Z".into(),
+                ..Default::default()
+            },
+        );
+        activity.terminals.insert(
+            format!("/i-terminal-{old}"),
+            "2026-01-05T00:00:00.000Z".into(),
+        );
         let cwds = observation_order(
             vec![
                 record("/a-background", "2026-01-09T00:00:00.000Z", true, true),
@@ -534,6 +547,8 @@ mod tests {
                 record("/b-old", "2026-01-03T00:00:00.000Z", false, true),
                 record("/e-running", old, false, false),
                 record("/f-asking", old, false, false),
+                record("/i-terminal", old, false, false),
+                record("/h-worked", old, false, false),
                 record("/g-prompted", old, false, false),
             ],
             &activity,
@@ -546,6 +561,8 @@ mod tests {
                 "/e-running",
                 "/d-recent",
                 "/g-prompted",
+                "/h-worked",
+                "/i-terminal",
                 "/b-old",
                 "/a-background"
             ]

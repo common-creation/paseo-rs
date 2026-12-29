@@ -71,7 +71,10 @@ pub(super) fn with_card(
         card = card
             .width(WIDTH)
             .on_hover_tx(changed(StatsSource::Surface))
-            .child(content(state, workspace, host, &key, t));
+            .child(
+                content(state, workspace, host, &key, t)
+                    .on_focus_within_change(changed(StatsSource::Inside)),
+            );
     }
     card.build(kit, layer)
 }

@@ -16,7 +16,7 @@ use crate::locale_time::format_reset_time;
 use crate::preferences::UsageDisplay;
 use crate::sidebar_model::{UsageTone, format_pct, iso_millis, usage_reset_label};
 use crate::state::State;
-use crate::state::turn_overlay::{CONTEXT_DETAILS, StatsSource};
+use crate::state::turn_overlay::{CONTEXT_DETAILS, StatsSource, enters_card};
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::view::session::metric_rows;
 use crate::view::sidebar::{meter, tone_color, usage_pair, usage_source_glyph};
@@ -94,6 +94,7 @@ pub(super) fn context_ring(
             }
         }
     };
+    let details_key = format!("{key}-details");
     let trigger = el()
         .key(key.clone())
         .role("img")
@@ -105,7 +106,23 @@ pub(super) fn context_ring(
         .radius(metrics::TOOLBAR_BUTTON / 2.0)
         .child(ring)
         .on_hover_change(changed(StatsSource::Trigger))
-        .on_focus_change(changed(StatsSource::Focus));
+        .on_focus_change(changed(StatsSource::Focus))
+        .on_key({
+            let (key, details) = (key.clone(), details_key.clone());
+            let (agent, scope) = (agent.clone(), scope.clone());
+            move |state: &mut State, event, tx| {
+                if !enters_card(event) {
+                    return false;
+                }
+                let was_open = state.turn_overlay.shows_stats(&key);
+                state.turn_overlay.enter_stats(&key);
+                if !was_open {
+                    agent_usage::open(state, &agent, scope.as_deref());
+                }
+                tx.focus(details.clone(), true);
+                true
+            }
+        });
     let mut card = HoverCard::new(format!("{key}-card"))
         .trigger(trigger)
         .open(open)
@@ -121,11 +138,13 @@ pub(super) fn context_ring(
         // Stay between the toolbar and the top of the window.
         let available = rune::memo::layout_with(&key, |rect| rect[1]).unwrap_or(520.0);
         let content = details(state, view, usage, &agent, &key, t);
+        let (trigger_key, surface) = (key.clone(), details_key.clone());
         let body = col()
-            .key(format!("{key}-details"))
+            .key(details_key)
             .max_h((available - 2.0 * GUTTER - 8.0).max(80.0))
-            .on_escape(|state: &mut State, _| {
-                state.turn_overlay.dismiss();
+            .on_focus_within_change(changed(StatsSource::Inside))
+            .on_escape(move |state: &mut State, tx| {
+                state.turn_overlay.leave_stats(&trigger_key, &surface, tx);
             })
             .child(
                 col()

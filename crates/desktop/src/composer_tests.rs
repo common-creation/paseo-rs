@@ -4752,6 +4752,46 @@ fn context_details_open_on_hover_or_focus_and_close_on_escape() {
 }
 
 #[test]
+fn keys_enter_the_context_details_and_escape_returns_to_the_ring() {
+    let mut state = State::default();
+    crate::scenes::context_details_scene(&mut state);
+    state.turn_overlay.dismiss();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("composer-context", true));
+    rt.frame(0.0);
+    let focused = |rt: &mut Runtime<State>| {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let out = seen.clone();
+        rt.update(move |_, tx| *out.borrow_mut() = tx.focused().unwrap_or_default().to_owned());
+        seen.take()
+    };
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    for key in [
+        rune::Key::Down,
+        rune::Key::Enter,
+        rune::Key::Text(" ".into()),
+    ] {
+        rt.key(rune::KeyEvent::from(key));
+        settle(&mut rt);
+        assert!(!context_details(&rt).is_empty());
+        let inside = focused(&mut rt);
+        assert!(inside.ends_with("-refresh"), "{inside}");
+        // The keyboard holds the card open.
+        assert!(!rt.state.turn_overlay.expire(f64::MAX));
+
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        settle(&mut rt);
+        assert!(context_details(&rt).is_empty());
+        assert_eq!(focused(&mut rt), "composer-context");
+    }
+}
+
+#[test]
 fn opening_the_context_details_reads_the_agents_usage_and_cards_refresh() {
     let (state, received) = live_state();
     let agent = crate::agent_usage::AgentRef {

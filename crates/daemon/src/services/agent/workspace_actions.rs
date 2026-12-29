@@ -209,21 +209,29 @@ pub(crate) fn contribute_status(
     }
 }
 
-/// What the foreground agents of each workspace wait on, and their active heartbeats
-/// (upstream sums `waitingOn` and `heartbeatCount` over them).
-pub(crate) fn workspace_work(storage: &AgentStorage) -> io::Result<HashMap<String, (u64, u64)>> {
-    let mut result: HashMap<String, (u64, u64)> = HashMap::new();
+/// What the foreground agents of a workspace wait on, their active heartbeats
+/// (upstream sums `waitingOn` and `heartbeatCount` over them), and when the last one changed.
+#[derive(Default)]
+pub(crate) struct WorkspaceWork {
+    pub(crate) waiting_on: u64,
+    pub(crate) heartbeats: u64,
+    pub(crate) updated_at: String,
+}
+
+pub(crate) fn workspace_work(storage: &AgentStorage) -> io::Result<HashMap<String, WorkspaceWork>> {
+    let mut result: HashMap<String, WorkspaceWork> = HashMap::new();
     for agent in storage.list_active()? {
         if !visible(&agent) || agent.background == Some(true) {
             continue;
         }
         let work = storage.work().get(&agent.id);
-        if let Some(workspace_id) = agent.workspace_id
-            && (work.waiting_on() > 0 || work.heartbeats() > 0)
-        {
+        if let Some(workspace_id) = agent.workspace_id {
             let total = result.entry(workspace_id).or_default();
-            total.0 += work.waiting_on();
-            total.1 += work.heartbeats();
+            total.waiting_on += work.waiting_on();
+            total.heartbeats += work.heartbeats();
+            if agent.updated_at > total.updated_at {
+                total.updated_at = agent.updated_at;
+            }
         }
     }
     Ok(result)

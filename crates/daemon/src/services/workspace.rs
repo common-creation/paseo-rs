@@ -2192,8 +2192,9 @@ fn derive_project_key_for_checkout(
 #[derive(Default)]
 struct WorkspaceActivity {
     statuses: HashMap<String, (paseo_protocol::WorkspaceStatus, String)>,
-    /// What each workspace's agents wait on, and their active heartbeats.
-    work: HashMap<String, (u64, u64)>,
+    work: HashMap<String, crate::services::agent::WorkspaceWork>,
+    /// When a terminal of each workspace last started or stopped being busy.
+    terminals: HashMap<String, String>,
     messages: HashMap<String, String>,
 }
 
@@ -2209,23 +2210,30 @@ impl WorkspaceActivity {
             std::iter::empty::<&str>(),
         )?;
         let mut statuses = crate::services::agent::workspace_statuses(storage)?;
+        let mut changed: HashMap<String, String> = HashMap::new();
         for terminal in terminals.all() {
             let activity = terminal.activity();
             if let Some(activity) = &activity
                 && let Some(status) = crate::services::terminal::activity::status(Some(activity))
             {
+                let changed_at = crate::router::iso8601_utc_from_unix_ms(activity.changed_at);
                 crate::services::agent::contribute_status(
                     &mut statuses,
                     &terminal.workspace_id,
                     status,
-                    &crate::router::iso8601_utc_from_unix_ms(activity.changed_at),
+                    &changed_at,
                 );
+                let latest = changed.entry(terminal.workspace_id.clone()).or_default();
+                if changed_at > *latest {
+                    *latest = changed_at;
+                }
             }
         }
         let work = crate::services::agent::workspace_work(storage)?;
         Ok(Self {
             statuses,
             work,
+            terminals: changed,
             messages,
         })
     }
@@ -2249,13 +2257,9 @@ impl WorkspaceServiceInner {
         if let Some((status, _)) = contribution {
             descriptor.status = *status;
         }
-        let (waiting_on, heartbeats) = activity
-            .work
-            .get(&workspace.workspace_id)
-            .copied()
-            .unwrap_or_default();
-        descriptor.waiting_on = Some(waiting_on);
-        descriptor.heartbeat_count = Some(heartbeats);
+        let work = activity.work.get(&workspace.workspace_id);
+        descriptor.waiting_on = Some(work.map_or(0, |work| work.waiting_on));
+        descriptor.heartbeat_count = Some(work.map_or(0, |work| work.heartbeats));
         // On first observation use the newest contributing timestamp. When
         // clearing a higher priority status reveals another one, it starts now.
         let mut history = self

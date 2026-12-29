@@ -45,8 +45,10 @@ pub(crate) use directory::select_agents;
 use directory::{DirectoryFilter, effective_thinking, subscriber_accepts};
 pub(crate) use fork_context::summarize_activity;
 use provider_instances::{Instance, InstanceLaunch, instance_of};
+pub(crate) use workspace_actions::{
+    WorkspaceWork, contribute_status, workspace_statuses, workspace_work,
+};
 use workspace_actions::{apply_status, bucket, set_attention, update_activity};
-pub(crate) use workspace_actions::{contribute_status, workspace_statuses, workspace_work};
 
 use super::SharedRegistries;
 use super::paseo_tools::plugin_tools::PluginLaunch;
