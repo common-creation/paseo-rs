@@ -1768,6 +1768,11 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
     // After the header of the hunk.
     let row = before[3];
     let one_line = row[3];
+    // Up to the edge.
+    let clipped = rt.elements().into_iter();
+    let mut clipped = clipped.filter(|found| found.key.as_deref() == Some("diff-source"));
+    let [x, _, w, _] = clipped.nth(3).unwrap().visible;
+    assert_eq!(x + w, 1280.);
     // Sideways, all the lines of the file move, with the header of the hunk, and nothing else does.
     let (x, y) = (row[0] + 100., row[1] + row[3] / 2.);
     rt.pointer_move(x, y);
@@ -1783,11 +1788,13 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
         assert_eq!(moved[1], before[1]);
     }
     assert_eq!(rects(&rt, FIRST)[0][1], top);
-    // To the end of the longest, and back.
+    // To the end of the longest, which is the header, and back.
     rt.wheel_xy(x, y, -50_000., 0.);
     settle(&mut rt);
-    let end = rects(&rt, "diff-source")[15];
+    let end = rects(&rt, "diff-source")[0];
     assert!((end[0] + end[2] - 1272.).abs() < 1., "{end:?}");
+    // Where that ends before any scrolling.
+    let furthest = before[0][0] + end[2];
     rt.wheel_xy(x, y, 50_000., 0.);
     settle(&mut rt);
     rt.wheel_xy(x, y, -120., 0.);
@@ -1833,8 +1840,8 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
     assert!(last_line(&rt)[0] < start - 50.);
     rt.pointer_move(from + 5_000., to);
     settle(&mut rt);
-    let end = last_line(&rt);
-    assert!((end[0] + end[2] - 1272.).abs() < 1., "{end:?}");
+    let end = last_line(&rt)[0];
+    assert!((end - (row[0] + 1272. - furthest)).abs() < 1., "{end}");
     rt.pointer_move(from, to);
     settle(&mut rt);
     rt.pointer_up(from, to);

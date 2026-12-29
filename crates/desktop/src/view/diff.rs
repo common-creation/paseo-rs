@@ -25,7 +25,7 @@ use rune_kit::{
 use super::ScrollBarExt;
 use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparison_link};
 use super::icon_button;
-use super::review::{FileReview, feedback};
+use super::review::{FileReview, feedback, number_column};
 use crate::sideways::FileScroll;
 use rows::{Rows, Shown};
 use std::collections::BTreeSet;
@@ -548,9 +548,10 @@ fn diff_row(
         t,
         kit,
     };
-    let bar = scroll
-        .filter(|_| rows.ends_file(index))
-        .and_then(|scroll| sideways_bar(rows.file_index(index), scroll, rows.layout(), kit));
+    let gutter = gutter_width(file);
+    let bar = scroll.filter(|_| rows.ends_file(index)).and_then(|scroll| {
+        sideways_bar(rows.file_index(index), scroll, gutter, rows.layout(), kit)
+    });
     match shown {
         Shown::File => {
             let view = view(state, of);
@@ -558,26 +559,20 @@ fn diff_row(
             let working = tab.map(|tab| (tab, collapsed, state.can_discard_changes()));
             let header = header(lang, rows.key(index), file, working, t);
             let scroll = scroll.filter(|_| !collapsed && !file.hunks.is_empty());
-            header.children(scroll.map(|scroll| sideways_viewport(scroll, rows.layout())))
+            header.children(scroll.map(|scroll| sideways_viewport(scroll, gutter, rows.layout())))
         }
         Shown::Notice(notice) => message(tr(lang, notice), t),
         Shown::Hunk(title) => {
-            let header = hunk_header(of, title, rows.layout(), selected, scroll, t);
+            let header = hunk_header(of, title, gutter, rows.layout(), selected, scroll, t);
             scrolls_file(header, scroll)
         }
         Shown::Unified(line, numbers) => {
             let [old, new] = numbers;
-            let shown = match line.r#type {
-                DiffLineType::Add => format!("      {new:>5}"),
-                DiffLineType::Remove => format!("{old:>5}      "),
-                _ => format!("{old:>5} {new:>5}"),
-            };
             let (side, number) = match line.r#type {
                 DiffLineType::Remove => (Old, old),
                 _ => (New, new),
             };
-            let width = gutter_width(DiffLayout::Unified);
-            let gutter = review.gutter(shown, width, side, number);
+            let gutter = review.gutter(line.r#type, gutter, side, number);
             let source = source_text(line, scroll, t, palette).key(SOURCE);
             let source = source_cell(source, scroll);
             let cell = line_cell(line, gutter, source, t).w_full();
@@ -606,12 +601,20 @@ fn diff_row(
                     Old,
                     selected,
                     &review,
-                    scroll,
+                    (gutter, scroll),
                     palette,
                 ))
                 .child(
-                    split_cell(of, (right, new), New, selected, &review, scroll, palette)
-                        .border_sides([0., 0., 0., 1.], t.border),
+                    split_cell(
+                        of,
+                        (right, new),
+                        New,
+                        selected,
+                        &review,
+                        (gutter, scroll),
+                        palette,
+                    )
+                    .border_sides([0., 0., 0., 1.], t.border),
                 );
             let cells = scrolls_file(cells, scroll);
             col()
@@ -623,26 +626,28 @@ fn diff_row(
     }
 }
 
-/// How wide the line numbers in front of a line are.
-fn gutter_width(layout: DiffLayout) -> f32 {
-    type_scale::code().size
-        * match layout {
-            DiffLayout::Unified => 7.,
-            DiffLayout::Split => 3.5,
-        }
+/// How wide the line numbers of a file are (upstream `lineNumberGutterWidth`).
+fn gutter_width(file: &ParsedDiffFile) -> f32 {
+    let ends = file.hunks.iter().flat_map(|hunk| {
+        [
+            hunk.old_start + hunk.old_count,
+            hunk.new_start + hunk.new_count,
+        ]
+    });
+    let longest = ends.fold(0., f64::max) as u64;
+    let digits = longest.to_string().len().max(2);
+    digits as f32 * (type_scale::code().size * 0.62).ceil() + 12.
 }
 
 /// How wide what scrolls the lines of a file is: as the diff, and what does not fit. The header of
 /// a hunk has all of that, a line one side if it is split.
-fn sideways_width(scroll: &FileScroll, layout: DiffLayout) -> f32 {
+fn sideways_width(scroll: &FileScroll, gutter: f32, layout: DiffLayout) -> f32 {
     let side = match layout {
         DiffLayout::Unified => scroll.viewport,
         DiffLayout::Split => scroll.viewport / 2.,
     };
-    // See `line_cell` and `hunk_header`.
-    let line = 32. + gutter_width(layout) + type_scale::code().size + scroll.lines - side;
-    let hunk = 24. + scroll.hunks - scroll.viewport;
-    scroll.viewport + line.max(hunk).max(0.)
+    let more = (scroll.lines - side).max(scroll.hunks - scroll.viewport);
+    scroll.viewport + (gutter + 2. * SOURCE_PADDING + more).max(0.)
 }
 
 /// A wheel over the lines of a file scrolls all of them.
@@ -656,14 +661,20 @@ fn scrolls_file(lines: El, scroll: Option<&FileScroll>) -> El {
 /// The source of a line, which moves inside its cell where it does not wrap.
 fn source_cell(source: El, scroll: Option<&FileScroll>) -> El {
     let Some(scroll) = scroll else {
-        return source;
+        return row()
+            .w(0.)
+            .grow(1.)
+            .min_w(0.)
+            .pr(SOURCE_PADDING)
+            .child(source);
     };
+    // The space after it is where it ends, see `sideways_width`.
     let source = source.live_offset(&scroll.moved);
     row().w(0.).grow(1.).min_w(0.).clip_soft(0.).child(source)
 }
 
 /// Scrolls the lines of a file, from its header: that stays while any of them shows.
-fn sideways_viewport(scroll: &FileScroll, layout: DiffLayout) -> El {
+fn sideways_viewport(scroll: &FileScroll, gutter: f32, layout: DiffLayout) -> El {
     let (moved, thumb) = (scroll.moved.clone(), scroll.thumb.clone());
     let (scrolled, left) = (scroll.key.clone(), -moved.get()[0]);
     row()
@@ -678,7 +689,7 @@ fn sideways_viewport(scroll: &FileScroll, layout: DiffLayout) -> El {
             let room = width - thumb_width(width, width + max);
             thumb.set([left / max.max(1.) * room, 0.]);
         })
-        .child(el().w(sideways_width(scroll, layout)).h(1.))
+        .child(el().w(sideways_width(scroll, gutter, layout)).h(1.))
 }
 
 /// How wide the thumb of the scroll bar of a file is.
@@ -688,8 +699,14 @@ fn thumb_width(viewport: f32, content: f32) -> f32 {
 
 /// The scroll bar below the last line of a file, if its lines do not fit. It always shows, so it
 /// covers none of them.
-fn sideways_bar(file: usize, scroll: &FileScroll, layout: DiffLayout, kit: &Kit) -> Option<El> {
-    let (viewport, content) = (scroll.viewport, sideways_width(scroll, layout));
+fn sideways_bar(
+    file: usize,
+    scroll: &FileScroll,
+    gutter: f32,
+    layout: DiffLayout,
+    kit: &Kit,
+) -> Option<El> {
+    let (viewport, content) = (scroll.viewport, sideways_width(scroll, gutter, layout));
     // Before the first layout, what fits is not known.
     if viewport <= 0. || content - viewport < 1. {
         return None;
@@ -835,6 +852,7 @@ fn header(
 fn hunk_header(
     of: &Document,
     title: String,
+    gutter: f32,
     layout: DiffLayout,
     selected: Option<ReviewCommentSide>,
     scroll: Option<&FileScroll>,
@@ -854,12 +872,8 @@ fn hunk_header(
         DiffLayout::Unified => header.key(SOURCE),
         DiffLayout::Split => side_source(header, ReviewCommentSide::Old, selected, t),
     };
-    let header = row()
-        .w_full()
-        .px(12.)
-        .py(3.)
-        .fill(t.surface2)
-        .child(source_cell(header, scroll));
+    let gutter = number_column(gutter, t);
+    let header = beside_numbers(gutter, source_cell(header, scroll)).w_full();
     col().w_full().child(line_menu(of, header, None, &title))
 }
 
@@ -869,13 +883,12 @@ fn split_cell(
     side: ReviewCommentSide,
     selected: Option<ReviewCommentSide>,
     review: &FileReview<'_>,
-    scroll: Option<&FileScroll>,
+    (gutter, scroll): (f32, Option<&FileScroll>),
     palette: &SyntaxTheme,
 ) -> El {
     let cell = match line {
         Some(line) => {
-            let width = gutter_width(DiffLayout::Split);
-            let gutter = review.gutter(format!("{number:>5}"), width, side, number);
+            let gutter = review.gutter(line.r#type, gutter, side, number);
             let source = source_text(line, scroll, review.t, palette);
             let source = side_source(source, side, selected, review.t);
             let source = source_cell(source, scroll);
@@ -886,7 +899,7 @@ fn split_cell(
                 &line.content,
             )
         }
-        None => row().px(8.),
+        None => row(),
     };
     cell.w(0.).grow(1.).min_w(0.)
 }
@@ -934,20 +947,27 @@ fn source_text(
     }
 }
 
+/// The space on both sides of the source of a line.
+const SOURCE_PADDING: f32 = 8.;
+
+fn beside_numbers(gutter: El, source: El) -> El {
+    // The line at the end of the gutter is in the padding.
+    let source = row()
+        .w(0.)
+        .grow(1.)
+        .min_w(0.)
+        .pl(SOURCE_PADDING - 1.)
+        .child(source);
+    row().child(gutter).child(source)
+}
+
 fn line_cell(line: &DiffLine, gutter: El, source: El, t: &Theme) -> El {
-    let code = type_scale::code();
-    let (marker, color) = match line.r#type {
-        DiffLineType::Add => ("+", t.diff_addition),
-        DiffLineType::Remove => ("-", t.diff_deletion),
-        _ => (" ", t.foreground_muted),
-    };
-    let mut item = row().px(8.).gap(8.).hover_group();
-    if line.r#type != DiffLineType::Context {
-        item = item.fill(color.alpha(0.12));
+    let cell = beside_numbers(gutter, source).hover_group();
+    match line.r#type {
+        DiffLineType::Add => cell.fill(t.status_success.alpha(0.15)),
+        DiffLineType::Remove => cell.fill(t.status_danger.alpha(0.1)),
+        _ => cell,
     }
-    item.child(gutter)
-        .child(text(marker).w(code.size).font(code).color(color))
-        .child(source)
 }
 
 fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {
@@ -1188,5 +1208,30 @@ mod tests {
             }
         }
         install_appearance(original);
+    }
+
+    #[test]
+    fn the_line_numbers_take_as_much_as_the_longest_of_the_file() {
+        let file = |old_start, new_start| ParsedDiffFile {
+            path: "a".into(),
+            old_path: None,
+            is_new: false,
+            is_deleted: false,
+            additions: 0.,
+            deletions: 0.,
+            hunks: vec![paseo_protocol::checkout::DiffHunk {
+                old_start,
+                old_count: 3.,
+                new_start,
+                new_count: 3.,
+                lines: Vec::new(),
+            }],
+            status: None,
+        };
+        let digit = (type_scale::code().size * 0.62).ceil();
+        let digits = |old, new| (gutter_width(&file(old, new)) - 12.) / digit;
+        assert_eq!(digits(1., 1.), 2.);
+        assert_eq!(digits(10., 97.), 3.);
+        assert_eq!(digits(12_345., 1.), 5.);
     }
 }
