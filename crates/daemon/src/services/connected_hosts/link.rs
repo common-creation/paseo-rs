@@ -898,6 +898,15 @@ impl ConnectedHostsService {
                 "Another registration already owns this daemon. Remove the duplicate registration.",
             ));
         }
+        // This one could not be reached when another way to the daemon was added.
+        let later = state.rows[index + 1..].iter().position(same);
+        if let Some(later) = later.map(|later| index + 1 + later) {
+            let (row, added) = (&state.rows[index], &state.rows[later]);
+            if row.joins(added) || added.joins(row) {
+                self.join(&mut state, later, index).await?;
+                return Err(error("host_unknown", "The host was registered already"));
+            }
+        }
         if !serves_host_links(&info) {
             return Err(error(
                 "unsupported_capability",

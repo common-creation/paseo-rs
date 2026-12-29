@@ -53,7 +53,21 @@ struct Saved {
 
 /// What a saved connection is called. A host has no two with the same name.
 fn route_name(connection: &str) -> Option<String> {
-    Some(target::parse(connection).ok()?.origin)
+    Some(target::parse(connection).ok()?.name())
+}
+
+/// Where a saved connection leads. A host has no two to the same place (upstream
+/// `HostConnection.id`).
+fn route_place(connection: &str) -> Option<String> {
+    Some(target::parse(connection).ok()?.place())
+}
+
+/// Saves a connection, in place of those to the same place (upstream `upsertHostConnectionById`).
+fn upsert(routes: &mut Vec<String>, route: String) {
+    let place = route_place(&route);
+    let at = routes.iter().position(|saved| route_place(saved) == place);
+    routes.retain(|saved| route_place(saved) != place);
+    routes.insert(at.unwrap_or(routes.len()), route);
 }
 
 fn read_offer(connection: &str) -> Option<(paseo_relay::Offer, Option<String>)> {
@@ -74,23 +88,23 @@ impl Saved {
             .0
             .as_ref()
             .is_none_or(|pinned| *pinned == offer.server_id);
-        let mut names = std::collections::HashSet::from([route_name(&link)]);
-        let saved: Vec<_> = self
-            .routes()
-            .filter(|_| same_daemon)
-            .cloned()
-            .chain(more)
-            .collect();
-        self.others = saved
-            .into_iter()
-            .filter_map(|route| match read_offer(&route) {
+        let place = route_place(&link);
+        let keep = |route: String| {
+            let route = match read_offer(&route) {
                 Some((saved, _)) => (saved.key_hash() == offer.key_hash()
                     && saved.server_id == offer.server_id)
                     .then_some(route),
                 // The password was for the daemon with the other key.
                 None if replace => Some(target::without_credentials(&route)),
                 None => Some(route),
-            })
+            };
+            route.filter(|route| route_place(route) != place)
+        };
+        // Only the new way takes the place of others. A name is there once, to remove it by.
+        let own = self.routes().filter(|_| same_daemon).cloned();
+        let mut names = std::collections::HashSet::new();
+        let others = own.chain(more).filter_map(keep);
+        self.others = others
             .filter(|route| names.insert(route_name(route)))
             .collect();
         self.connection = link;
@@ -127,11 +141,7 @@ impl Saved {
             }
         }
         for route in other.routes() {
-            let name = route_name(route);
-            match routes.iter_mut().find(|saved| route_name(saved) == name) {
-                Some(saved) => saved.clone_from(route),
-                None => routes.push(route.clone()),
-            }
+            upsert(&mut routes, route.clone());
         }
         self.connection = routes.remove(0);
         self.others = routes;
@@ -175,6 +185,11 @@ impl State {
             relay.other_connections = (!others.is_empty()).then_some(others);
             relay
         });
+        if row.others.is_empty()
+            && let Ok(target) = target::parse(&row.connection)
+        {
+            host.target_description = target.origin;
+        }
         host.routes =
             (!row.others.is_empty()).then(|| row.routes().filter_map(|r| route_name(r)).collect());
         if let Some(link) = self.live.get(&host.registration_id) {
@@ -547,7 +562,7 @@ impl ConnectedHostsService {
             label: RequiredNullable(input.label),
             enabled: true,
             status: HostStatus::Connecting,
-            target_description: target.origin,
+            target_description: target.name(),
             last_online_at: RequiredNullable(None),
             next_retry_at: RequiredNullable(None),
             error: RequiredNullable(None),
@@ -574,13 +589,20 @@ impl ConnectedHostsService {
     async fn join(
         self: &Arc<Self>,
         state: &mut State,
-        first: usize,
+        mut first: usize,
         index: usize,
     ) -> Result<(), Error> {
         let mut rows = state.rows.clone();
         let other = rows.remove(index);
         let gone = other.host.registration_id.clone();
-        let added = route_name(&other.connection);
+        let mut added = route_name(&other.connection);
+        if index < first {
+            // The older one answered last. Its place in the list stays, and so does the session.
+            let row = rows.remove(first - 1);
+            rows.insert(index, row);
+            first = index;
+            added = None;
+        }
         let row = &mut rows[first];
         row.take(other);
         let id = row.host.registration_id.clone();
@@ -712,7 +734,7 @@ impl ConnectedHostsService {
                     .cloned()
             };
             let before = used(row);
-            row.host.target_description = target.origin;
+            row.host.target_description = target.name();
             if let Some(offer) = target.relay.filter(|_| p.pairing == Some(true)) {
                 let more = duplicates.iter().flat_map(|row| row.routes().cloned());
                 row.pair(&offer, connection, more.collect(), replace);
@@ -869,5 +891,36 @@ mod tests {
         host.take(saved(&[&next]));
         assert_eq!(host.connection, "tcp://a:1");
         assert_eq!(host.others, ["tcp://b:1", &next]);
+        // TLS is a setting of the address, and a user is not.
+        host.take(saved(&["tcp://a:1?ssl=true"]));
+        assert_eq!(host.connection, "tcp://a:1?ssl=true");
+        assert_eq!(host.others.len(), 2);
+        host.take(saved(&["ssh://alice@a"]));
+        host.take(saved(&["ssh://bob@a"]));
+        assert_eq!(host.others[2..], ["ssh://alice@a", "ssh://bob@a"]);
+        let names: std::collections::BTreeSet<_> =
+            host.routes().map(|route| route_name(route)).collect();
+        assert_eq!(names.len(), 5);
+        // What was saved twice is saved once when it is added again. Another way leaves it.
+        let twice = saved(&["tcp://a:1", "tcp://b:1", "tcp://a:1?ssl=true"]);
+        let mut host = twice.clone();
+        host.take(saved(&["tcp://a:1?ssl=true"]));
+        assert_eq!(host.connection, "tcp://a:1?ssl=true");
+        assert_eq!(host.others, ["tcp://b:1"]);
+        let mut host = twice;
+        let (offer, _) = read_offer(&next).unwrap();
+        let more = ["tcp://c:1?ssl=true", "tcp://c:1", "tcp://b:1"];
+        host.pair(&offer, next.clone(), more.map(String::from).to_vec(), false);
+        assert_eq!(host.connection, next);
+        assert_eq!(
+            host.others,
+            [
+                "tcp://a:1",
+                "tcp://b:1",
+                "tcp://a:1?ssl=true",
+                "tcp://c:1?ssl=true",
+                "tcp://c:1"
+            ]
+        );
     }
 }

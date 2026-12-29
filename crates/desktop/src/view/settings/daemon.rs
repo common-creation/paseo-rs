@@ -1060,21 +1060,53 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), add);
     }
 
+    fn identity(link: &str) -> paseo_protocol::HostRelayIdentity {
+        let endpoint = paseo_client::parse_daemon_endpoint(link).unwrap();
+        let paseo_client::DaemonTransport::Relay(offer) = endpoint.transport else {
+            panic!("a relay link");
+        };
+        paseo_protocol::HostRelayIdentity {
+            server_id: offer.server_id.clone(),
+            key_fingerprint: offer.key_fingerprint(),
+            key_hash: offer.key_hash(),
+            connection_hash: offer.connection_hash(),
+            other_connections: None,
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_connected_host_joins_its_other_registration() {
+        let link = "relay://relay.example:443/srv?key=saved&ssl=true";
+        for twice in [false, true] {
+            let (mut rt, rx) = connected_hosts_settings();
+            rt.update(|s, _| {
+                let features = &mut s.server_info.as_mut().unwrap().features;
+                features.insert(paseo_protocol::HOST_PAIRING_UPDATES_FEATURE.into());
+                let server_id = paseo_protocol::RequiredNullable::value("srv".into());
+                let host = &mut s.connected_hosts[0];
+                host.relay = Some(identity(link));
+                host.server_id = server_id.clone();
+                if twice {
+                    s.connected_hosts[1].server_id = server_id;
+                }
+            });
+            rt.click("connected-host-add");
+            rt.click("add-host-method-pair-link");
+            rt.paste(link);
+            rt.click("connected-host-add-confirm");
+            assert_eq!(rt.state.host_management.adding.is_some(), twice);
+            let sent = rx.try_recv();
+            assert_eq!(
+                matches!(&sent, Ok(BridgeCommand::UpdateConnectedHost { registration_id, .. })
+                    if registration_id == "reg-online"),
+                twice,
+                "{sent:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_link_to_a_saved_host_changes_it_after_asking() {
-        let identity = |link: &str| {
-            let endpoint = paseo_client::parse_daemon_endpoint(link).unwrap();
-            let paseo_client::DaemonTransport::Relay(offer) = endpoint.transport else {
-                panic!("a relay link");
-            };
-            paseo_protocol::HostRelayIdentity {
-                server_id: offer.server_id.clone(),
-                key_fingerprint: offer.key_fingerprint(),
-                key_hash: offer.key_hash(),
-                connection_hash: offer.connection_hash(),
-                other_connections: None,
-            }
-        };
         let saved = "relay://relay.example:443/srv?key=saved&ssl=true";
         let second = saved.replace("relay.example", "second.example");
         for (link, asks, replaces) in [

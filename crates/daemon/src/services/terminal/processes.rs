@@ -31,6 +31,9 @@ struct Program {
     /// The terminal its environment names, which only Linux tells.
     #[serde(default)]
     terminal: Option<String>,
+    /// Why nothing tells whether it left something running in its session.
+    #[serde(default)]
+    unresolved: Option<String>,
 }
 
 fn parse(line: &str) -> Option<Program> {
@@ -55,6 +58,7 @@ fn parse(line: &str) -> Option<Program> {
         session,
         started: started.get(..DATE).unwrap_or(started).to_owned(),
         terminal: None,
+        unresolved: None,
     })
 }
 
@@ -71,21 +75,30 @@ fn terminal_of(pid: u32) -> io::Result<Option<String>> {
 
 /// What still runs in the session of a program that ended. A later session may have its number,
 /// so the environment has to name the terminal (upstream `proveTerminalMember`). Also tells
-/// whether that is unknown of a member.
+/// why that is unknown of a member.
 fn left_behind(
     table: &[Program],
     ended: &Program,
     terminal_of: impl Fn(u32) -> io::Result<Option<String>>,
-) -> (Vec<Program>, bool) {
+) -> (Vec<Program>, Option<String>) {
     let mut found = Vec::new();
-    let mut unknown = false;
+    let mut unknown = None;
     for member in below(table, &[ended.pid]) {
-        match terminal_of(member.pid) {
-            Ok(Some(terminal)) if Some(&terminal) == ended.terminal.as_ref() => found.push(member),
-            Ok(Some(_)) => {}
-            Ok(None) => unknown = true,
-            Err(_) => unknown |= process_exists(member.pid),
-        }
+        let reason = match terminal_of(member.pid) {
+            Ok(Some(terminal)) => {
+                if Some(&terminal) == ended.terminal.as_ref() {
+                    found.push(member);
+                }
+                continue;
+            }
+            Ok(None) => "its environment carries no terminal id".to_owned(),
+            Err(_) if !process_exists(member.pid) => continue,
+            Err(error) => format!("environment unreadable: {error}"),
+        };
+        let pid = member.pid;
+        unknown = Some(format!(
+            "session member {pid} cannot be identified: {reason}"
+        ));
     }
     (found, unknown)
 }
@@ -154,7 +167,7 @@ fn below(table: &[Program], roots: &[u32]) -> Vec<Program> {
 
 /// The programs of terminals that are about to end. They have to be found before, since a program
 /// loses its parent with its shell.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Programs(Vec<Program>);
 
 impl Programs {
@@ -235,7 +248,7 @@ impl Programs {
     ) -> (Self, Self) {
         let (mut running, mut kept) = (Self::default(), Self::default());
         let mut found = Vec::new();
-        for program in self.0 {
+        for mut program in self.0 {
             match table.iter().find(|now| now.pid == program.pid) {
                 Some(now) if now.started == program.started => running.0.push(program),
                 // The number of a session is not given away while a member runs.
@@ -244,7 +257,8 @@ impl Programs {
                 None => {
                     let (members, unknown) = left_behind(table, &program, &terminal_of);
                     found.extend(members);
-                    if unknown {
+                    if unknown.is_some() {
+                        program.unresolved = unknown;
                         kept.0.push(program);
                     }
                 }
@@ -275,10 +289,28 @@ impl Programs {
     }
 
     pub(super) fn unconfirmed(&self) -> impl Iterator<Item = UnconfirmedTerminal> {
-        self.0.iter().map(|program| UnconfirmedTerminal {
-            role: "terminal program",
-            ..UnconfirmedTerminal::new(program.pid, "its end could not be confirmed".to_owned())
+        self.0.iter().map(|program| {
+            let (reason, detail) = match &program.unresolved {
+                Some(detail) => ("inspection failed", detail.clone()),
+                None => ("still running", "its end could not be confirmed".to_owned()),
+            };
+            UnconfirmedTerminal {
+                role: "terminal program",
+                reason,
+                ..UnconfirmedTerminal::new(program.pid, detail)
+            }
         })
+    }
+
+    /// What the last attempt to end them left unresolved. That is not looked into again (upstream
+    /// `readUnconfirmedTerminalCleanup`), but a program that ended since is not told.
+    pub(super) fn unresolved(self) -> Vec<UnconfirmedTerminal> {
+        let (mut left, running): (Vec<_>, Vec<_>) = self
+            .0
+            .into_iter()
+            .partition(|program| program.unresolved.is_some());
+        left.extend(Self(running).running().0);
+        Self(left).unconfirmed().collect()
     }
 
     /// Without the table nothing tells whether a pid still means the same program. All are kept
@@ -320,11 +352,14 @@ mod tests {
             session,
             started: String::new(),
             terminal: None,
+            unresolved: None,
         }
     }
 
     #[test]
     fn what_a_program_that_ended_left_in_its_session_is_found() {
+        // No process has such a number.
+        const ENDED: u32 = 99_999_999;
         let shell = |pid| Program {
             terminal: Some("ours".into()),
             ..program(pid, 1, Some(pid))
@@ -334,8 +369,8 @@ mod tests {
             program(13, 12, Some(13)),
             program(14, 1, Some(10)),
             program(22, 1, Some(20)),
-            program(31, 1, Some(30)),
-            program(32, 1, Some(30)),
+            program(31, 1, Some(ENDED)),
+            program(32, 1, Some(ENDED)),
             program(40, 1, Some(40)),
         ];
         let reused = Program {
@@ -346,7 +381,7 @@ mod tests {
             terminal: None,
             ..shell(20)
         };
-        let recorded = Programs(vec![shell(10), unnamed, shell(30), reused]);
+        let recorded = Programs(vec![shell(10), unnamed, shell(ENDED), reused]);
         let (running, kept) = recorded.split(&table, |pid| {
             Ok(match pid {
                 14 => Some("other".into()),
@@ -358,7 +393,21 @@ mod tests {
             |programs: &Programs| -> Vec<u32> { programs.0.iter().map(|own| own.pid).collect() };
         assert_eq!(pids(&running), [12, 13, 31]);
         // One member does not tell where it belongs.
-        assert_eq!(pids(&kept), [30]);
+        assert_eq!(pids(&kept), [ENDED]);
+        let told: Vec<_> = kept.unconfirmed().collect();
+        assert_eq!((told[0].pid, told[0].reason), (ENDED, "inspection failed"));
+        let detail =
+            "session member 32 cannot be identified: its environment carries no terminal id";
+        assert_eq!(told[0].detail, detail);
+        // The record tells it later, too.
+        let saved = serde_json::to_string(&kept).unwrap();
+        let read: Programs = serde_json::from_str(&saved).unwrap();
+        let read: Vec<_> = read
+            .unresolved()
+            .into_iter()
+            .map(|own| own.detail)
+            .collect();
+        assert_eq!(read, [detail]);
     }
 
     #[test]

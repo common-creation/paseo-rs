@@ -442,9 +442,8 @@ pub(super) fn unconfirmed(home: &Path) -> Vec<UnconfirmedTerminal> {
             let detail = "it did not end when asked".to_owned();
             let host =
                 process_exists(record.pid).then(|| UnconfirmedTerminal::new(record.pid, detail));
-            let programs = left_programs(&path).running();
             host.into_iter()
-                .chain(programs.unconfirmed())
+                .chain(left_programs(&path).unresolved())
                 .collect::<Vec<_>>()
         });
     once(terminals)

@@ -380,6 +380,32 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     })
 }
 
+impl Target {
+    /// Tells the connection from the others of its host. Its description leaves the SSH user out.
+    pub(super) fn name(&self) -> String {
+        let user = self.ssh.as_ref().and_then(|ssh| ssh.user.as_deref());
+        match (user, self.origin.strip_prefix("ssh://")) {
+            (Some(user), Some(rest)) => format!("ssh://{user}@{rest}"),
+            _ => self.origin.clone(),
+        }
+    }
+
+    /// Where it leads. With and without TLS that is the same.
+    pub(super) fn place(&self) -> String {
+        if self.relay.is_some() || self.ssh.is_some() || self.socket_path.is_some() {
+            return self.name();
+        }
+        let address = self.origin.split_once("://");
+        let address = address.map_or(&*self.origin, |(_, address)| address);
+        let address = address.to_ascii_lowercase();
+        let host_end = address.rfind(']').unwrap_or(0);
+        if address[host_end..].contains(':') {
+            return address;
+        }
+        format!("{address}:{}", if self.tls { 443 } else { 80 })
+    }
+}
+
 /// The connection once its invitation is used up. The password beside it is for the owner, and
 /// not for the account of the invitation.
 pub(super) fn without_invite(connection: &str) -> String {

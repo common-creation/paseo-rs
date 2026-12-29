@@ -407,7 +407,13 @@ pub(crate) fn submit_connected_host(state: &mut State) {
         return;
     };
     let online = saved.enabled && saved.status == HostStatus::Online;
-    if question.is_none() && online && label.is_none() && !has_credentials {
+    // Another registration of the same daemon joins this one.
+    let twice = hosts
+        .iter()
+        .filter(|host| host.server_id.0.as_ref() == Some(&offer.server_id))
+        .count()
+        > 1;
+    if question.is_none() && online && !twice && label.is_none() && !has_credentials {
         // It is connected this way already.
         management.close_dialog();
         return;

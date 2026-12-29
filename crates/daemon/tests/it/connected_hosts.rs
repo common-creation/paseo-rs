@@ -1415,9 +1415,17 @@ async fn liveness_heartbeat_disconnects_when_link_writes_stall() {
 
 /// Another address of a daemon, `delay` away in each direction.
 async fn detour(to: std::net::SocketAddr, delay: Duration) -> (String, tokio::task::JoinSet<()>) {
+    detour_at("127.0.0.1:0", to, delay).await
+}
+
+async fn detour_at(
+    at: &str,
+    to: std::net::SocketAddr,
+    delay: Duration,
+) -> (String, tokio::task::JoinSet<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(at).await.unwrap();
     let address = format!("tcp://{}", listener.local_addr().unwrap());
     let mut accepting = tokio::task::JoinSet::new();
     accepting.spawn(async move {
@@ -1495,6 +1503,39 @@ async fn another_way_to_a_saved_host_joins_it_and_is_used() {
         "server_info"
     );
     rpc(&mut client, &route, json!({"type":"ping"}), "pong").await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_that_answers_late_joins_the_one_added_since() {
+    let ah = tempfile::tempdir().unwrap();
+    let bh = tempfile::tempdir().unwrap();
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    // Nobody listens there yet.
+    let (first, proxy) = detour(b.local_addr(), Duration::ZERO).await;
+    drop(proxy);
+    let id = add(&mut client, first.clone()).await;
+    wait(&mut client, &sid, &id, "offline").await;
+    let direct = format!("tcp://{}", b.local_addr());
+    add_merging(&mut client, &direct).await;
+    wait_hosts(&mut client, false, |hosts| {
+        hosts.len() == 2 && hosts[1]["status"] == "online"
+    })
+    .await;
+    let at = first.strip_prefix("tcp://").unwrap();
+    let (_, _proxy) = detour_at(at, b.local_addr(), Duration::ZERO).await;
+    wait_hosts(&mut client, false, |hosts| {
+        let names = |route: &String| {
+            let routes = hosts[0]["routes"].as_array();
+            routes.is_some_and(|routes| routes.contains(&json!(route)))
+        };
+        hosts.len() == 1 && names(&first) && names(&direct) && hosts[0]["status"] == "online"
+    })
+    .await;
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }

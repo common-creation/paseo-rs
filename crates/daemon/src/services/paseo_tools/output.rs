@@ -332,6 +332,16 @@ fn workspace_item() -> Value {
 }
 
 fn script() -> Value {
+    let state = one_of(&["connecting", "ready", "reconnecting", "error", "closed"]);
+    let tunnel = object(&[
+        ("exposureId", string()),
+        ("providerId", string()),
+        ("state", state),
+        ("url", nullable(string())),
+        ("stability", nullable(one_of(&["ephemeral", "stable"]))),
+        ("detail", nullable(string())),
+        ("error", nullable(string())),
+    ]);
     object(&[
         ("scriptName", string()),
         ("type?", one_of(&["script", "service"])),
@@ -340,7 +350,7 @@ fn script() -> Value {
         ("localProxyUrl?", nullable(string())),
         ("publicProxyUrl?", nullable(string())),
         ("proxyUrl?", nullable(string())),
-        ("tunnel?", nullable(anything())),
+        ("tunnel?", nullable(tunnel)),
         ("lifecycle", one_of(&["running", "stopped"])),
         ("health", nullable(one_of(&["healthy", "unhealthy"]))),
         ("exitCode?", nullable(number())),
@@ -513,6 +523,14 @@ fn permission_request() -> Value {
 }
 
 fn snapshot() -> Value {
+    let usage = object(&[
+        ("inputTokens?", number()),
+        ("cachedInputTokens?", number()),
+        ("outputTokens?", number()),
+        ("totalCostUsd?", number()),
+        ("contextWindowMaxTokens?", number()),
+        ("contextWindowUsedTokens?", number()),
+    ]);
     let work = object(&[
         ("count", count()),
         ("runningCount?", count()),
@@ -566,7 +584,7 @@ fn snapshot() -> Value {
         ("persistence", nullable(session)),
         ("runtimeInfo?", runtime),
         ("usageScopeKey?", string()),
-        ("lastUsage?", map(number())),
+        ("lastUsage?", usage),
         ("sessionMetrics?", list(metric)),
         ("lastError?", string()),
         ("title", nullable(string())),
