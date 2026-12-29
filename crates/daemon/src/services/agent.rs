@@ -1394,58 +1394,64 @@ impl AgentService {
         register_agent_event_connection(self.inner.clone(), ctx).await;
         match message {
             AgentRequest::Create(payload) => {
-                self.handle_create(ctx, *payload, AgentCreateReplyKind::Modern)
-                    .await;
+                on_heap(|| self.handle_create(ctx, *payload, AgentCreateReplyKind::Modern)).await;
             }
             AgentRequest::LegacyCreate(payload) => {
-                self.handle_create(ctx, *payload, AgentCreateReplyKind::Legacy)
-                    .await;
+                on_heap(|| self.handle_create(ctx, *payload, AgentCreateReplyKind::Legacy)).await;
             }
             AgentRequest::Fetch {
                 request_id,
                 agent_id,
-            } => self.handle_fetch(ctx, request_id, agent_id).await,
-            AgentRequest::FetchList(payload) => self.handle_fetch_list(ctx, *payload).await,
-            AgentRequest::QueueSync(payload) => self.handle_queue_sync(ctx, *payload).await,
-            AgentRequest::QueueWithdraw(payload) => self.handle_queue_withdraw(ctx, *payload).await,
-            AgentRequest::QueuePromote(payload) => self.handle_queue_promote(ctx, *payload).await,
-            AgentRequest::Send(payload) => self.handle_send(ctx, *payload).await,
-            AgentRequest::Recent(payload) => self.handle_recent(ctx, *payload).await,
-            AgentRequest::Import(payload) => self.handle_import(ctx, *payload).await,
-            AgentRequest::Resume(payload) => self.handle_resume(ctx, *payload).await,
-            AgentRequest::Refresh(payload) => self.handle_refresh(ctx, *payload).await,
+            } => on_heap(|| self.handle_fetch(ctx, request_id, agent_id)).await,
+            AgentRequest::FetchList(payload) => {
+                on_heap(|| self.handle_fetch_list(ctx, *payload)).await
+            }
+            AgentRequest::QueueSync(payload) => {
+                on_heap(|| self.handle_queue_sync(ctx, *payload)).await
+            }
+            AgentRequest::QueueWithdraw(payload) => {
+                on_heap(|| self.handle_queue_withdraw(ctx, *payload)).await
+            }
+            AgentRequest::QueuePromote(payload) => {
+                on_heap(|| self.handle_queue_promote(ctx, *payload)).await
+            }
+            AgentRequest::Send(payload) => on_heap(|| self.handle_send(ctx, *payload)).await,
+            AgentRequest::Recent(payload) => on_heap(|| self.handle_recent(ctx, *payload)).await,
+            AgentRequest::Import(payload) => on_heap(|| self.handle_import(ctx, *payload)).await,
+            AgentRequest::Resume(payload) => on_heap(|| self.handle_resume(ctx, *payload)).await,
+            AgentRequest::Refresh(payload) => on_heap(|| self.handle_refresh(ctx, *payload)).await,
             AgentRequest::Cancel {
                 request_id,
                 agent_id,
-            } => self.handle_cancel(ctx, request_id, agent_id).await,
+            } => on_heap(|| self.handle_cancel(ctx, request_id, agent_id)).await,
             AgentRequest::PermissionResponse {
                 agent_id,
                 request_id,
                 response,
             } => {
-                self.handle_permission_response(ctx, agent_id, request_id, response)
+                on_heap(|| self.handle_permission_response(ctx, agent_id, request_id, response))
                     .await;
             }
             AgentRequest::SetTimelineSubscription(payload) => {
-                self.handle_set_timeline_subscription(ctx, *payload).await;
+                on_heap(|| self.handle_set_timeline_subscription(ctx, *payload)).await;
             }
             AgentRequest::SetEventsSubscription(payload) => {
-                self.handle_set_events_subscription(ctx, *payload).await;
+                on_heap(|| self.handle_set_events_subscription(ctx, *payload)).await;
             }
             AgentRequest::AppendTimeline(payload) => {
-                self.handle_append_timeline(ctx, *payload).await;
+                on_heap(|| self.handle_append_timeline(ctx, *payload)).await;
             }
             AgentRequest::SearchTimeline(payload) => {
-                self.handle_search_timeline(ctx, *payload).await;
+                on_heap(|| self.handle_search_timeline(ctx, *payload)).await;
             }
             AgentRequest::ListTimelinePrompts(payload) => {
-                self.handle_list_timeline_prompts(ctx, *payload).await;
+                on_heap(|| self.handle_list_timeline_prompts(ctx, *payload)).await;
             }
             AgentRequest::FetchTimeline(payload) => {
-                self.handle_fetch_timeline(ctx, *payload).await;
+                on_heap(|| self.handle_fetch_timeline(ctx, *payload)).await;
             }
             AgentRequest::SwitchProvider(payload) => {
-                self.handle_provider_switch(ctx, *payload).await;
+                on_heap(|| self.handle_provider_switch(ctx, *payload)).await;
             }
             AgentRequest::Rewind {
                 request_id,
@@ -1453,8 +1459,7 @@ impl AgentService {
                 message_id,
                 mode,
             } => {
-                self.handle_rewind(ctx, request_id, agent_id, message_id, mode)
-                    .await;
+                on_heap(|| self.handle_rewind(ctx, request_id, agent_id, message_id, mode)).await;
             }
             AgentRequest::ForkContext {
                 request_id,
@@ -1462,17 +1467,19 @@ impl AgentService {
                 boundary_cursor,
                 boundary_message_id,
             } => {
-                self.handle_fork_context(
-                    ctx,
-                    request_id,
-                    agent_id,
-                    boundary_cursor,
-                    boundary_message_id,
-                )
+                on_heap(|| {
+                    self.handle_fork_context(
+                        ctx,
+                        request_id,
+                        agent_id,
+                        boundary_cursor,
+                        boundary_message_id,
+                    )
+                })
                 .await;
             }
             AgentRequest::WaitForFinish(payload) => {
-                self.handle_wait_for_finish(ctx, *payload).await;
+                on_heap(|| self.handle_wait_for_finish(ctx, *payload)).await;
             }
             AgentRequest::SetMode(payload) => {
                 let payload = *payload;
@@ -1480,16 +1487,18 @@ impl AgentService {
                     mode: Some(payload.mode_id),
                     ..config::ConfigBundle::default()
                 };
-                self.handle_config(
-                    ctx,
-                    config::ConfigRequest {
-                        kind: config::ConfigRequestKind::Mode,
-                        request_id: payload.request_id,
-                        agent_id: payload.agent_id,
-                        expected_provider: payload.expected_provider,
-                        bundle,
-                    },
-                )
+                on_heap(|| {
+                    self.handle_config(
+                        ctx,
+                        config::ConfigRequest {
+                            kind: config::ConfigRequestKind::Mode,
+                            request_id: payload.request_id,
+                            agent_id: payload.agent_id,
+                            expected_provider: payload.expected_provider,
+                            bundle,
+                        },
+                    )
+                })
                 .await;
             }
             AgentRequest::SetModel(payload) => {
@@ -1498,16 +1507,18 @@ impl AgentService {
                     model: Some(payload.model_id.into_option()),
                     ..config::ConfigBundle::default()
                 };
-                self.handle_config(
-                    ctx,
-                    config::ConfigRequest {
-                        kind: config::ConfigRequestKind::Model,
-                        request_id: payload.request_id,
-                        agent_id: payload.agent_id,
-                        expected_provider: payload.expected_provider,
-                        bundle,
-                    },
-                )
+                on_heap(|| {
+                    self.handle_config(
+                        ctx,
+                        config::ConfigRequest {
+                            kind: config::ConfigRequestKind::Model,
+                            request_id: payload.request_id,
+                            agent_id: payload.agent_id,
+                            expected_provider: payload.expected_provider,
+                            bundle,
+                        },
+                    )
+                })
                 .await;
             }
             AgentRequest::SetThinking(payload) => {
@@ -1516,16 +1527,18 @@ impl AgentService {
                     thinking: Some(payload.thinking_option_id.into_option()),
                     ..config::ConfigBundle::default()
                 };
-                self.handle_config(
-                    ctx,
-                    config::ConfigRequest {
-                        kind: config::ConfigRequestKind::Thinking,
-                        request_id: payload.request_id,
-                        agent_id: payload.agent_id,
-                        expected_provider: payload.expected_provider,
-                        bundle,
-                    },
-                )
+                on_heap(|| {
+                    self.handle_config(
+                        ctx,
+                        config::ConfigRequest {
+                            kind: config::ConfigRequestKind::Thinking,
+                            request_id: payload.request_id,
+                            agent_id: payload.agent_id,
+                            expected_provider: payload.expected_provider,
+                            bundle,
+                        },
+                    )
+                })
                 .await;
             }
             AgentRequest::SetFeature(payload) => {
@@ -1535,31 +1548,35 @@ impl AgentService {
                     options: BTreeMap::from([(payload.feature_id, payload.value)]),
                     ..config::ConfigBundle::default()
                 };
-                self.handle_config(
-                    ctx,
-                    config::ConfigRequest {
-                        kind: config::ConfigRequestKind::Feature,
-                        request_id: payload.request_id,
-                        agent_id: payload.agent_id,
-                        expected_provider: payload.expected_provider,
-                        bundle,
-                    },
-                )
+                on_heap(|| {
+                    self.handle_config(
+                        ctx,
+                        config::ConfigRequest {
+                            kind: config::ConfigRequestKind::Feature,
+                            request_id: payload.request_id,
+                            agent_id: payload.agent_id,
+                            expected_provider: payload.expected_provider,
+                            bundle,
+                        },
+                    )
+                })
                 .await;
             }
             AgentRequest::ConfigApply(payload) => {
                 let payload = *payload;
                 let bundle = config::ConfigBundle::from_apply(payload.config);
-                self.handle_config(
-                    ctx,
-                    config::ConfigRequest {
-                        kind: config::ConfigRequestKind::Apply,
-                        request_id: payload.request_id,
-                        agent_id: payload.agent_id,
-                        expected_provider: payload.expected_provider,
-                        bundle,
-                    },
-                )
+                on_heap(|| {
+                    self.handle_config(
+                        ctx,
+                        config::ConfigRequest {
+                            kind: config::ConfigRequestKind::Apply,
+                            request_id: payload.request_id,
+                            agent_id: payload.agent_id,
+                            expected_provider: payload.expected_provider,
+                            bundle,
+                        },
+                    )
+                })
                 .await;
             }
             AgentRequest::ListProviderFeatures(payload) => {
@@ -1572,16 +1589,16 @@ impl AgentService {
                 self.refresh_providers_snapshot(ctx, *payload).await;
             }
             AgentRequest::ProvidersSnapshot(payload) => {
-                self.handle_providers_snapshot(ctx, *payload).await;
+                on_heap(|| self.handle_providers_snapshot(ctx, *payload)).await;
             }
             AgentRequest::ProviderControls(payload) => {
-                self.handle_provider_controls(ctx, *payload).await;
+                on_heap(|| self.handle_provider_controls(ctx, *payload)).await;
             }
             AgentRequest::ListModels(payload) => {
-                self.handle_list_provider_models(ctx, *payload).await;
+                on_heap(|| self.handle_list_provider_models(ctx, *payload)).await;
             }
             AgentRequest::ListModes(payload) => {
-                self.handle_list_provider_modes(ctx, *payload).await;
+                on_heap(|| self.handle_list_provider_modes(ctx, *payload)).await;
             }
         }
     }
@@ -1623,7 +1640,7 @@ impl AgentService {
                 let publisher = self.inner.workspace_updates.clone();
                 let connection = ctx.clone();
                 let result = self
-                    .run_creation_task(async move {
+                    .run_creation_task(on_heap(|| async move {
                         publisher
                             .create_standalone_agent(
                                 service,
@@ -1633,7 +1650,7 @@ impl AgentService {
                                 Some(connection),
                             )
                             .await
-                    })
+                    }))
                     .await;
                 match result {
                     Ok(creation) => {
@@ -1711,11 +1728,11 @@ impl AgentService {
         let publisher = self.inner.workspace_updates.clone();
         let connection = ctx.clone();
         let creation = self
-            .run_creation_task(async move {
+            .run_creation_task(on_heap(|| async move {
                 publisher
                     .create_standalone_agent(service, request, None, None, Some(connection))
                     .await
-            })
+            }))
             .await
             .map_err(failed)?;
         if let Some(error) = creation.error.into_option() {
@@ -1805,12 +1822,12 @@ impl AgentService {
     ) -> Result<AgentLaunch, String> {
         let service = self.clone();
         let mut launch = self
-            .run_creation_task(async move {
+            .run_creation_task(on_heap(|| async move {
                 service
                     .launch_agent(request, workspace_prompt, None, None, connection)
                     .await
                     .map_err(|error| error.message)
-            })
+            }))
             .await?;
         // The session monitor is released before its launch returns, so the
         // initial turn can open while the creation response is still pending.
@@ -1847,11 +1864,11 @@ impl AgentService {
         validate_public_create(&request)?;
         let service = self.clone();
         let publisher = self.inner.workspace_updates.clone();
-        self.run_creation_task(async move {
+        self.run_creation_task(on_heap(|| async move {
             publisher
                 .create_standalone_agent(service, request, None, runtime_cwd, None)
                 .await
-        })
+        }))
         .await
     }
 
@@ -8626,6 +8643,14 @@ enum SessionEventOutcome {
 /// Applies one provider event exactly as the session actor does. Received events are drained
 /// through this before a command that decides from run state, so a start or terminal event
 /// already delivered by the provider is reflected first.
+/// Puts the future of a large step on the heap. Built in place it takes its size on the stack of
+/// the caller, for as long as that runs, and the steps of a prompt together overflow a worker's
+/// stack in a build without optimizations.
+#[inline(never)]
+fn on_heap<F: Future>(step: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(step())
+}
+
 async fn process_session_event(
     inner: &Weak<AgentServiceInner>,
     agent_id: &str,
@@ -8685,22 +8710,19 @@ async fn process_session_event(
         {
             // The end of the turn belongs to the provider the switch leaves.
             let turn = settled.turn.as_deref();
-            publish_session_event(inner.clone(), agent_id, event, in_turn, turn).await;
-            flush_agent_queue(inner, agent_id, session, &mut None).await;
+            on_heap(|| publish_session_event(inner.clone(), agent_id, event, in_turn, turn)).await;
+            let mut ack = None;
+            on_heap(|| flush_agent_queue(inner, agent_id, session, &mut ack)).await;
             return SessionEventOutcome::Continue;
         }
-        flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
+        let mut ack = None;
+        on_heap(|| flush_agent_queue(inner.clone(), agent_id, session, &mut ack)).await;
     }
     let terminal_provider_in_turn =
         terminal && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-    publish_session_event(
-        inner,
-        agent_id,
-        event,
-        terminal_provider_in_turn,
-        settled.turn.as_deref(),
-    )
-    .await;
+    let turn = settled.turn.as_deref();
+    on_heap(|| publish_session_event(inner, agent_id, event, terminal_provider_in_turn, turn))
+        .await;
     SessionEventOutcome::Continue
 }
 
@@ -8737,7 +8759,7 @@ async fn apply_gated_events(
     commands: &mut mpsc::Receiver<SessionCommand>,
 ) -> SessionEventOutcome {
     while let Some(event) = gate.next(inner, agent_id).await {
-        if process_session_event(inner, agent_id, session, event, gate, commands).await
+        if on_heap(|| process_session_event(inner, agent_id, session, event, gate, commands)).await
             == SessionEventOutcome::Exit
         {
             return SessionEventOutcome::Exit;
@@ -8858,9 +8880,10 @@ async fn monitor_session(
                     command,
                     SessionCommand::Close { .. } | SessionCommand::Retire(_)
                 );
-                let flush =
+                let flush = on_heap(|| {
                     handle_session_command(inner, &agent_id, &mut session, command, &mut commands)
-                        .await;
+                })
+                .await;
                 if commands.is_closed() {
                     if retiring {
                         // Both archive and idle cleanup own their final status.
@@ -8908,7 +8931,8 @@ async fn monitor_session(
                 return;
             };
             let mut ack = Some(done);
-            let outcome = flush_agent_queue(inner, &agent_id, &mut session, &mut ack).await;
+            let outcome =
+                on_heap(|| flush_agent_queue(inner, &agent_id, &mut session, &mut ack)).await;
             if let Some(done) = ack {
                 if matches!(outcome, QueueFlushOutcome::DispatchFailed(_))
                     && !provider_session_live(&session)
@@ -9007,7 +9031,8 @@ async fn handle_session_command(
             mode,
             respond,
         } => {
-            let result = Box::pin(rewind::apply(inner, agent_id, session, message_id, mode)).await;
+            let result =
+                on_heap(|| rewind::apply(inner, agent_id, session, message_id, mode)).await;
             let _ = respond.send(result);
             None
         }
@@ -9060,15 +9085,17 @@ async fn handle_session_command(
             let reopens_held_queue = !matches!(delivery, DirectDelivery::RestartRecovery)
                 && !is_command_prompt(&prompt.text);
             let caller = caller.map(|caller| *caller);
-            let dispatched = dispatch_direct_prompt(
-                inner.clone(),
-                agent_id,
-                session,
-                &mut prompt,
-                delivery,
-                session_mode.as_deref(),
-                before_dispatch,
-            );
+            let dispatched = on_heap(|| {
+                dispatch_direct_prompt(
+                    inner.clone(),
+                    agent_id,
+                    session,
+                    &mut prompt,
+                    delivery,
+                    session_mode.as_deref(),
+                    before_dispatch,
+                )
+            });
             // A provider that opens for the prompt opens for its sender.
             let result = Box::pin(caller::carry_for(caller.clone(), dispatched)).await;
             let response = match result {
@@ -9120,14 +9147,15 @@ async fn handle_session_command(
         }
         SessionCommand::FlushPersistedQueue => {
             // Recovery and quiet-window expiry have no waiting sender to settle a failure.
-            flush_agent_queue(inner, agent_id, session, &mut None).await;
+            let mut ack = None;
+            on_heap(|| flush_agent_queue(inner, agent_id, session, &mut ack)).await;
             None
         }
         SessionCommand::FlushQueue { done } => Some(done),
         SessionCommand::Refresh { respond } => {
             // The actor processes no other commands or turn-end queue flushes while the
             // old turn settles. Unlike cancel, refresh leaves durable hold flags intact.
-            let result = resume::refresh_provider(inner, agent_id, session).await;
+            let result = on_heap(|| resume::refresh_provider(inner, agent_id, session)).await;
             let result = if provider_session_live(session) {
                 result
             } else {
@@ -9258,8 +9286,10 @@ async fn handle_session_command(
             change,
             respond,
         } => {
-            let result =
-                config::configure_live_session(inner, agent_id, session, actions, change).await;
+            let result = on_heap(|| {
+                config::configure_live_session(inner, agent_id, session, actions, change)
+            })
+            .await;
             let _ = respond.send(result);
             None
         }
@@ -9398,7 +9428,7 @@ async fn dispatch_direct_prompt(
             return Err(format!("Agent {agent_id} already has an active run"));
         }
         // This daemon-authored envelope must not be escaped as a user message.
-        relaunch_session(&inner, agent_id, session, None).await?;
+        on_heap(|| relaunch_session(&inner, agent_id, session, None)).await?;
         let content = paseo_agent::ClaudePromptInput::Text(prompt.text.clone());
         return submit_turn(&inner, agent_id, session, content)
             .await
@@ -9445,7 +9475,7 @@ async fn dispatch_direct_prompt(
     let content = prompt.to_claude();
     let id = match behavior {
         AgentActiveTurnBehavior::Steer => {
-            relaunch_session(&inner, agent_id, session, None).await?;
+            on_heap(|| relaunch_session(&inner, agent_id, session, None)).await?;
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Interrupt => {
@@ -9455,7 +9485,7 @@ async fn dispatch_direct_prompt(
                 let _ = interrupt_active_turn(&inner, agent_id, session).await?;
                 relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
             } else {
-                relaunch_session(&inner, agent_id, session, None).await?;
+                on_heap(|| relaunch_session(&inner, agent_id, session, None)).await?;
             }
             submit_turn(&inner, agent_id, session, content).await
         }
@@ -9493,7 +9523,7 @@ async fn relaunch_after_interrupt(
     if !config::restart_needed(&inner, agent_id).await {
         return Ok(());
     }
-    settle_and_relaunch(inner, agent_id, session).await
+    on_heap(|| settle_and_relaunch(inner, agent_id, session)).await
 }
 
 async fn settle_and_relaunch(
