@@ -228,12 +228,17 @@ fn close_warning_with(
     let panels = s.modified_explorer_tabs(views);
     let dirty_files: Vec<_> = tabs
         .iter()
-        .filter_map(|tab| match tab {
-            Slot::Other(WorkspaceTab::File { path }) if s.file_tab(path)?.unsaved() => {
-                Some(path.as_str())
+        .filter_map(|tab| {
+            let Slot::Other(tab) = tab else {
+                return None;
+            };
+            match tab.content() {
+                WorkspaceTab::File { path } => {
+                    let file = s.file_tab(&tab.file_id()?)?;
+                    file.unsaved().then_some(path.as_str())
+                }
+                tab => Some(s.modified_plugin_panel(tab)?.title.as_str()),
             }
-            Slot::Other(tab) => Some(s.modified_plugin_panel(tab)?.title.as_str()),
-            _ => None,
         })
         .chain(panels.map(|panel| panel.title.as_str()))
         .collect();
@@ -614,10 +619,6 @@ pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: boo
 /// up over another workspace.
 fn closes_unasked(s: &State, workspace: &str, tab: &ExplorerTab) -> bool {
     match tab.slot() {
-        Some(Slot::Other(WorkspaceTab::File { path })) => {
-            let file = s.files.get(&(workspace.to_owned(), path));
-            !file.is_some_and(|file| file.unsaved())
-        }
         Some(Slot::Other(WorkspaceTab::NewAgent { id })) => {
             !unsaved_draft(s, &ComposerDraftKey::draft_tab(workspace, id))
         }
@@ -627,7 +628,11 @@ fn closes_unasked(s: &State, workspace: &str, tab: &ExplorerTab) -> bool {
             let mut agents = s.workspaces.iter().flat_map(|ws| &ws.agents);
             !agents.any(|a| a.id == id && a.parent_agent_id.is_none() && a.turn_running())
         }
-        _ => true,
+        Some(Slot::Other(tab)) => !tab.file_id().is_some_and(|file| {
+            let file = s.files.get(&(workspace.to_owned(), file));
+            file.is_some_and(|file| file.unsaved())
+        }),
+        None => true,
     }
 }
 
@@ -704,11 +709,6 @@ pub(crate) fn close_hidden(s: &mut State, workspace: &str, pane: u64, tab: &Expl
             .retain(|(ws, tab, parent)| ws != workspace || !(*tab == slot || *parent == slot));
     }
     match tab.slot() {
-        Some(Slot::Other(WorkspaceTab::File { path })) => {
-            if let Some(file) = s.files.remove(&(workspace.to_owned(), path)) {
-                file.close(s.bridge_commands.as_ref());
-            }
-        }
         Some(Slot::Other(WorkspaceTab::Browser { browser_id })) => s.remove_browser(&browser_id),
         Some(Slot::Other(WorkspaceTab::ArchivedAgent { agent_id })) => {
             s.history_controls.archived_reads.remove(&agent_id);
@@ -718,6 +718,13 @@ pub(crate) fn close_hidden(s: &mut State, workspace: &str, pane: u64, tab: &Expl
             let key = ComposerDraftKey::draft_tab(workspace, id);
             if !s.compose.creating.contains_key(&key) {
                 s.compose.forget_draft(&key);
+            }
+        }
+        Some(Slot::Other(tab)) => {
+            if let Some(file) = tab.file_id()
+                && let Some(file) = s.files.remove(&(workspace.to_owned(), file))
+            {
+                file.close(s.bridge_commands.as_ref());
             }
         }
         _ => {}
@@ -1124,9 +1131,10 @@ pub(crate) fn slot_items(
             )
             .separator();
     }
-    if let Slot::Other(WorkspaceTab::File { path }) = slot
+    if let Slot::Other(tab) = slot
+        && let Some(file) = tab.file_id()
         && let key = menu_key("open-with")
-        && let Some(item) = crate::file_panels::open_with(s, path, &key, t)
+        && let Some(item) = crate::file_panels::open_with(s, &file, &key, t)
     {
         menu = menu.item(item).separator();
     }

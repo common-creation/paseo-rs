@@ -81,11 +81,11 @@ pub(crate) enum Draft {
     },
 }
 
-/// Where a comparison menu is open: both places show the same changes.
+/// Where a comparison menu is open: the list and each tab of the diff show the same changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChangesSurface {
     List,
-    Diff,
+    Diff(u32),
 }
 
 /// A changed file whose changes are discarded once confirmed.
@@ -124,16 +124,18 @@ pub(crate) struct DiffMenu {
     pub(crate) line: Option<DiffSource>,
 }
 
-/// One of the diffs of a workspace.
+/// One of the diffs of a workspace, and which of its tabs shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiffDocument {
-    Working,
-    Commit(String),
+    Working(u32),
+    Commit(String, u32),
 }
 
 /// What is selected in a diff, and the menu of its source.
 #[derive(Clone, Debug)]
 pub(crate) struct DiffView {
+    /// The files of the working diff that show their header only.
+    pub(crate) collapsed: BTreeSet<String>,
     pub(crate) menu: Option<DiffMenu>,
     /// The side of a split diff that is selected in, or `None` for both.
     pub(crate) side: Option<paseo_protocol::ReviewCommentSide>,
@@ -148,6 +150,7 @@ pub(crate) struct DiffView {
 impl Default for DiffView {
     fn default() -> Self {
         Self {
+            collapsed: BTreeSet::new(),
             menu: None,
             side: Some(paseo_protocol::ReviewCommentSide::New),
             drag: paseo_protocol::ReviewCommentSide::New,
@@ -169,9 +172,8 @@ pub(crate) struct Model {
     /// What the Changes tab compares, and whether its menu is open.
     pub(crate) comparison: CheckoutDiffMode,
     pub(crate) comparison_open: Option<ChangesSurface>,
-    pub(crate) collapsed_diffs: BTreeSet<String>,
-    /// Of the working diff.
-    pub(crate) diff_view: DiffView,
+    /// How each tab of the working diff shows it.
+    diff_views: BTreeMap<u32, DiffView>,
     pub(crate) commits: crate::commits::Commits,
     pub(crate) changes: Option<Result<Arc<Vec<paseo_protocol::checkout::ParsedDiffFile>>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
@@ -209,8 +211,7 @@ impl Default for Model {
             comparison: CheckoutDiffMode::All,
             comparison_open: None,
             pending_discard: None,
-            collapsed_diffs: BTreeSet::new(),
-            diff_view: DiffView::default(),
+            diff_views: BTreeMap::new(),
             commits: Default::default(),
             changes: None,
             expanded: BTreeSet::new(),
@@ -260,15 +261,15 @@ pub(crate) fn under(path: &str, base: &str) -> bool {
 impl Model {
     pub(crate) fn view(&self, document: &DiffDocument) -> Option<&DiffView> {
         match document {
-            DiffDocument::Working => Some(&self.diff_view),
-            DiffDocument::Commit(sha) => self.commits.view(sha),
+            DiffDocument::Working(copy) => self.diff_views.get(copy),
+            DiffDocument::Commit(sha, copy) => self.commits.view(sha, *copy),
         }
     }
 
     pub(crate) fn view_mut(&mut self, document: &DiffDocument) -> &mut DiffView {
         match document {
-            DiffDocument::Working => &mut self.diff_view,
-            DiffDocument::Commit(sha) => self.commits.view_mut(sha),
+            DiffDocument::Working(copy) => self.diff_views.entry(*copy).or_default(),
+            DiffDocument::Commit(sha, copy) => self.commits.view_mut(sha, *copy),
         }
     }
 
@@ -506,6 +507,10 @@ impl State {
                 WorkspaceTab::File { path: path.into() }
             };
             let layout = self.selected_workspace_layout();
+            let target = match layout {
+                Some(layout) => layout.tab_showing(target),
+                None => target,
+            };
             let slot = WorkspaceTabSlot::Other(target.clone());
             ExplorerSheet {
                 target,
@@ -658,9 +663,9 @@ impl State {
 
     /// Whether a pane beside the explorer has the pull request; it is never in both.
     pub(crate) fn pull_request_in_main(&self) -> bool {
-        let tab = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
+        let shows = |slot: &WorkspaceTabSlot| slot.content() == Some(&WorkspaceTab::PullRequest);
         self.selected_workspace_layout()
-            .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(&tab)))
+            .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.iter().any(shows)))
     }
 
     /// Shows the pull request where the user wants it, or where it already is (upstream
@@ -668,6 +673,10 @@ impl State {
     pub(crate) fn open_pull_request(&mut self, narrow: bool) {
         let location = self.settings.pull_request_location;
         if !self.pull_request_in_main() && (narrow || location == PullRequestLocation::Explorer) {
+            return self.select_explorer_tab(ExplorerTab::PullRequest);
+        }
+        if self.explorer_tabs().contains(&ExplorerTab::PullRequest) && self.pull_request_in_main() {
+            // A plugin opened another tab of it.
             return self.select_explorer_tab(ExplorerTab::PullRequest);
         }
         self.take_explorer_pull_request();
@@ -983,15 +992,34 @@ impl State {
     }
 
     pub(crate) fn open_working_diff(&mut self, path: &str) {
-        self.explorer_model_mut().collapsed_diffs.remove(path);
         if self.opens_beside(OpenSource::Diffs) {
             self.focus_side_pane_for(&WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff));
         }
         open_workspace_tab(self, WorkspaceTab::WorkingDiff);
+        if let ActiveTab::Other(tab) = &self.active_tab {
+            let shown = DiffDocument::Working(tab.copy());
+            let view = self.explorer_model_mut().view_mut(&shown);
+            view.collapsed.remove(path);
+        }
     }
 
-    pub(crate) fn toggle_diff_file(&mut self, path: &str) {
-        let collapsed = &mut self.explorer_model_mut().collapsed_diffs;
+    /// Forgets how a tab showed its diff, for the next tab of its number.
+    pub(crate) fn reset_diff_view(&mut self, workspace: &str, tab: &WorkspaceTab) {
+        let Some(model) = self.explorers.get_mut(workspace) else {
+            return;
+        };
+        let document = match tab.content() {
+            WorkspaceTab::WorkingDiff => DiffDocument::Working(tab.copy()),
+            WorkspaceTab::CommitDiff { sha } => DiffDocument::Commit(sha.clone(), tab.copy()),
+            _ => return,
+        };
+        *model.view_mut(&document) = DiffView::default();
+    }
+
+    /// Folds a file of a tab of the working diff.
+    pub(crate) fn toggle_diff_file(&mut self, tab: u32, path: &str) {
+        let view = self.explorer_model_mut();
+        let collapsed = &mut view.view_mut(&DiffDocument::Working(tab)).collapsed;
         if !collapsed.remove(path) {
             collapsed.insert(path.into());
         }
@@ -1014,10 +1042,9 @@ impl State {
             && self.is_connected()
             && ((self.explorer_open() && self.explorer_tab() == ExplorerTab::Changes)
                 || self.viewed_panes().any(|(pane, _)| {
-                    matches!(
-                        pane.selected,
-                        Some(WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff))
-                    )
+                    let selected = pane.selected.as_ref();
+                    let shown = selected.and_then(WorkspaceTabSlot::content);
+                    shown == Some(&WorkspaceTab::WorkingDiff)
                 }));
         for (id, model) in &mut self.explorers {
             if !needed || *id != self.selected_workspace {

@@ -191,9 +191,29 @@ impl FileViewport {
     }
 }
 
+/// Names one of the tabs of a file. A path has no NUL.
+pub(crate) fn file_id(path: &str, copy: u32) -> String {
+    match copy {
+        0 => path.to_owned(),
+        copy => format!("{path}\0{copy}"),
+    }
+}
+
+/// The path of the file that a tab shows.
+pub(crate) fn path_of(id: &str) -> &str {
+    id.split('\0').next().unwrap_or(id)
+}
+
+/// The tab with this id.
+fn tab_of(id: &str) -> WorkspaceTab {
+    let (path, copy) = id.split_once('\0').unwrap_or((id, "0"));
+    let tab = WorkspaceTab::File { path: path.into() };
+    tab.with_copy(copy.parse().unwrap_or_default())
+}
+
 /// Whether the lines of the file wrap: Markdown is prose (upstream `WRAPPED_EXTENSIONS`).
 pub(crate) fn wraps(path: &str) -> bool {
-    let extension = path.rsplit('.').next().unwrap_or_default();
+    let extension = path_of(path).rsplit('.').next().unwrap_or_default();
     ["md", "markdown"]
         .iter()
         .any(|name| extension.eq_ignore_ascii_case(name))
@@ -734,27 +754,31 @@ impl Model {
 
 pub(crate) struct Discard {
     workspace: String,
-    pub(crate) path: String,
+    file: String,
     pub(crate) explorer_was_open: bool,
     was_active: bool,
 }
 
 impl Discard {
-    pub(crate) fn is(&self, workspace: &str, path: &str) -> bool {
-        self.workspace == workspace && self.path == path
+    pub(crate) fn is(&self, workspace: &str, file: &str) -> bool {
+        self.workspace == workspace && self.file == file
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        path_of(&self.file)
     }
 }
 
 impl State {
-    pub(crate) fn request_file_discard(&mut self, path: &str) {
+    pub(crate) fn request_file_discard(&mut self, file: &str) {
         if self.file_discard.is_some() {
             return;
         }
         self.file_discard = Some(Discard {
             workspace: self.selected_workspace.clone(),
-            path: path.to_owned(),
+            file: file.to_owned(),
             explorer_was_open: self.explorer_open(),
-            was_active: matches!(&self.active_tab, ActiveTab::Other(WorkspaceTab::File { path: active }) if active == path),
+            was_active: self.shown_file_id().is_some_and(|shown| shown == file),
         });
         // Mount the explorer's dialog layer even when its tree is hidden.
         self.set_explorer_open(true);
@@ -768,7 +792,7 @@ impl State {
         if pending.workspace != self.selected_workspace {
             return;
         }
-        let tab = WorkspaceTab::File { path: pending.path };
+        let tab = tab_of(&pending.file);
         if discard {
             super::finish_workspace_tab_close(self, &tab);
             self.finish_explorer_sheet_discard(&tab);
@@ -789,9 +813,10 @@ impl State {
     /// unmodified file that shows there (upstream `openPreferredWorkspacePreview`).
     pub(crate) fn open_file_tab_at(&mut self, path: &str, source: OpenSource) {
         let tab = WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.into() });
-        let open = self
-            .selected_workspace_layout()
-            .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(&tab)));
+        let open = self.selected_workspace_layout().is_some_and(|layout| {
+            let mut slots = layout.panes().flat_map(|(pane, _)| &pane.slots);
+            slots.any(|slot| slot.stands_for(&tab))
+        });
         if !open {
             self.leave_explorer();
         }
@@ -801,16 +826,18 @@ impl State {
             .and_then(|layout| layout.focused().selected.clone())
             .filter(|_| !open && self.narrow_window.get() != Some(true))
             .and_then(|slot| match slot {
-                WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => Some(path),
+                WorkspaceTabSlot::Other(tab) => Some(tab),
                 _ => None,
             })
             .filter(|shown| {
-                self.file_tab(shown)
-                    .is_none_or(|file| !file.unsaved() && !file.saving())
+                shown.file_id().is_some_and(|shown| {
+                    self.file_tab(&shown)
+                        .is_none_or(|file| !file.unsaved() && !file.saving())
+                })
             });
         self.open_file_tab(path);
         if let Some(shown) = preview {
-            self.replace_tab(&WorkspaceTab::File { path: shown }, &tab);
+            self.replace_tab(&shown, &tab);
         }
     }
 
@@ -868,19 +895,20 @@ impl State {
         self.remember_parent_tab(&workspace, parent);
     }
 
-    pub(crate) fn open_file_tab_at_lines(&mut self, path: &str, lines: Option<(u64, u64)>) {
-        self.open_file_tab_inner(path, lines, false);
+    /// Opens the tab of a file that was closed.
+    pub(crate) fn open_file_tab_again(&mut self, tab: WorkspaceTab, lines: Option<(u64, u64)>) {
+        self.show_file_tab(tab, lines, false);
     }
 
     /// Reads the file of a tab that was put in a workspace without showing it.
     pub(crate) fn place_file_tab(
         &mut self,
         workspace: &str,
-        path: &str,
+        file: &str,
         lines: Option<(u64, u64)>,
     ) {
         self.ensure_file_tabs();
-        let key = (workspace.to_owned(), path.to_owned());
+        let key = (workspace.to_owned(), file.to_owned());
         if let Some(file) = self.files.get_mut(&key) {
             file.opened_lines = lines;
             file.panel.opened(lines.is_some());
@@ -892,19 +920,29 @@ impl State {
     }
 
     fn open_file_tab_inner(&mut self, path: &str, line: Option<(u64, u64)>, timeline_link: bool) {
-        let was_active = matches!(
-            &self.active_tab,
-            ActiveTab::Other(WorkspaceTab::File { path: active }) if active == path
-        );
-        open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
+        let tab = WorkspaceTab::File { path: path.into() };
+        let tab = match self.selected_workspace_layout() {
+            Some(layout) => layout.tab_showing(tab),
+            None => tab,
+        };
+        self.show_file_tab(tab, line, timeline_link);
+    }
+
+    fn show_file_tab(&mut self, tab: WorkspaceTab, line: Option<(u64, u64)>, timeline_link: bool) {
+        let Some(id) = tab.file_id() else {
+            return;
+        };
+        let path = path_of(&id);
+        let was_active = self.shown_file_id().as_ref() == Some(&id);
+        open_workspace_tab(self, tab);
         self.ensure_file_tabs();
         // The external editor opens files on this machine; a remote host's path must stay in the tab.
         let local = self.row_actions.local && !self.plugin_opens_file(path);
         let mut external = false;
-        let previewed = matches!(self.file_preview(path), Some((_, true)));
+        let previewed = matches!(self.file_preview(&id), Some((_, true)));
         if let Some(file) = self
             .files
-            .get_mut(&(self.selected_workspace.clone(), path.into()))
+            .get_mut(&(self.selected_workspace.clone(), id.clone()))
         {
             file.from_timeline_link = timeline_link;
             file.opened_lines = line;
@@ -936,7 +974,7 @@ impl State {
         let moves: BTreeMap<_, _> = self
             .files
             .keys()
-            .filter(|(id, path)| id == workspace && crate::explorer::under(path, old))
+            .filter(|(id, file)| id == workspace && crate::explorer::under(path_of(file), old))
             .map(|(_, path)| (path.clone(), format!("{new}{}", &path[old.len()..])))
             // A deleted destination may still have its own unsaved buffer.
             .filter(|(_, to)| !self.files.contains_key(&(workspace.into(), to.clone())))
@@ -945,10 +983,8 @@ impl State {
             return;
         }
         let retarget = |tab: &mut WorkspaceTab| {
-            if let WorkspaceTab::File { path } = tab
-                && let Some(to) = moves.get(path)
-            {
-                path.clone_from(to);
+            if let Some(to) = tab.file_id().and_then(|file| moves.get(&file)) {
+                *tab = tab_of(to);
             }
         };
         layout.update_panes(|pane| {
@@ -982,7 +1018,7 @@ impl State {
         }
         for (from, to) in moves {
             let mut file = self.files.remove(&(workspace.into(), from)).unwrap();
-            file.path.clone_from(&to);
+            file.path = path_of(&to).to_owned();
             if !file.subscription_id.is_empty() {
                 let tx = self.bridge_commands.as_ref();
                 file.close(tx);
@@ -1002,15 +1038,19 @@ impl State {
                 continue;
             };
             for slot in tabs.panes().flat_map(|(pane, _)| &pane.slots) {
-                let WorkspaceTabSlot::Other(WorkspaceTab::File { path }) = slot else {
+                let WorkspaceTabSlot::Other(tab) = slot else {
+                    continue;
+                };
+                let Some(id) = tab.file_id() else {
                     continue;
                 };
                 self.files
-                    .entry((workspace.id.clone(), path.clone()))
+                    .entry((workspace.id.clone(), id.clone()))
                     .or_insert_with(|| {
+                        let path = path_of(&id);
                         let (cwd, read_path) =
                             resolve_file_preview_read_target(path, &workspace.path)
-                                .unwrap_or_else(|| (workspace.path.clone(), path.clone()));
+                                .unwrap_or_else(|| (workspace.path.clone(), path.to_owned()));
                         let mut model = Model {
                             lang: self.bridge_lang.clone(),
                             cwd,
@@ -1046,9 +1086,10 @@ impl State {
         self.publish_unsaved();
     }
 
-    pub(crate) fn file_tab(&self, path: &str) -> Option<&Model> {
+    /// What the tab with this id edits.
+    pub(crate) fn file_tab(&self, file: &str) -> Option<&Model> {
         self.files
-            .get(&(self.selected_workspace.clone(), path.into()))
+            .get(&(self.selected_workspace.clone(), file.into()))
     }
 
     /// Sends a line link's pending scroll to the visible source viewport, using the editor's
@@ -1057,11 +1098,10 @@ impl State {
         if self.page != Page::Workspace || self.remote_agent.is_some() {
             return false;
         }
-        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
+        let Some(path) = self.shown_file_id() else {
             return false;
         };
         let workspace = self.selected_workspace.clone();
-        let path = path.clone();
         let key = (workspace.clone(), path.clone());
         let Some(file) = self.files.get(&key) else {
             return false;
@@ -1439,26 +1479,30 @@ impl State {
 
     /// The file whose tab is shown, with the lines it was opened at.
     pub(crate) fn shown_file(&self) -> Option<(&str, Option<(u64, u64)>)> {
-        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
+        let ActiveTab::Other(tab) = &self.active_tab else {
             return None;
         };
-        let lines = self
-            .files
-            .get(&(self.selected_workspace.clone(), path.clone()))
-            .and_then(|file| file.opened_lines);
-        Some((path, lines))
+        let WorkspaceTab::File { path } = tab.content() else {
+            return None;
+        };
+        let file = self.file_tab(&tab.file_id()?);
+        Some((path, file.and_then(|file| file.opened_lines)))
+    }
+
+    /// The id of the file tab that is shown.
+    pub(crate) fn shown_file_id(&self) -> Option<String> {
+        match &self.active_tab {
+            ActiveTab::Other(tab) => tab.file_id(),
+            ActiveTab::Agent => None,
+        }
     }
 
     fn active_file(&mut self) -> Option<(&mut Model, Commands<'_>)> {
-        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
-            return None;
-        };
+        let id = self.shown_file_id()?;
         if !self.is_connected() {
             return None;
         }
-        let file = self
-            .files
-            .get_mut(&(self.selected_workspace.clone(), path.clone()))?;
+        let file = self.files.get_mut(&(self.selected_workspace.clone(), id))?;
         Some((file, self.bridge_commands.as_ref()))
     }
 
@@ -1640,10 +1684,12 @@ fn placed_offset(viewport: FileViewport, line_rect: [f32; 4], place: Place) -> f
 
 pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
     s.open_file_tab(path);
-    let file = s
-        .files
-        .get_mut(&(s.selected_workspace.clone(), path.into()))
-        .unwrap();
+    make_shown_file_dirty(s);
+}
+
+pub(crate) fn make_shown_file_dirty(s: &mut State) {
+    let key = (s.selected_workspace.clone(), s.shown_file_id().unwrap());
+    let file = s.files.get_mut(&key).unwrap();
     file.base = Some((
         Stamp {
             modified_at: "initial".into(),

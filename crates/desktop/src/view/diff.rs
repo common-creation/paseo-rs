@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 mod rows;
 
-pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+pub(super) fn panel(state: &State, copy: u32, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let whitespace = if state.prefs.hides_whitespace() {
         tr(lang, "空白を表示")
@@ -47,14 +47,20 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .px(8.)
         .py(4.)
         .border_sides([0., 0., 1., 0.], t.border)
-        .child(comparison_menu(state, ChangesSurface::Diff, t, kit, layer))
+        .child(comparison_menu(
+            state,
+            ChangesSurface::Diff(copy),
+            t,
+            kit,
+            layer,
+        ))
         .child(spacer())
         .child(
             toolbar_button("changes-toggle-whitespace", whitespace, t)
                 .on_press(State::toggle_diff_whitespace),
         )
         .children(layout_button("changes-toggle-layout", state, t));
-    discard_dialog(state, ChangesSurface::Diff, t, kit, layer);
+    discard_dialog(state, ChangesSurface::Diff(copy), t, kit, layer);
     // The explorer's own tabs show the error while they are open.
     let error = state
         .explorer_model()
@@ -73,7 +79,7 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
         .w_full()
         .child(toolbar)
         .children(error.map(|error| error_row(lang, error, t)))
-        .child(document(state, &Document::Working, t, kit, layer))
+        .child(document(state, &Document::Working(copy), t, kit, layer))
         .children(feedback(state, t, kit, layer))
 }
 
@@ -81,6 +87,7 @@ pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) ->
 pub(super) fn commit_panel(
     state: &State,
     sha: &str,
+    copy: u32,
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
@@ -97,7 +104,13 @@ pub(super) fn commit_panel(
             .child(spacer())
             .child(button)
     });
-    let document = document(state, &Document::Commit(sha.to_owned()), t, kit, layer);
+    let document = document(
+        state,
+        &Document::Commit(sha.to_owned(), copy),
+        t,
+        kit,
+        layer,
+    );
     col()
         .key("commit-diff-panel")
         .grow(1.)
@@ -322,11 +335,11 @@ fn source_menu(state: &State, of: &Document, document: El, kit: &Kit, layer: &mu
 fn shown_side(state: &State, of: &Document) -> ReviewCommentSide {
     let model = state.explorer_model();
     let (files, collapsed) = match of {
-        Document::Working => (
+        Document::Working(_) => (
             model.and_then(|model| model.changes.as_ref()?.as_ref().ok()),
-            model.map(|model| &model.collapsed_diffs),
+            view(state, of).map(|view| &view.collapsed),
         ),
-        Document::Commit(sha) => match state.commit_content(sha) {
+        Document::Commit(sha, _) => match state.commit_content(sha) {
             CommitContent::Files(files) => (Some(files), None),
             _ => (None, None),
         },
@@ -343,9 +356,13 @@ fn shown_side(state: &State, of: &Document) -> ReviewCommentSide {
 }
 
 fn document_key(state: &State, of: &Document) -> String {
-    match of {
-        Document::Working => format!("working-diff-{}", state.selected_workspace),
-        Document::Commit(sha) => format!("commit-diff-{sha}"),
+    let (key, copy) = match of {
+        Document::Working(copy) => (format!("working-diff-{}", state.selected_workspace), *copy),
+        Document::Commit(sha, copy) => (format!("commit-diff-{sha}"), *copy),
+    };
+    match copy {
+        0 => key,
+        copy => format!("{key}:copy:{copy}"),
     }
 }
 
@@ -376,8 +393,8 @@ fn document_body(
         .w_full()
         .scroll(ScrollSpec::default());
     match of {
-        Document::Working => working_body(state, document, side, t, kit),
-        Document::Commit(sha) => {
+        Document::Working(_) => working_body(state, document, of, side, t, kit),
+        Document::Commit(sha, _) => {
             let (notice, color) = match state.commit_content(sha) {
                 CommitContent::Files(files) if !files.is_empty() => {
                     let rows = file_rows(state, of, files, &BTreeSet::new(), side, t, kit);
@@ -399,6 +416,7 @@ fn document_body(
 fn working_body(
     state: &State,
     mut document: El,
+    of: &Document,
     side: Option<ReviewCommentSide>,
     t: &Theme,
     kit: &Kit,
@@ -421,10 +439,11 @@ fn working_body(
     if files.is_empty() && !model.diff_too_large {
         return document
             .child(message(tr(lang, "表示する変更はありません"), t))
-            .children(other_comparison_link(state, ChangesSurface::Diff, t));
+            .children(other_comparison_link(state, ChangesSurface::Diff(0), t));
     }
-    let collapsed = &model.collapsed_diffs;
-    let rows = file_rows(state, &Document::Working, files, collapsed, side, t, kit);
+    let none = BTreeSet::new();
+    let collapsed = model.view(of).map_or(&none, |view| &view.collapsed);
+    let rows = file_rows(state, of, files, collapsed, side, t, kit);
     document.child(rows)
 }
 
@@ -474,7 +493,11 @@ fn diff_row(
     use ReviewCommentSide::{New, Old};
     let lang = state.settings.lang();
     let of = rows.document();
-    let working = *of == Document::Working;
+    let tab = match of {
+        Document::Working(copy) => Some(*copy),
+        Document::Commit(..) => None,
+    };
+    let working = tab.is_some();
     let selected = view(state, of).map_or(Some(New), |view| view.side);
     let (file, shown) = rows.row(index);
     let review = FileReview {
@@ -492,9 +515,9 @@ fn diff_row(
     };
     match shown {
         Shown::File => {
-            let model = state.explorer_model();
-            let collapsed = model.is_some_and(|model| model.collapsed_diffs.contains(&file.path));
-            let working = working.then(|| (collapsed, state.can_discard_changes()));
+            let view = view(state, of);
+            let collapsed = view.is_some_and(|view| view.collapsed.contains(&file.path));
+            let working = tab.map(|tab| (tab, collapsed, state.can_discard_changes()));
             header(lang, rows.key(index), file, working, t)
         }
         Shown::Notice(notice) => message(tr(lang, notice), t),
@@ -548,16 +571,16 @@ fn message(label: &str, t: &Theme) -> El {
         .wrap()
 }
 
-/// `working` tells of the header of a working diff whether its file is collapsed and can be
-/// discarded. That of a commit does nothing.
+/// `working` tells of the header of a working diff which of its tabs it is in, and whether its file
+/// is collapsed and can be discarded. That of a commit does nothing.
 fn header(
     lang: Lang,
     key: String,
     file: &ParsedDiffFile,
-    working: Option<(bool, bool)>,
+    working: Option<(u32, bool, bool)>,
     t: &Theme,
 ) -> El {
-    let (collapsed, discard) = working.unwrap_or_default();
+    let (tab, collapsed, discard) = working.unwrap_or_default();
     let path = file.path.clone();
     let title = match &file.old_path {
         Some(old) => format!("{old} → {path}"),
@@ -579,7 +602,7 @@ fn header(
     };
     let discard = discard.then(|| {
         let pending = PendingDiscard {
-            surface: ChangesSurface::Diff,
+            surface: ChangesSurface::Diff(tab),
             path: path.clone(),
             old_path: file.old_path.clone(),
         };
@@ -646,7 +669,7 @@ fn header(
     header
         .role("button")
         .hover_fill(t.surface_hover)
-        .on_press(move |state: &mut State| state.toggle_diff_file(&path))
+        .on_press(move |state: &mut State| state.toggle_diff_file(tab, &path))
 }
 
 fn hunk_header(

@@ -357,7 +357,7 @@ pub(super) fn panel(
     let lang = s.settings.lang();
     if let Some(pending) = &s.file_discard {
         let resolve = State::resolve_file_discard;
-        discard_tab_dialog(lang, None, &[&pending.path], resolve, t, kit, layer);
+        discard_tab_dialog(lang, None, &[pending.path()], resolve, t, kit, layer);
         if !pending.explorer_was_open {
             return el().w(0.);
         }
@@ -627,7 +627,7 @@ pub(super) fn comparison_menu(
     let lang = s.settings.lang();
     let prefix = match surface {
         ChangesSurface::List => "changes",
-        ChangesSurface::Diff => "working",
+        ChangesSurface::Diff(_) => "working",
     };
     let current = s.diff_comparison();
     let open = s
@@ -743,7 +743,7 @@ pub(super) fn other_comparison_link(s: &State, surface: ChangesSurface, t: &Them
     };
     let key = match surface {
         ChangesSurface::List => "changes-other-comparison",
-        ChangesSurface::Diff => "working-diff-other-comparison",
+        ChangesSurface::Diff(_) => "working-diff-other-comparison",
     };
     Some(
         row()

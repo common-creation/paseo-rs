@@ -268,10 +268,8 @@ fn provider_row(lang: Lang, row: &ProviderSubagentDescriptor) -> ChildRow {
 
 /// The parent and id of a provider child's tab.
 fn child_key(slot: &WorkspaceTabSlot) -> Option<(String, String)> {
-    match slot {
-        WorkspaceTabSlot::Other(WorkspaceTab::ProviderSubagent { parent, id }) => {
-            Some((parent.clone(), id.clone()))
-        }
+    match slot.content()? {
+        WorkspaceTab::ProviderSubagent { parent, id } => Some((parent.clone(), id.clone())),
         _ => None,
     }
 }

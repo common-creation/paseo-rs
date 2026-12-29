@@ -360,6 +360,16 @@ impl WorkspaceLayout {
             .map(|p| (p, self.focused_pane_id == p.id))
     }
 
+    /// The open tab that opening `tab` shows: the first one of its content, or itself.
+    pub(crate) fn tab_showing(&self, tab: WorkspaceTab) -> WorkspaceTab {
+        let mut slots = self.panes().flat_map(|(pane, _)| &pane.slots);
+        let open = slots.find_map(|slot| match slot {
+            Slot::Other(open) if open.stands_for(&tab) => Some(open.clone()),
+            _ => None,
+        });
+        open.unwrap_or(tab)
+    }
+
     /// Whether the workspace shows more than one pane, whose elements then carry their ids.
     pub(crate) fn is_split(&self) -> bool {
         matches!(self.root, SplitNode::Group { .. })
@@ -719,7 +729,7 @@ impl State {
             return;
         }
         let open = |slot: &Slot| {
-            slot == tab || slot.agent_id().is_some() && slot.agent_id() == tab.agent_id()
+            slot.stands_for(tab) || slot.agent_id().is_some() && slot.agent_id() == tab.agent_id()
         };
         let layout = self.selected_workspace_layout();
         if layout.is_some_and(|l| l.panes().any(|(pane, _)| pane.slots.iter().any(open))) {
@@ -746,8 +756,10 @@ impl State {
     pub(crate) fn move_to_side_pane(&mut self, tab: &Slot) {
         self.focus_side_pane_for(tab);
         let owner = self.selected_workspace_layout().and_then(|layout| {
-            let (pane, _) = layout.panes().find(|(pane, _)| pane.slots.contains(tab))?;
-            Some((pane.id, pane.slots.iter().position(|slot| slot == tab)?))
+            layout.panes().find_map(|(pane, _)| {
+                let index = pane.slots.iter().position(|slot| slot.stands_for(tab))?;
+                Some((pane.id, index))
+            })
         });
         let Some((source, index)) = owner else {
             return;

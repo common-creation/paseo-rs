@@ -564,3 +564,179 @@ fn the_diff_of_a_commit_is_open_once_and_not_restored() {
     crate::state::select_workspace(&mut restored, WS);
     assert!(restored.commits_open());
 }
+
+#[test]
+fn a_built_in_panel_opens_in_one_more_tab_when_a_new_one_is_asked_for() {
+    let new = || json!({ "intent": "new" });
+    let beside = || json!({ "intent": "new", "placement": { "type": "beside" } });
+    for ws in [WS, HIDDEN] {
+        let mut s = State::default();
+        for (panel, params) in [
+            ("file", json!({ "path": "src/main.rs" })),
+            ("diff", json!({})),
+            ("commit-diff", json!({ "sha": "0123456789" })),
+            ("pull-request", json!({})),
+            (
+                "subagent",
+                json!({ "parentAgentId": "agent-claude", "subagentId": "c" }),
+            ),
+        ] {
+            let panel = &format!("paseo/{panel}");
+            let first = open(&mut s, ws, panel, params.clone(), json!({}));
+            let first = first.unwrap().unwrap();
+            let second = open(&mut s, ws, panel, params.clone(), new()).unwrap();
+            let second = second.unwrap();
+            let third = open(&mut s, ws, panel, params.clone(), beside()).unwrap();
+            let third = third.unwrap();
+            let ids = [&first, &second, &third].map(|at| at.tab_id.clone());
+            let layout = read(&s, ws);
+            let tabs = ids.each_ref().map(|id| tab(&layout, id));
+            assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+            assert_eq!(layout.focused_tab_id.as_ref(), Some(&ids[2]), "{panel}");
+            for tab in tabs {
+                assert_eq!(tab.panel_id, *panel);
+                assert_eq!(json!(tab.params), params);
+                assert_eq!(tab.title, tabs[0].title);
+                assert_eq!(tab.locations, tabs[0].locations);
+            }
+            // The first one of them shows again, and what is left when that is gone.
+            for id in &ids {
+                let shown = open(&mut s, ws, panel, params.clone(), json!({})).unwrap();
+                assert_eq!(shown.unwrap().tab_id, *id, "{panel}");
+                assert_eq!(read(&s, ws).focused_tab_id.as_ref(), Some(id));
+                arrange(&mut s, ws, json!({ "type": "close", "tabId": id })).unwrap();
+            }
+            assert!(read(&s, ws).tabs.iter().all(|tab| tab.panel_id != *panel));
+        }
+        // An agent has one tab.
+        let agent = read(&s, ws).tabs[0].clone();
+        assert_eq!(agent.panel_id, "paseo/agent");
+        let again = open(&mut s, ws, "paseo/agent", json!(agent.params), new());
+        assert_eq!(again.unwrap().unwrap().tab_id, agent.id);
+    }
+}
+
+#[test]
+fn each_tab_of_a_file_is_edited_on_its_own() {
+    let mut s = State::default();
+    let params = |line: u32| json!({ "path": "src/main.rs", "lineStart": line });
+    let first = open(&mut s, WS, "paseo/file", params(3), json!({}));
+    let first = first.unwrap().unwrap().tab_id;
+    let new = json!({ "intent": "new" });
+    let second = open(&mut s, WS, "paseo/file", params(9), new).unwrap();
+    let second = second.unwrap().tab_id;
+    let layout = read(&s, WS);
+    assert_eq!(tab(&layout, &first).params["lineStart"], 3);
+    assert_eq!(tab(&layout, &second).params["lineStart"], 9);
+    assert_eq!(s.shown_file(), Some(("src/main.rs", Some((9, 9)))));
+
+    crate::state::file_tab::make_shown_file_dirty(&mut s);
+    let layout = read(&s, WS);
+    assert!(tab(&layout, &second).modified && !tab(&layout, &first).modified);
+
+    // Both follow the file when it is renamed.
+    s.rename_file_tabs(WS, "src", "lib");
+    let layout = read(&s, WS);
+    let files = layout.tabs.iter();
+    let files: Vec<_> = files.filter(|tab| tab.panel_id == "paseo/file").collect();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|tab| tab.params["path"] == "lib/main.rs"));
+    assert!(!files[0].modified && files[1].modified);
+
+    // Only the one with the edits asks.
+    let [first, second] = [0, 1].map(|index| files[index].id.clone());
+    arrange(&mut s, WS, json!({ "type": "close", "tabId": first })).unwrap();
+    assert!(s.file_discard.is_none());
+    assert_eq!(s.files.len(), 1);
+    arrange(&mut s, WS, json!({ "type": "close", "tabId": second })).unwrap();
+    assert!(s.file_discard.is_some() || s.tab_actions.asks_to_close());
+    assert_eq!(s.files.len(), 1);
+}
+
+#[test]
+fn the_tabs_of_one_file_are_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-layout.json");
+    let restart = || {
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("srv", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        s
+    };
+    let mut s = restart();
+    for (panel, params) in [
+        ("paseo/file", json!({ "path": "src/main.rs" })),
+        ("paseo/diff", json!({})),
+        ("paseo/pull-request", json!({})),
+    ] {
+        for placement in ["focused", "explorer"] {
+            let options = json!({ "intent": "new", "placement": { "type": placement } });
+            open(&mut s, WS, panel, params.clone(), options)
+                .unwrap()
+                .unwrap();
+        }
+    }
+    s.flush_layout();
+    let ids = |s: &State| -> Vec<_> {
+        let tabs = read(s, WS).tabs.into_iter();
+        tabs.map(|tab| (tab.pane_id, tab.id)).collect()
+    };
+    let restored = ids(&restart());
+    assert_eq!(restored, ids(&s));
+    let copies = restored.iter().filter(|(_, id)| id.ends_with(":copy:1"));
+    assert_eq!(copies.count(), 3);
+}
+
+#[test]
+fn two_tabs_of_a_diff_are_beside_each_other() {
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    let options = json!({ "intent": "new", "placement": { "type": "beside" } });
+    open(&mut s, WS, "paseo/diff", json!({}), options)
+        .unwrap()
+        .unwrap();
+    let mut rt = rune::Runtime::new(s, crate::view, (1600., 900.), rune::Env::new(true, 1.));
+    rt.frame(0.016);
+    rt.frame(0.016);
+    let triggers = |rt: &rune::Runtime<State>| {
+        let elements = rt.elements().into_iter();
+        let menus = elements.filter(|el| {
+            let key = el.key.as_deref();
+            key.is_some_and(|key| key.starts_with("working-diff-status-trigger"))
+        });
+        menus.count()
+    };
+    assert_eq!(triggers(&rt), 2);
+    use crate::explorer::DiffDocument::Working;
+    // Each folds its files on its own.
+    rt.state.toggle_diff_file(1, "src/lib.rs");
+    let model = rt.state.explorer_model().unwrap();
+    let folded = |tab| {
+        let view = model.view(&Working(tab));
+        view.is_some_and(|view| view.collapsed.contains("src/lib.rs"))
+    };
+    assert!(folded(1) && !folded(0));
+    rt.frame(0.032);
+    let headers = rt.elements().into_iter();
+    let headers = headers.filter(|el| el.key.as_deref() == Some("working-diff-header-src/lib.rs"));
+    assert_eq!(headers.count(), 2);
+}
+
+#[test]
+fn a_closed_tab_does_not_come_back_while_another_one_shows_the_same() {
+    let mut s = State::default();
+    let params = json!({ "path": "src/main.rs" });
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let new = json!({ "intent": "new" });
+        let opened = open(&mut s, WS, "paseo/file", params.clone(), new);
+        ids.push(opened.unwrap().unwrap().tab_id);
+    }
+    for id in ids.iter().rev() {
+        assert!(!crate::closed_tabs::reopen(&mut s));
+        arrange(&mut s, WS, json!({ "type": "close", "tabId": id })).unwrap();
+    }
+    assert!(crate::closed_tabs::reopen(&mut s));
+    assert_eq!(s.shown_file(), Some(("src/main.rs", None)));
+}

@@ -223,16 +223,16 @@ pub(crate) fn remember(
                 ClosedTab::Main(Slot::Agent(id)) if archived.contains(id) => {
                     agent(state, &workspace.1, id).map(|agent| Kept::Agent(Box::new(agent.clone())))
                 }
-                ClosedTab::Main(Slot::Other(WorkspaceTab::File { path })) => {
-                    let lines = state.file_tab(path).and_then(|file| file.opened_lines);
-                    lines.map(Kept::Lines)
-                }
                 ClosedTab::Main(Slot::Other(WorkspaceTab::ArchivedAgent { agent_id })) => {
                     let tabs = &state.history_controls.archived_tabs;
                     tabs.get(agent_id).map(|tab| {
                         Kept::Archived(Box::new(tab.session.clone()), tab.workspace_id.clone())
                     })
                 }
+                ClosedTab::Main(Slot::Other(tab)) => tab
+                    .file_id()
+                    .and_then(|file| state.file_tab(&file)?.opened_lines)
+                    .map(Kept::Lines),
                 _ => None,
             };
             Entry {
@@ -323,15 +323,26 @@ fn stale(state: &State, workspace: &str, entry: &Entry) -> bool {
     }
     let open = |slot: &Slot| {
         let layout = state.workspace_tabs.get(workspace);
-        layout.is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(slot)))
+        layout.is_some_and(|layout| {
+            let mut slots = layout.panes().flat_map(|(pane, _)| &pane.slots);
+            slots.any(|open| match (open.content(), slot.content()) {
+                (Some(open), Some(closed)) => open == closed,
+                _ => open == slot,
+            })
+        })
     };
     let explorer = |tab: &ExplorerTab| state.explorer_tabs_of(workspace).contains(tab);
     match &entry.tab {
         // There is one tab of the pull request, wherever it is.
-        ClosedTab::Explorer(ExplorerTab::PullRequest)
-        | ClosedTab::Main(Slot::Other(WorkspaceTab::PullRequest)) => {
+        ClosedTab::Explorer(ExplorerTab::PullRequest) => {
             open(&Slot::Other(WorkspaceTab::PullRequest)) || explorer(&ExplorerTab::PullRequest)
         }
+        ClosedTab::Main(slot) | ClosedTab::Explorer(ExplorerTab::Slot(slot))
+            if slot.content() == Some(&WorkspaceTab::PullRequest) =>
+        {
+            open(slot) || explorer(&ExplorerTab::PullRequest)
+        }
+        ClosedTab::Explorer(ExplorerTab::Slot(slot)) => open(slot),
         ClosedTab::Explorer(tab) => explorer(tab),
         ClosedTab::Main(slot) => {
             // An agent that is active again has no archived tab, and the other way around.
@@ -394,14 +405,16 @@ fn restore(state: &mut State, workspace: &str, entry: Entry, next: bool) {
     if !shown {
         layout.focused_mut().select(Some(slot.clone()));
         state.mark_layout_dirty();
-        if let Slot::Other(WorkspaceTab::File { path }) = &slot {
-            state.place_file_tab(workspace, path, lines);
+        if let Slot::Other(tab) = &slot
+            && let Some(file) = tab.file_id()
+        {
+            state.place_file_tab(workspace, &file, lines);
         }
         return;
     }
     match slot {
         Slot::Agent(id) | Slot::PendingAgent(id) => select_agent(state, workspace, &id),
-        Slot::Other(WorkspaceTab::File { path }) => state.open_file_tab_at_lines(&path, lines),
+        Slot::Other(tab) if tab.file_id().is_some() => state.open_file_tab_again(tab, lines),
         Slot::Other(tab) => {
             open_workspace_tab(state, tab);
             state.sync_changes();

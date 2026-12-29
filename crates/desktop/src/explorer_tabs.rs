@@ -415,12 +415,16 @@ impl State {
             }
             ExplorerTab::Slot(slot) => match slot {
                 Slot::PendingAgent(_) => false,
-                Slot::Other(
-                    WorkspaceTab::Browser { .. }
-                    | WorkspaceTab::Setup
-                    | WorkspaceTab::NewWorkspace { .. },
-                ) => !explorer,
-                _ => true,
+                Slot::Other(tab) => {
+                    !explorer
+                        || !matches!(
+                            tab.content(),
+                            WorkspaceTab::Browser { .. }
+                                | WorkspaceTab::Setup
+                                | WorkspaceTab::NewWorkspace { .. }
+                        )
+                }
+                Slot::Agent(_) => true,
             },
         }
     }

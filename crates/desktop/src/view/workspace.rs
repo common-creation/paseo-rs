@@ -90,10 +90,9 @@ pub(super) fn main_pane(
         && overlay
         && let Some(target) = state.explorer_sheet()
     {
-        let body = match target {
-            WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, None),
-            WorkspaceTab::WorkingDiff => super::diff::panel(state, t, kit, layer),
-            _ => unreachable!(),
+        let body = match target.file_id() {
+            Some(file) => file_tab::panel(state, &file, t, kit, None),
+            None => super::diff::panel(state, target.copy(), t, kit, layer),
         };
         let close = icon_button(
             "explorer-sheet-close",
@@ -359,7 +358,8 @@ impl WorkspaceView<'_> {
                 None => return empty_state(id, "empty-session", tr(lang, NEW_AGENT), t),
             }
         };
-        match other {
+        match other.content() {
+            WorkspaceTab::Another { .. } => unreachable!("a tab's content is not another tab"),
             WorkspaceTab::ArchivedAgent { agent_id } => {
                 let agent = &state.history_controls.archived_tabs[agent_id].session;
                 // Archived panes stay passive: no composer, permissions or turn actions.
@@ -460,12 +460,15 @@ impl WorkspaceView<'_> {
             WorkspaceTab::Setup => {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }
-            WorkspaceTab::WorkingDiff => super::diff::panel(state, t, kit, layer),
+            WorkspaceTab::WorkingDiff => super::diff::panel(state, other.copy(), t, kit, layer),
             WorkspaceTab::CommitDiff { sha } => {
-                super::diff::commit_panel(state, sha, t, kit, layer)
+                super::diff::commit_panel(state, sha, other.copy(), t, kit, layer)
             }
             WorkspaceTab::PullRequest => super::pull_request::tab(state, t),
-            WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, id),
+            WorkspaceTab::File { path } => {
+                let file = crate::state::file_tab::file_id(path, other.copy());
+                file_tab::panel(state, &file, t, kit, id)
+            }
             WorkspaceTab::Browser { browser_id } => {
                 browser_tab(state, browser_id, t, kit, id, layer)
             }
@@ -2814,7 +2817,8 @@ fn other_tab(
     let mut idle = IdleMark::None;
     let mut help = None;
     let subagent_provider;
-    let (title, glyph) = match tab {
+    let (title, glyph) = match tab.content() {
+        WorkspaceTab::Another { .. } => unreachable!("a tab's content is not another tab"),
         WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id } => {
             // Upstream `buildDraftPanelDescriptor`: while its agent is being created the draft
             // is titled with its prompt and shows as running.
@@ -2894,7 +2898,7 @@ fn other_tab(
         ),
         WorkspaceTab::File { path } => {
             help = Some(path.clone());
-            let file = state.file_tab(path);
+            let file = state.file_tab(&crate::state::file_tab::file_id(path, tab.copy()));
             let name = file
                 .and_then(|file| file.panel.title())
                 .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));

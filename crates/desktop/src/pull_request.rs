@@ -530,7 +530,7 @@ impl State {
     }
 
     fn visible_pull_request(&self) -> Option<&PullRequestHint> {
-        let tab = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
+        let shows = |slot: &WorkspaceTabSlot| slot.content() == Some(&WorkspaceTab::PullRequest);
         let visible = self.live_mode
             && self.page == Page::Workspace
             && self.is_connected()
@@ -538,7 +538,7 @@ impl State {
                 || self.selected_workspace_layout().is_some_and(|layout| {
                     layout
                         .panes()
-                        .any(|(pane, _)| pane.selected.as_ref() == Some(&tab))
+                        .any(|(pane, _)| pane.selected.as_ref().is_some_and(shows))
                 }));
         self.selected_pull_request().filter(|_| visible)
     }

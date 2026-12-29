@@ -50,7 +50,8 @@ pub(crate) struct Commits {
 /// The diff of one commit, whose files come one by one.
 #[derive(Debug, Default)]
 pub(crate) struct CommitDiff {
-    pub(crate) view: DiffView,
+    /// How each of its tabs shows it.
+    views: BTreeMap<u32, DiffView>,
     /// The answers by path. `None` for a file without text to compare.
     answers: BTreeMap<String, Result<Option<ParsedDiffFile>, String>>,
     requests: BTreeMap<u64, String>,
@@ -104,12 +105,13 @@ impl Commits {
         commit.map_or(&[], |commit| &commit.files)
     }
 
-    pub(crate) fn view(&self, sha: &str) -> Option<&DiffView> {
-        Some(&self.diffs.get(sha)?.view)
+    pub(crate) fn view(&self, sha: &str, copy: u32) -> Option<&DiffView> {
+        self.diffs.get(sha)?.views.get(&copy)
     }
 
-    pub(crate) fn view_mut(&mut self, sha: &str) -> &mut DiffView {
-        &mut self.diffs.entry(sha.to_owned()).or_default().view
+    pub(crate) fn view_mut(&mut self, sha: &str, copy: u32) -> &mut DiffView {
+        let diff = self.diffs.entry(sha.to_owned()).or_default();
+        diff.views.entry(copy).or_default()
     }
 
     /// Fails what is under way when the connection is lost, to be read again after that.
@@ -346,8 +348,8 @@ impl State {
 }
 
 fn commit_of(slot: &WorkspaceTabSlot) -> Option<String> {
-    match slot {
-        WorkspaceTabSlot::Other(WorkspaceTab::CommitDiff { sha }) => Some(sha.clone()),
+    match slot.content()? {
+        WorkspaceTab::CommitDiff { sha } => Some(sha.clone()),
         _ => None,
     }
 }

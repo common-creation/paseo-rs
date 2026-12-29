@@ -217,6 +217,11 @@ enum TabId {
     Terminal {
         terminal_id: String,
     },
+    /// One more tab of what another one shows.
+    Another {
+        of: Box<TabId>,
+        copy: u32,
+    },
 }
 
 fn default_profile() -> String {
@@ -292,6 +297,13 @@ impl TabId {
                     terminal_id: terminal_id.clone(),
                 })
             }
+            WorkspaceTabSlot::Other(WorkspaceTab::Another { of, copy }) => {
+                let of = Self::from_slot(&WorkspaceTabSlot::Other((**of).clone()), shown)?;
+                Some(Self::Another {
+                    of: Box::new(of),
+                    copy: *copy,
+                })
+            }
             _ => None,
         }
     }
@@ -330,6 +342,12 @@ impl TabId {
             Self::Terminal { terminal_id } => WorkspaceTabSlot::Other(WorkspaceTab::Terminal {
                 terminal_id: terminal_id.clone(),
             }),
+            Self::Another { of, copy } => match of.slot() {
+                WorkspaceTabSlot::Other(tab) if tab.copy() == 0 && tab.has_copies() => {
+                    WorkspaceTabSlot::Other(tab.with_copy(*copy))
+                }
+                slot => slot,
+            },
         }
     }
 }

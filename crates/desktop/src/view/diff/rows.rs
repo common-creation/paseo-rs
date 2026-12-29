@@ -116,8 +116,8 @@ impl Rows {
         let path = &self.files[row.file].path;
         // The headers of the working diff are scrolled to by their keys.
         let diff = match self.document {
-            DiffDocument::Working => WORKING,
-            DiffDocument::Commit(_) => COMMIT,
+            DiffDocument::Working(_) => WORKING,
+            DiffDocument::Commit(..) => COMMIT,
         };
         match &row.kind {
             Kind::File => format!("{diff}header-{path}"),
@@ -264,7 +264,7 @@ mod tests {
             status: None,
         }];
         Rows::new(
-            DiffDocument::Working,
+            DiffDocument::Working(0),
             &Arc::new(files),
             layout,
             &BTreeSet::new(),

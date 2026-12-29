@@ -228,8 +228,9 @@ fn mounted<'a>(state: &'a State, plugin_id: &str) -> Vec<&'a NeutralUiTree> {
                 "workspace",
             )
             .and_then(panel_tree),
-        (Page::Workspace, ActiveTab::Other(WorkspaceTab::File { path })) => state
-            .plugin_file_view(path)
+        (Page::Workspace, ActiveTab::Other(tab)) => tab
+            .file_id()
+            .and_then(|file| state.plugin_file_view(&file))
             .filter(|(shown, _)| *shown == plugin_id)
             .and_then(|(_, drawn)| drawn?.as_deref().ok()),
         _ => None,

@@ -4,7 +4,7 @@ use paseo_plugin_ui::NeutralNode;
 use rune::{Env, Runtime};
 
 use super::*;
-use crate::state::PluginRuntimeSnapshot;
+use crate::state::{PluginRuntimeSnapshot, WorkspaceTab};
 
 const PLUGIN: &str = "local-notes";
 const PANEL: &str = "plugin:local-notes/notes";

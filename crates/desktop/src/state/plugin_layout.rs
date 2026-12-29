@@ -193,7 +193,8 @@ fn describe(state: &State, workspace: &str, tab: &ExplorerTab) -> (String, Panel
         Some(WorkspaceTabSlot::Other(tab)) => tab,
         None => return paseo("new_tab", json!({})),
     };
-    match tab {
+    let file = tab.file_id();
+    match tab.content().clone() {
         WorkspaceTab::ArchivedAgent { agent_id } => paseo("agent", json!({ "agentId": agent_id })),
         WorkspaceTab::NewAgent { .. } => paseo("draft", json!({})),
         WorkspaceTab::NewWorkspace { .. } => paseo("new_tab", json!({})),
@@ -212,7 +213,7 @@ fn describe(state: &State, workspace: &str, tab: &ExplorerTab) -> (String, Panel
             json!({ "parentAgentId": parent, "subagentId": id }),
         ),
         WorkspaceTab::File { path } => {
-            let file = state.files.get(&(workspace.to_owned(), path.clone()));
+            let file = file.and_then(|file| state.files.get(&(workspace.to_owned(), file)));
             let mut params = json!({ "path": path });
             if let Some((start, end)) = file.and_then(|file| file.opened_lines) {
                 params["lineStart"] = json!(start);
@@ -244,6 +245,17 @@ fn describe(state: &State, workspace: &str, tab: &ExplorerTab) -> (String, Panel
             }
             (name, params)
         }
+        WorkspaceTab::Another { .. } => unreachable!("a tab's content is not another tab"),
+    }
+}
+
+/// What the tab shows, as the first tab of that has it.
+fn content(tab: &ExplorerTab) -> ExplorerTab {
+    match tab {
+        ExplorerTab::Slot(WorkspaceTabSlot::Other(tab)) => {
+            ExplorerTab::of(&WorkspaceTabSlot::Other(tab.content().clone()))
+        }
+        tab => tab.clone(),
     }
 }
 
@@ -379,7 +391,7 @@ fn same_resource(open: &ExplorerTab, wanted: &ExplorerTab) -> bool {
         }
         _ => match agent(wanted) {
             Some(id) => agent(open).as_ref() == Some(&id),
-            None => tab_id(open) == tab_id(wanted),
+            None => tab_id(&content(open)) == tab_id(wanted),
         },
     }
 }
@@ -410,7 +422,7 @@ impl State {
 
     /// Where the panel of an open tab can be.
     fn tab_places(&self, tab: &ExplorerTab) -> Places {
-        match tab {
+        match &content(tab) {
             ExplorerTab::Files | ExplorerTab::Changes => Places::EXPLORER,
             ExplorerTab::Slot(WorkspaceTabSlot::Other(
                 WorkspaceTab::Browser { .. }
@@ -456,7 +468,8 @@ impl State {
             Some(WorkspaceTabSlot::PendingAgent(_)) | None => return name("エージェントを作成中"),
             Some(WorkspaceTabSlot::Other(tab)) => tab,
         };
-        match &tab {
+        match tab.content() {
+            WorkspaceTab::Another { .. } => unreachable!("a tab's content is not another tab"),
             WorkspaceTab::NewAgent { .. } => name("新しいエージェント"),
             WorkspaceTab::NewWorkspace { .. } => name("新しいワークスペース"),
             WorkspaceTab::WorkingDiff => name("変更"),
@@ -491,7 +504,8 @@ impl State {
                 (title.unwrap_or_else(unnamed), false)
             }
             WorkspaceTab::File { path } => {
-                let file = self.files.get(&(workspace.to_owned(), path.clone()));
+                let id = crate::state::file_tab::file_id(path, tab.copy());
+                let file = self.files.get(&(workspace.to_owned(), id));
                 let title = file.and_then(|file| file.panel.title());
                 let title = title.unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
                 (title.to_owned(), file.is_some_and(|file| file.unsaved()))
@@ -909,8 +923,12 @@ impl State {
         let front = intent != LayoutIntent::Background;
         let parent = self.active_slot().filter(|_| shown && front);
         let open = self.layout_tabs(workspace);
-        // The app's own tabs show one thing each.
-        let another = intent == LayoutIntent::New && matches!(tab, ExplorerTab::Plugin { .. });
+        // The others have one tab for each thing they show.
+        let copied = match &tab {
+            ExplorerTab::Plugin { .. } => true,
+            tab => matches!(tab.slot(), Some(WorkspaceTabSlot::Other(tab)) if tab.has_copies()),
+        };
+        let another = intent == LayoutIntent::New && copied;
         let existing = open
             .iter()
             .find(|(_, open)| !another && same_resource(open, &tab));
@@ -935,17 +953,24 @@ impl State {
                 *pane
             }
             None => {
-                if let ExplorerTab::Plugin { .. } = &tab {
-                    // An identity may be open for another agent already.
-                    while open.iter().any(|(_, open)| tab_id(open) == tab_id(&tab)) {
-                        if let ExplorerTab::Plugin { instance, .. } = &mut tab {
-                            instance.copy += 1;
-                        }
+                // An identity of a plugin's panel may be open for another agent already.
+                let first = tab.slot().filter(|_| copied);
+                let mut copy = 0;
+                while copied && open.iter().any(|(_, open)| tab_id(open) == tab_id(&tab)) {
+                    copy += 1;
+                    if let ExplorerTab::Plugin { instance, .. } = &mut tab {
+                        instance.copy += 1;
+                    } else if let Some(WorkspaceTabSlot::Other(first)) = &first {
+                        let another = first.clone().with_copy(copy);
+                        tab = ExplorerTab::Slot(WorkspaceTabSlot::Other(another));
                     }
                 }
                 let pane = self.layout_pane(workspace, &to)?;
                 if pane != EXPLORER_PANE {
                     placeholder = self.take_placeholder(workspace, pane);
+                }
+                if let Some(WorkspaceTabSlot::Other(tab)) = tab.slot() {
+                    self.reset_diff_view(workspace, &tab);
                 }
                 self.add_layout_tab(workspace, pane, &tab);
                 pane
@@ -978,10 +1003,12 @@ impl State {
                     let browser = crate::browser::BrowserState::new(workspace, &host, None);
                     self.browsers.insert(browser_id.clone(), browser);
                 }
-                WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => {
-                    self.place_file_tab(workspace, path, lines);
+                WorkspaceTabSlot::Other(tab) => {
+                    if let Some(file) = tab.file_id() {
+                        self.place_file_tab(workspace, &file, lines);
+                    }
                 }
-                _ => {}
+                WorkspaceTabSlot::PendingAgent(_) => {}
             },
             _ => {}
         }

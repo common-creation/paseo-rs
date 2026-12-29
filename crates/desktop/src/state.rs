@@ -496,6 +496,11 @@ pub enum WorkspaceTab {
         agent_id: Option<String>,
         instance: PanelInstance,
     },
+    /// One more tab of what another one may show already. Plugins ask for these.
+    Another {
+        of: Box<WorkspaceTab>,
+        copy: u32,
+    },
 }
 
 /// What tells the key of one of several tabs of a panel from the others.
@@ -511,6 +516,58 @@ pub(crate) fn instance_key(instance: &PanelInstance) -> String {
 }
 
 impl WorkspaceTab {
+    /// What the tab shows, which several tabs may do.
+    pub(crate) fn content(&self) -> &Self {
+        match self {
+            Self::Another { of, .. } => of,
+            tab => tab,
+        }
+    }
+
+    /// Which of the tabs with the same content it is.
+    pub(crate) fn copy(&self) -> u32 {
+        match self {
+            Self::Another { copy, .. } => *copy,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn with_copy(self, copy: u32) -> Self {
+        match copy {
+            0 => self,
+            copy => Self::Another {
+                of: Box::new(self),
+                copy,
+            },
+        }
+    }
+
+    /// Whether a plugin can open several tabs of it (upstream `oneTabPerInstance: false`).
+    pub(crate) fn has_copies(&self) -> bool {
+        matches!(
+            self.content(),
+            Self::WorkingDiff
+                | Self::CommitDiff { .. }
+                | Self::PullRequest
+                | Self::File { .. }
+                | Self::ProviderSubagent { .. }
+        )
+    }
+
+    /// Whether the tab stands for `wanted`: it is that tab, or has the content it names.
+    pub(crate) fn stands_for(&self, wanted: &Self) -> bool {
+        self == wanted || self.content() == wanted
+    }
+
+    /// The id of a file tab, which [`file_tab::path_of`] has the path of. Each tab edits its file
+    /// on its own.
+    pub(crate) fn file_id(&self) -> Option<String> {
+        match self.content() {
+            Self::File { path } => Some(file_tab::file_id(path, self.copy())),
+            _ => None,
+        }
+    }
+
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
@@ -539,6 +596,7 @@ impl WorkspaceTab {
                     None => format!("tab-plugin-{plugin_id}-{panel_id}{instance}"),
                 }
             }
+            Self::Another { of, copy } => format!("{}:copy:{copy}", of.key()),
         }
     }
 }
@@ -557,6 +615,21 @@ impl WorkspaceTabSlot {
         match self {
             Self::Agent(id) | Self::PendingAgent(id) => Some(id),
             Self::Other(_) => None,
+        }
+    }
+
+    /// What a tab other than an agent's shows.
+    pub(crate) fn content(&self) -> Option<&WorkspaceTab> {
+        match self {
+            Self::Other(tab) => Some(tab.content()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn stands_for(&self, wanted: &Self) -> bool {
+        match (self, wanted) {
+            (Self::Other(tab), Self::Other(wanted)) => tab.stands_for(wanted),
+            _ => self == wanted,
         }
     }
 
@@ -8720,9 +8793,9 @@ impl State {
                     "explorer",
                 )
                 .and_then(|panel| panel.min_width),
-            ExplorerTab::Slot(WorkspaceTabSlot::Other(WorkspaceTab::File { path })) => {
-                self.file_panel_min_width(&path)
-            }
+            ExplorerTab::Slot(WorkspaceTabSlot::Other(tab)) => tab
+                .file_id()
+                .and_then(|file| self.file_panel_min_width(&file)),
             _ => None,
         };
         asked.map_or(MIN_EXPLORER, |width| (width as f32).max(MIN_EXPLORER))
@@ -9752,6 +9825,7 @@ pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
         .workspace_tabs
         .entry(state.selected_workspace.clone())
         .or_default();
+    let tab = layout.tab_showing(tab);
     let slot = WorkspaceTabSlot::Other(tab.clone());
     let owner = layout
         .panes()
@@ -9989,10 +10063,10 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 /// Closes one of the selected workspace's non-agent tabs; closing the active one moves to the
 /// tab it was opened from, or to its neighbor.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
-    if let WorkspaceTab::File { path } = tab
-        && state.file_tab(path).is_some_and(file_tab::Model::unsaved)
+    if let Some(file) = tab.file_id()
+        && state.file_tab(&file).is_some_and(file_tab::Model::unsaved)
     {
-        state.request_file_discard(path);
+        state.request_file_discard(&file);
         return;
     }
     if state.modified_plugin_panel(tab).is_some() {
@@ -10026,10 +10100,8 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
         state.history_controls.archived_reads.remove(agent_id);
         state.history_controls.archived_tabs.remove(agent_id);
     }
-    if let WorkspaceTab::File { path } = tab
-        && let Some(file) = state
-            .files
-            .remove(&(state.selected_workspace.clone(), path.clone()))
+    if let Some(id) = tab.file_id()
+        && let Some(file) = state.files.remove(&(state.selected_workspace.clone(), id))
     {
         file.close(state.bridge_commands.as_ref());
     }

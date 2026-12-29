@@ -5,7 +5,7 @@ use crate::{
     file_panels::{Preview, directory, preview_viewport_key},
     icons,
     plugin_view::{PluginPalette, panel_error, render_panel_tree},
-    state::file_tab::{Conflict, EDITOR_PADDING, Model, source_viewport_key, wraps},
+    state::file_tab::{Conflict, EDITOR_PADDING, Model, path_of, source_viewport_key, wraps},
     theme::{Theme, metrics, type_scale},
     view::{
         ScrollBarExt, action_button,
@@ -24,6 +24,7 @@ use std::{borrow::Cow, fmt::Write as _, ops::Range, sync::LazyLock};
 /// Padding beside the line numbers.
 const GUTTER_PADDING: f32 = 10.;
 
+/// `path` is the id of the tab.
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let lang = state.settings.lang();
     let mut body = col()
@@ -150,7 +151,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     let typed = key.clone();
     let mut input = TextArea::new(&edit)
         .plain()
-        .label(path.to_owned())
+        .label(path_of(path).to_owned())
         .width(width)
         .rows(viewport.rows())
         .spellcheck(false)
@@ -170,7 +171,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
                 return true;
             }
             let mut indents = !read_only;
-            let language = code_keys::language(&typed.1);
+            let language = code_keys::language(path_of(&typed.1));
             if vim {
                 file.vim.language = language;
                 let lines = file.visible_lines();
@@ -195,7 +196,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
             true
         });
     let painted = file.painted(path);
-    let language = code_keys::language(path);
+    let language = code_keys::language(path_of(path));
     let colours = syntax::highlight(language, &file.edit.text);
     let first = colours.partition_point(|(range, _)| range.end <= painted.start);
     let last = colours.partition_point(|(range, _)| range.start < painted.end);

@@ -1089,8 +1089,8 @@ impl Binding {
             }
             // A plugin's panel saves the file itself.
             SaveFile => state
-                .shown_file()
-                .is_some_and(|(path, _)| state.plugin_file_view(path).is_none()),
+                .shown_file_id()
+                .is_some_and(|file| state.plugin_file_view(&file).is_none()),
             Pane(pane) => {
                 panes_available(state)
                     && !(matches!(pane.action, PaneAction::FocusPane(_)) && tx.text_focused())

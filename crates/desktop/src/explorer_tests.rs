@@ -25,6 +25,12 @@ fn names(model: &Model) -> Vec<String> {
     visible_rows(model).into_iter().map(|r| r.name).collect()
 }
 
+fn working_view(rt: &rune::Runtime<State>) -> crate::explorer::DiffView {
+    let model = rt.state.explorer_model().unwrap();
+    let view = model.view(&crate::explorer::DiffDocument::Working(0));
+    view.cloned().unwrap_or_default()
+}
+
 #[test]
 fn sorted_tree_and_inline_drafts() {
     let mut m = Model::default();
@@ -453,22 +459,10 @@ fn changes_click_opens_one_diff_and_reveals_deleted_files() {
     );
     rt.click("working-diff-header-config/dev.env");
     rt.frame(0.);
-    assert!(
-        rt.state
-            .explorer_model()
-            .unwrap()
-            .collapsed_diffs
-            .contains("config/dev.env")
-    );
+    assert!(working_view(&rt).collapsed.contains("config/dev.env"));
     rt.click("explorer-change-config/dev.env");
     rt.frame(0.);
-    assert!(
-        !rt.state
-            .explorer_model()
-            .unwrap()
-            .collapsed_diffs
-            .contains("config/dev.env")
-    );
+    assert!(!working_view(&rt).collapsed.contains("config/dev.env"));
     assert_eq!(
         rt.state.active_tab,
         ActiveTab::Other(WorkspaceTab::WorkingDiff)
@@ -1503,14 +1497,7 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     // The line under the pointer, with nothing selected.
     press(&mut rt, lines[3]);
     settle(&mut rt);
-    let menu = rt
-        .state
-        .explorer_model()
-        .unwrap()
-        .diff_view
-        .menu
-        .clone()
-        .unwrap();
+    let menu = working_view(&rt).menu.clone().unwrap();
     assert_eq!(menu.selected, None);
     rt.click("diff-source-copy");
     settle(&mut rt);
@@ -1525,19 +1512,12 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     rt.click("diff-source-copy-line");
     settle(&mut rt);
     assert_eq!(copied().as_deref(), Some("    serve(3000);"));
-    assert!(rt.state.explorer_model().unwrap().diff_view.menu.is_none());
+    assert!(working_view(&rt).menu.is_none());
     // A press beside the lines has none.
     let header = texts(&rt, "working-diff-header-src/main.rs")[0];
     press(&mut rt, header);
     settle(&mut rt);
-    let menu = rt
-        .state
-        .explorer_model()
-        .unwrap()
-        .diff_view
-        .menu
-        .clone()
-        .unwrap();
+    let menu = working_view(&rt).menu.clone().unwrap();
     assert!(menu.line.is_none() && menu.selected.is_none());
     rt.click("diff-source-select-all");
     settle(&mut rt);
@@ -1596,11 +1576,11 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     let (old, new) = (texts(&rt, "diff-source-old"), texts(&rt, "diff-source-new"));
     assert_eq!((old.len(), new.len()), (5, 4));
     drag(&mut rt, old[1], old[3]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, Some(Old));
+    assert_eq!(working_view(&rt).side, Some(Old));
     copy(&mut rt);
     assert_eq!(copied().as_deref(), Some(part));
     drag(&mut rt, new[0], new[2]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, Some(New));
+    assert_eq!(working_view(&rt).side, Some(New));
     copy(&mut rt);
     let part = "fn main() {\n\n    serve(PORT);";
     assert_eq!(copied().as_deref(), Some(part));
@@ -1633,18 +1613,18 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     // Cmd+A then takes the side where that ended.
     command(&mut rt, 'a');
     rt.frame(20.4);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, Some(New));
+    assert_eq!(working_view(&rt).side, Some(New));
     copy(&mut rt);
     let all = "fn main() {\n\n    serve(PORT);\n}";
     assert_eq!(copied().as_deref(), Some(all));
     // The header of a hunk is of neither side.
     drag(&mut rt, new[1], [old[0][0], old[0][1], 12., old[0][3]]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, None);
+    assert_eq!(working_view(&rt).side, None);
     command(&mut rt, 'a');
     copy(&mut rt);
     assert_eq!(copied().as_deref(), Some(all));
     drag(&mut rt, old[3], new[2]);
-    assert_eq!(rt.state.explorer_model().unwrap().diff_view.side, None);
+    assert_eq!(working_view(&rt).side, None);
     // And beside the lines all of the side where that ends.
     press(&mut rt, header);
     rt.frame(21.8);

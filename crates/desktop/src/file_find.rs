@@ -1,6 +1,6 @@
 //! Find and replace in the source of a file tab (upstream `file-panels/source/find`).
 
-use crate::state::{ActiveTab, State, WorkspaceTab, file_tab::Model};
+use crate::state::{State, file_tab::Model};
 use crate::view::pane_find;
 use regex::RegexBuilder;
 use rune::{Key, KeyEvent, TextEdit, Tx};
@@ -121,14 +121,12 @@ fn previous_match(matches: &[Range<usize>], at: usize) -> Option<Range<usize>> {
 impl State {
     /// The file of the active tab, when its source shows.
     fn shown_source(&self) -> Option<FileKey> {
-        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
-            return None;
-        };
-        let file = self.file_tab(path)?;
-        let renders = self.file_preview(path).is_some_and(|(_, shown)| shown);
+        let id = self.shown_file_id()?;
+        let file = self.file_tab(&id)?;
+        let renders = self.file_preview(&id).is_some_and(|(_, shown)| shown);
         let source = file.loaded() && file.image.is_none() && !renders;
-        let source = source && self.plugin_file_view(path).is_none();
-        source.then(|| (self.selected_workspace.clone(), path.clone()))
+        let source = source && self.plugin_file_view(&id).is_none();
+        source.then(|| (self.selected_workspace.clone(), id))
     }
 
     pub(crate) fn can_find_in_file(&self) -> bool {

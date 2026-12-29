@@ -18,10 +18,8 @@ use rune_kit::{Dialog, Kit, Menu, MenuEntry, MenuItem};
 use crate::State;
 use crate::bridge::BridgeCommand;
 use crate::i18n::{Lang, tr, trf};
-use crate::state::file_tab::Model;
-use crate::state::{
-    ActiveTab, Page, WorkspaceTab, WorkspaceTabSlot, split_host_plugin, update_settings,
-};
+use crate::state::file_tab::{Model, path_of};
+use crate::state::{Page, WorkspaceTabSlot, split_host_plugin, update_settings};
 use crate::theme::{Theme, type_scale};
 use crate::{icons, plugin_icons, view::action_button};
 
@@ -272,6 +270,7 @@ fn asks(candidates: &[FilePanel<'_>]) -> bool {
 }
 
 fn basename(path: &str) -> &str {
+    let path = path_of(path);
     path.trim().rsplit(['/', '\\']).next().unwrap_or_default()
 }
 
@@ -466,17 +465,18 @@ impl State {
         }
         if self.page == Page::Workspace && self.remote_agent.is_none() {
             for (pane, _) in self.viewed_panes() {
-                if let Some(WorkspaceTabSlot::Other(WorkspaceTab::File { path })) = &pane.selected
-                    && let Some(file) = self.file_tab(path)
+                if let Some(WorkspaceTabSlot::Other(tab)) = &pane.selected
+                    && let Some(id) = tab.file_id()
+                    && let Some(file) = self.file_tab(&id)
                 {
                     file.panel.shown.set(true);
                 }
             }
-            if let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab
-                && let Some(file) = self.file_tab(path)
+            if let Some(id) = self.shown_file_id()
+                && let Some(file) = self.file_tab(&id)
             {
                 file.panel.shown.set(true);
-                self.offer_file_panels(path, file);
+                self.offer_file_panels(&id, file);
             }
         }
         if !self.live_mode || !self.is_connected() {
@@ -528,7 +528,7 @@ impl State {
                     workspace_name: workspace.name.clone(),
                     input: FilePanelInput {
                         tab_id: file.panel.tab_id(),
-                        path: path.clone(),
+                        path: path_of(path).to_owned(),
                         absolute_path: absolute_path(&target),
                         target,
                         line: file.opened_lines,
@@ -633,10 +633,10 @@ impl State {
         self.remember_file_panel(selector, (!forget).then_some(panel));
     }
 
-    /// The path of the shown file tab while it asks which panel to use.
-    fn asking_file(&self) -> Option<&str> {
-        let (path, _) = self.shown_file()?;
-        (self.page == Page::Workspace && self.file_tab(path)?.panel.picker.get()).then_some(path)
+    /// The id of the shown file tab while it asks which panel to use.
+    fn asking_file(&self) -> Option<String> {
+        let id = self.shown_file_id()?;
+        (self.page == Page::Workspace && self.file_tab(&id)?.panel.picker.get()).then_some(id)
     }
 
     fn confirm_file_picker(&mut self, path: &str) {
@@ -674,6 +674,7 @@ pub(crate) fn picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let Some(path) = state.asking_file() else {
         return;
     };
+    let path = path.as_str();
     let (Some(resolution), Some(file)) = (state.file_resolution(path), state.file_tab(path)) else {
         return;
     };
