@@ -13,6 +13,7 @@ use crate::{
 use paseo_protocol::{CheckoutDiffMode, OptionalNullable};
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const SEARCH_DELAY: Duration = Duration::from_millis(100);
@@ -142,7 +143,11 @@ pub(crate) struct Model {
     pub(crate) diff_side: Option<paseo_protocol::ReviewCommentSide>,
     /// The side of a split diff that was pressed last.
     pub(crate) diff_drag: paseo_protocol::ReviewCommentSide,
-    pub(crate) changes: Option<Result<Vec<paseo_protocol::checkout::ParsedDiffFile>, String>>,
+    /// A press is still selecting in the diff.
+    pub(crate) diff_dragging: bool,
+    /// The selection of the diff ends in the header of a hunk, which is of neither side.
+    pub(crate) diff_on_header: bool,
+    pub(crate) changes: Option<Result<Arc<Vec<paseo_protocol::checkout::ParsedDiffFile>>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
     pub(crate) selected: Option<String>,
@@ -182,6 +187,8 @@ impl Default for Model {
             diff_menu: None,
             diff_side: Some(paseo_protocol::ReviewCommentSide::New),
             diff_drag: paseo_protocol::ReviewCommentSide::New,
+            diff_dragging: false,
+            diff_on_header: false,
             changes: None,
             expanded: BTreeSet::new(),
             selected: None,
@@ -1492,7 +1499,7 @@ impl State {
                     }
                     m.changes_fallback = !subscribed;
                     m.diff_too_large = diff_too_large;
-                    Ok(files)
+                    Ok(files.into())
                 }
                 Err(message) => {
                     m.diff_too_large = false;

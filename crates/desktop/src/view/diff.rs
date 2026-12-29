@@ -8,10 +8,10 @@ use crate::{
     theme::{Theme, type_scale},
 };
 use paseo_protocol::ReviewCommentSide;
-use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType, ParsedDiffFile};
+use paseo_protocol::checkout::{DiffLine, DiffLineType, ParsedDiffFile};
 use rune::{
-    El, PointerButton, PointerEvent, PointerPress, ScrollSpec, SelectedText, Span, Tx, col, icon,
-    row, spacer, text,
+    El, GrowthSpec, PointerButton, PointerEvent, PointerPress, ScrollSpec, SelectionChange, Span,
+    Tx, col, icon, row, spacer, text,
 };
 use rune_kit::{
     Kit, MenuItem, context_menu,
@@ -22,6 +22,11 @@ use super::ScrollBarExt;
 use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparison_link};
 use super::icon_button;
 use super::review::{FileReview, feedback};
+use rows::{Rows, Shown};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+
+mod rows;
 
 pub(super) fn panel(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
@@ -87,11 +92,15 @@ fn document(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit, layer: &mut
     let split = layout == DiffLayout::Split;
     let side = state.explorer_model().and_then(|model| model.diff_side);
     let side = side.filter(|_| split);
-    let document = document_body(state, layout, t, kit)
+    let document = document_body(state, layout, side, t, kit)
         .selection_group(true)
-        .selection_copy(move |selection| copied(selection.texts(), side))
-        // Rune would put both sides in the HTML.
-        .selection_copy_html(|_| None)
+        .on_selection_change(move |state: &mut State, change, tx| {
+            if split {
+                selection_changed(state.explorer_model_mut(), change, tx);
+            } else {
+                tx.live_only();
+            }
+        })
         .on_any_press(move |state: &mut State, button, at, tx| {
             let model = state.explorer_model_mut();
             if split && button == PointerButton::Primary {
@@ -121,14 +130,6 @@ const NEW_SOURCE: &str = "diff-source-new";
 /// The key of a line of a unified diff.
 const SOURCE: &str = "diff-source";
 
-fn source_side(source: &SelectedText) -> Option<ReviewCommentSide> {
-    match source.key() {
-        Some(OLD_SOURCE) => Some(ReviewCommentSide::Old),
-        Some(NEW_SOURCE) => Some(ReviewCommentSide::New),
-        _ => None,
-    }
-}
-
 /// Shows the selection on `side` of a split diff, or on both.
 fn show_side(model: &mut Model, side: Option<ReviewCommentSide>, tx: &mut Tx) {
     if std::mem::replace(&mut model.diff_side, side) == side {
@@ -145,30 +146,38 @@ fn side_at(at: PointerEvent) -> ReviewCommentSide {
     }
 }
 
-/// The selected source, of the given side in a split diff. Rune would join it without the empty lines.
-fn copied(texts: &[SelectedText], side: Option<ReviewCommentSide>) -> Option<String> {
-    let source = |text: &&SelectedText| match side {
-        Some(side) => source_side(text) == Some(side),
-        None => text.key() == Some(SOURCE) || source_side(text).is_some(),
-    };
-    // With only the other side in between, the line break of two lines is selected.
-    let mut selected = texts.iter().filter(|text| text.is_selected());
-    let any = selected.any(|text| side.is_some() && source_side(text).is_some());
-    let texts: Vec<_> = texts.iter().filter(source).collect();
-    let Some(first) = texts.iter().position(|text| text.is_selected()) else {
-        return any.then(|| "\n".to_owned());
-    };
-    let last = texts.iter().rposition(|text| text.is_selected())?;
-    let lines: Vec<_> = texts[first..=last].iter().map(|text| text.text()).collect();
-    Some(lines.join("\n"))
+/// The side where a drag from one side to the other ended.
+fn dragged_to(model: &Model) -> ReviewCommentSide {
+    match model.diff_drag {
+        _ if model.diff_on_header => shown_side(model),
+        ReviewCommentSide::Old => ReviewCommentSide::New,
+        ReviewCommentSide::New => ReviewCommentSide::Old,
+    }
+}
+
+/// Cmd+A after a drag through both sides selects the one where that ended.
+fn selection_changed(model: &mut Model, change: &SelectionChange, tx: &mut Tx) {
+    let dragged = std::mem::replace(&mut model.diff_dragging, change.dragging());
+    // The release of a drag is told as a change as well.
+    let by_keys = !dragged && !change.dragging() && !change.cleared();
+    if let Some(selected) = change.virtual_document_selection()
+        && !by_keys
+    {
+        model.diff_on_header = rows::is_hunk(selected.focus().row_key());
+    }
+    if by_keys && model.diff_side.is_none() {
+        let side = dragged_to(model);
+        show_side(model, Some(side), tx);
+    } else {
+        tx.live_only();
+    }
 }
 
 fn open_menu(state: &mut State, point: PointerPress, line: Option<DiffSource>, tx: &Tx) {
-    let split = state.prefs.diff_layout() == DiffLayout::Split;
     let model = state.explorer_model_mut();
-    let side = model.diff_side.filter(|_| split);
     let selected = tx.text_selection();
-    let selected = selected.and_then(|selection| copied(selection.texts(), side));
+    let selected = selected.map(|selection| selection.text().to_owned());
+    let selected = selected.filter(|source| !source.is_empty());
     model.diff_menu = Some(DiffMenu {
         point,
         selected,
@@ -209,10 +218,7 @@ fn source_menu(
         None => open.and_then(|open| {
             let model = state.explorer_model()?;
             open.selected.as_ref()?;
-            Some(model.diff_side.unwrap_or(match model.diff_drag {
-                ReviewCommentSide::Old => ReviewCommentSide::New,
-                ReviewCommentSide::New => ReviewCommentSide::Old,
-            }))
+            Some(model.diff_side.unwrap_or_else(|| dragged_to(model)))
         }),
     };
     let line = line.map(|line| line.content.clone());
@@ -239,11 +245,20 @@ fn source_menu(
         )
         .on_close(|state: &mut State| state.explorer_model_mut().diff_menu = None)
         .build(kit, layer)
+        // Without a height of its own the document would not scroll.
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .w_full()
 }
 
 /// The side to select all of when no line says which: the new one, unless it is empty.
 fn shown_side(model: &Model) -> ReviewCommentSide {
-    let files = model.changes.iter().flatten().flatten();
+    let files = model
+        .changes
+        .iter()
+        .flatten()
+        .flat_map(|files| files.iter());
     let shown = files.filter(|file| !model.collapsed_diffs.contains(&file.path));
     let mut lines = shown.flat_map(|file| &file.hunks).flat_map(|h| &h.lines);
     if lines.any(|line| matches!(line.r#type, DiffLineType::Add | DiffLineType::Context)) {
@@ -267,7 +282,13 @@ fn line_menu(row: El, side: Option<ReviewCommentSide>, content: &str) -> El {
     })
 }
 
-fn document_body(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El {
+fn document_body(
+    state: &State,
+    layout: DiffLayout,
+    side: Option<ReviewCommentSide>,
+    t: &Theme,
+    kit: &Kit,
+) -> El {
     let lang = state.settings.lang();
     let mut document = col()
         .key(document_key(state))
@@ -295,46 +316,99 @@ fn document_body(state: &State, layout: DiffLayout, t: &Theme, kit: &Kit) -> El 
             .child(message(tr(lang, "表示する変更はありません"), t))
             .children(other_comparison_link(state, ChangesSurface::Diff, t));
     }
+    let rows = Rc::new(Rows::new(files, layout, &model.collapsed_diffs));
+    let mut revision = DefaultHasher::new();
+    std::sync::Arc::as_ptr(files).hash(&mut revision);
+    (layout == DiffLayout::Split).hash(&mut revision);
+    model.collapsed_diffs.hash(&mut revision);
+    let (keys, source) = (rows.clone(), rows.clone());
     let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
-    let discard = state.can_discard_changes();
-    let comments = state.review_comments();
-    let editor = state.review_editor();
-    for file in files {
-        let collapsed = model.collapsed_diffs.contains(&file.path);
-        document.push_child(header(lang, file, collapsed, discard, t));
-        if collapsed {
-            continue;
+    let (count, t, kit) = (rows.len(), *t, kit.clone());
+    document.child(
+        col()
+            .key("diff-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .instant_changes()
+            .virtual_rows(
+                count,
+                type_scale::code().line_height,
+                move |_: &State, index| keys.key(index).into(),
+                move |state: &State, index| diff_row(state, &rows, index, &palette, &t, &kit),
+            )
+            .virtual_document_copy(revision.finish(), move |selected| {
+                source.selected(selected.start(), selected.end(), side)
+            }),
+    )
+}
+
+fn diff_row(
+    state: &State,
+    rows: &Rows,
+    index: usize,
+    palette: &SyntaxTheme,
+    t: &Theme,
+    kit: &Kit,
+) -> El {
+    use ReviewCommentSide::{New, Old};
+    let lang = state.settings.lang();
+    let model = state.explorer_model();
+    let selected = model.and_then(|model| model.diff_side);
+    let (file, shown) = rows.row(index);
+    let review = FileReview {
+        lang,
+        path: &file.path,
+        comments: state.review_comments(),
+        editor: state.review_editor(),
+        t,
+        kit,
+    };
+    match shown {
+        Shown::File => {
+            let collapsed = model.is_some_and(|model| model.collapsed_diffs.contains(&file.path));
+            header(lang, file, collapsed, state.can_discard_changes(), t)
         }
-        match file.status {
-            Some(DiffFileStatus::Binary) => {
-                document.push_child(message(tr(lang, "バイナリファイル"), t));
-            }
-            Some(DiffFileStatus::TooLarge) => {
-                document.push_child(message(tr(lang, "差分が大きすぎて表示できません"), t));
-            }
-            Some(DiffFileStatus::Ok) | None => {
-                let review = FileReview {
-                    lang,
-                    path: &file.path,
-                    comments,
-                    editor,
-                    t,
-                    kit,
-                };
-                for hunk in &file.hunks {
-                    append_hunk(
-                        &mut document,
-                        hunk,
-                        layout,
-                        model.diff_side,
-                        &review,
-                        &palette,
-                    );
-                }
-            }
+        Shown::Notice(notice) => message(tr(lang, notice), t),
+        Shown::Hunk(title) => hunk_header(title, rows.layout(), selected, t),
+        Shown::Unified(line, numbers) => {
+            let [old, new] = numbers;
+            let shown = match line.r#type {
+                DiffLineType::Add => format!("      {new:>5}"),
+                DiffLineType::Remove => format!("{old:>5}      "),
+                _ => format!("{old:>5} {new:>5}"),
+            };
+            let (side, number) = match line.r#type {
+                DiffLineType::Remove => (Old, old),
+                _ => (New, new),
+            };
+            let gutter = review.gutter(shown, type_scale::code().size * 7., side, number);
+            let source = source_text(line, t, palette).key(SOURCE);
+            let cell = line_cell(line, gutter, source, t).w_full();
+            col()
+                .w_full()
+                .child(line_menu(cell, Some(side), &line.content))
+                .children(review.thread(side, number))
+        }
+        Shown::Split([left, right], [old, new]) => {
+            let threads = [
+                left.and_then(|_| review.thread(Old, old)),
+                right.and_then(|_| review.thread(New, new)),
+            ];
+            let commented = threads.iter().any(Option::is_some).then(|| {
+                row().w_full().items_start().children(
+                    threads.map(|thread| thread.unwrap_or_else(col).w(0.).grow(1.).min_w(0.)),
+                )
+            });
+            let cells = row()
+                .w_full()
+                .child(split_cell(left, Old, selected, old, &review, palette))
+                .child(
+                    split_cell(right, New, selected, new, &review, palette)
+                        .border_sides([0., 0., 0., 1.], t.border),
+                );
+            col().w_full().child(cells).children(commented)
         }
     }
-    document
 }
 
 fn message(label: &str, t: &Theme) -> El {
@@ -343,6 +417,10 @@ fn message(label: &str, t: &Theme) -> El {
         .font(type_scale::base())
         .color(t.foreground_muted)
         .wrap()
+}
+
+fn header_key(path: &str) -> String {
+    format!("working-diff-header-{path}")
 }
 
 fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: &Theme) -> El {
@@ -396,7 +474,7 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
         .on_press(move |state: &mut State| state.open_diff_file(&target))
     });
     row()
-        .key(format!("working-diff-header-{path}"))
+        .key(header_key(&path))
         .role("button")
         .label(format!("{title} {status}"))
         .w_full()
@@ -433,21 +511,14 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, discard: bool, t: 
         .on_press(move |state: &mut State| state.toggle_diff_file(&path))
 }
 
-fn append_hunk(
-    document: &mut El,
-    hunk: &DiffHunk,
+fn hunk_header(
+    title: String,
     layout: DiffLayout,
     selected: Option<ReviewCommentSide>,
-    review: &FileReview<'_>,
-    palette: &SyntaxTheme,
-) {
-    let t = review.t;
-    let code = type_scale::code();
-    let mut old = hunk.old_start as u64;
-    let mut new = hunk.new_start as u64;
-    let title = crate::review::hunk_header(hunk);
+    t: &Theme,
+) -> El {
     let header = text(title.clone())
-        .font(code)
+        .font(type_scale::code())
         .w_full()
         .px(12.)
         .py(3.)
@@ -460,67 +531,21 @@ fn append_hunk(
         DiffLayout::Unified => header.key(SOURCE),
         DiffLayout::Split => side_source(header, ReviewCommentSide::Old, selected, t),
     };
-    document.push_child(line_menu(header, None, &title));
-    if layout == DiffLayout::Split {
-        for (left, right) in split_rows(&hunk.lines) {
-            use ReviewCommentSide::{New, Old};
-            let threads = [
-                left.and_then(|_| review.thread(Old, old)),
-                right.and_then(|_| review.thread(New, new)),
-            ];
-            document.push_child(
-                row()
-                    .w_full()
-                    .child(split_cell(left, Old, selected, &mut old, review, palette))
-                    .child(
-                        split_cell(right, New, selected, &mut new, review, palette)
-                            .border_sides([0., 0., 0., 1.], t.border),
-                    ),
-            );
-            if threads.iter().any(Option::is_some) {
-                document.push_child(row().w_full().items_start().children(
-                    threads.map(|thread| thread.unwrap_or_else(col).w(0.).grow(1.).min_w(0.)),
-                ));
-            }
-        }
-        return;
-    }
-    for line in &hunk.lines {
-        let numbers = match line.r#type {
-            DiffLineType::Header => continue,
-            DiffLineType::Add => format!("      {new:>5}"),
-            DiffLineType::Remove => format!("{old:>5}      "),
-            DiffLineType::Context => format!("{old:>5} {new:>5}"),
-        };
-        let (side, number) = match line.r#type {
-            DiffLineType::Remove => (ReviewCommentSide::Old, old),
-            _ => (ReviewCommentSide::New, new),
-        };
-        old += u64::from(line.r#type != DiffLineType::Add);
-        new += u64::from(line.r#type != DiffLineType::Remove);
-        let gutter = review.gutter(numbers, code.size * 7., side, number);
-        let source = source_text(line, t, palette).key(SOURCE);
-        let cell = line_cell(line, gutter, source, t).w_full();
-        document.push_child(line_menu(cell, Some(side), &line.content));
-        if let Some(thread) = review.thread(side, number) {
-            document.push_child(thread);
-        }
-    }
+    col().w_full().child(line_menu(header, None, &title))
 }
 
 fn split_cell(
     line: Option<&DiffLine>,
     side: ReviewCommentSide,
     selected: Option<ReviewCommentSide>,
-    number: &mut u64,
+    number: u64,
     review: &FileReview<'_>,
     palette: &SyntaxTheme,
 ) -> El {
     let cell = match line {
         Some(line) => {
             let width = type_scale::code().size * 3.5;
-            let gutter = review.gutter(format!("{number:>5}"), width, side, *number);
-            *number += 1;
+            let gutter = review.gutter(format!("{number:>5}"), width, side, number);
             let source = source_text(line, review.t, palette);
             let source = side_source(source, side, selected, review.t);
             line_menu(
@@ -632,32 +657,31 @@ fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {
     spans
 }
 
-type SplitRow<'a> = (Option<&'a DiffLine>, Option<&'a DiffLine>);
-
-fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
+/// The lines beside each other in a split diff, by their index.
+fn split_rows(lines: &[DiffLine]) -> Vec<[Option<usize>; 2]> {
     let mut rows = Vec::new();
     let (mut left, mut right) = (0, 0);
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
         match line.r#type {
             DiffLineType::Header => continue,
             DiffLineType::Context => {
-                rows.push((Some(line), Some(line)));
+                rows.push([Some(index); 2]);
                 left = rows.len();
                 right = rows.len();
             }
             DiffLineType::Remove | DiffLineType::Add => {
                 // Each side fills its next available row until context realigns them.
                 let removed = line.r#type == DiffLineType::Remove;
-                let index = if removed { &mut left } else { &mut right };
-                if *index == rows.len() {
-                    rows.push((None, None));
-                }
-                if removed {
-                    rows[*index].0 = Some(line);
+                let (row, side) = if removed {
+                    (&mut left, 0)
                 } else {
-                    rows[*index].1 = Some(line);
+                    (&mut right, 1)
+                };
+                if *row == rows.len() {
+                    rows.push([None; 2]);
                 }
-                *index += 1;
+                rows[*row][side] = Some(index);
+                *row += 1;
             }
         }
     }
@@ -697,11 +721,8 @@ mod tests {
                 tokens: None,
             })
             .collect();
-        let index = |line: &DiffLine| line.content.parse::<usize>().unwrap();
-        split_rows(&lines)
-            .into_iter()
-            .map(|(l, r)| (l.map(index), r.map(index)))
-            .collect()
+        let rows = split_rows(&lines).into_iter();
+        rows.map(|[left, right]| (left, right)).collect()
     }
 
     #[test]

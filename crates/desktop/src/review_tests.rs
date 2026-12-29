@@ -310,6 +310,7 @@ fn a_changed_review_returns_and_a_changed_comparison_drops_it() {
         let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {
             panic!("changes");
         };
+        let files = std::sync::Arc::make_mut(files);
         let line = files[1].hunks[1].lines.last_mut().unwrap();
         line.content.push(' ');
         state.sync_review();
@@ -382,7 +383,7 @@ fn each_base_branch_has_its_own_comments() {
     assert_ne!(rt.state.review_key().unwrap(), key);
     // A diff nobody looks at is dropped with its base branch too.
     rt.update(|state, _| {
-        state.explorer_model_mut().changes = Some(Ok(vec![]));
+        state.explorer_model_mut().changes = Some(Ok(vec![].into()));
         state.page = crate::state::Page::Schedules;
     });
     rebase(&mut rt, "origin/main");
@@ -471,7 +472,7 @@ fn feedback_goes_to_an_open_agent() {
 fn feedback_explains_why_it_cannot_be_sent() {
     let (mut rt, _rx) = runtime();
     comment(&mut rt, "New-25-src/main.rs", "first");
-    rt.update(|state, _| state.explorer_model_mut().changes = Some(Ok(Vec::new())));
+    rt.update(|state, _| state.explorer_model_mut().changes = Some(Ok(Vec::new().into())));
     let feedback = rt.state.review_feedback().unwrap();
     assert!(!feedback.can_send && feedback.count == 0);
     assert_eq!(

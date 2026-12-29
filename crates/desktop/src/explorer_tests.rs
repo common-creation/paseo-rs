@@ -153,7 +153,7 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
     );
     s.apply_explorer(&id, ROOT, first, Err("stale".into()));
     let model = s.explorer_model().unwrap();
-    assert_eq!(model.changes, Some(Ok(vec![])));
+    assert_eq!(model.changes, Some(Ok(vec![].into())));
     assert_eq!(model.listings[ROOT], Listing::Loaded(vec![]));
     s.apply_explorer("elsewhere", ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
     assert!(next_changes().is_none());
@@ -302,8 +302,8 @@ fn discarding_a_rename_leaves_a_new_file_at_the_old_path_and_relists_both_direct
         hunks: vec![],
         status: None,
     };
-    let discard = |s: &mut State, files| {
-        s.explorer_model_mut().changes = Some(Ok(files));
+    let discard = |s: &mut State, files: Vec<_>| {
+        s.explorer_model_mut().changes = Some(Ok(files.into()));
         s.request_discard(pending.clone());
         s.confirm_discard_changes();
         match rx.try_iter().last().unwrap() {
@@ -1468,6 +1468,7 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     let Some(Ok(files)) = &mut s.explorer_model_mut().changes else {
         unreachable!()
     };
+    let files = std::sync::Arc::make_mut(files);
     files.retain(|file| file.path == "src/main.rs");
     files[0].hunks.remove(0);
     // An empty line in between.
@@ -1553,10 +1554,10 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
         rt.pointer_up(to[0] + to[2] - 2., to[1] + to[3] / 2.);
         rt.frame(20.2);
     };
-    let copy = |rt: &mut Runtime<State>| {
+    let command = |rt: &mut Runtime<State>, key| {
         let mac = cfg!(target_os = "macos");
         rt.key(KeyEvent {
-            key: Key::Command('c'),
+            key: Key::Command(key),
             mods: Mods {
                 cmd: mac,
                 ctrl: !mac,
@@ -1565,10 +1566,26 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
         });
         rt.frame(20.3);
     };
+    let copy = |rt: &mut Runtime<State>| command(rt, 'c');
     drag(&mut rt, lines[1], lines[3]);
     copy(&mut rt);
     let part = "fn main() {\n\n    serve(3000);";
     assert_eq!(copied().as_deref(), Some(part));
+    // The line break alone, which the menu copies as well.
+    let end = [lines[1][0] + lines[1][2] - 3., lines[1][1], 0., lines[1][3]];
+    let start = [lines[2][0], lines[2][1], 3., lines[2][3]];
+    drag(&mut rt, end, start);
+    copy(&mut rt);
+    assert_eq!(copied().as_deref(), Some("\n"));
+    drag(&mut rt, lines[1], lines[3]);
+    copy(&mut rt);
+    drag(&mut rt, end, start);
+    press(&mut rt, lines[4]);
+    rt.frame(20.4);
+    rt.frame(20.6);
+    rt.click("diff-source-copy");
+    rt.frame(20.7);
+    assert_eq!(copied().as_deref(), Some("\n"));
 
     // Of a split diff, one side.
     rt.update(|s, _| s.prefs.toggle_diff_layout());
@@ -1590,7 +1607,7 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     let start = [old[2][0], old[2][1], 3., old[2][3]];
     drag(&mut rt, old[1], start);
     copy(&mut rt);
-    assert_eq!(copied().as_deref(), Some("fn main() {"));
+    assert_eq!(copied().as_deref(), Some("fn main() {\n"));
     let end = [old[1][0] + old[1][2] - 3., old[1][1], 0., old[1][3]];
     drag(&mut rt, end, start);
     copy(&mut rt);
@@ -1611,6 +1628,21 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
     copy(&mut rt);
     let both = "    serve(3000);\n    serve(PORT);";
     assert_eq!(copied().as_deref(), Some(both));
+    // Cmd+A then takes the side where that ended.
+    command(&mut rt, 'a');
+    rt.frame(20.4);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_side, Some(New));
+    copy(&mut rt);
+    let all = "fn main() {\n\n    serve(PORT);\n}";
+    assert_eq!(copied().as_deref(), Some(all));
+    // The header of a hunk is of neither side.
+    drag(&mut rt, new[1], [old[0][0], old[0][1], 12., old[0][3]]);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_side, None);
+    command(&mut rt, 'a');
+    copy(&mut rt);
+    assert_eq!(copied().as_deref(), Some(all));
+    drag(&mut rt, old[3], new[2]);
+    assert_eq!(rt.state.explorer_model().unwrap().diff_side, None);
     // And beside the lines all of the side where that ends.
     press(&mut rt, header);
     rt.frame(21.8);
@@ -1637,4 +1669,63 @@ fn the_source_of_a_diff_is_selected_and_copied_from_its_menu() {
         copy(&mut rt);
         assert_eq!(copied().as_deref(), Some(all));
     }
+}
+
+#[test]
+fn a_long_diff_shows_the_file_that_was_opened_and_copies_what_is_off_the_screen() {
+    let mut state = State::default();
+    crate::scenes::working_diff_scene(&mut state);
+    state.set_explorer_open(false);
+    let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {
+        unreachable!()
+    };
+    let files = std::sync::Arc::make_mut(files);
+    let mut long = files
+        .iter()
+        .find(|f| f.path == "src/main.rs")
+        .unwrap()
+        .clone();
+    let line = long.hunks[0].lines[1].clone();
+    long.hunks.truncate(1);
+    long.hunks[0].lines = (0..500)
+        .map(|n| paseo_protocol::checkout::DiffLine {
+            content: format!("line {n}"),
+            tokens: None,
+            ..line.clone()
+        })
+        .collect();
+    let mut last = long.clone();
+    last.path = "src/last.rs".into();
+    *files = vec![long, last];
+    let key = format!("working-diff-{}", state.selected_workspace);
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.);
+    // Only the rows around the view are built.
+    assert!(rt.find("working-diff-header-src/last.rs").is_none());
+    rt.update(|_, tx| tx.scroll_center("working-diff-header-src/last.rs"));
+    for frame in 1..40 {
+        rt.frame(f64::from(frame) / 20.);
+    }
+    let elements = rt.elements();
+    let header = Some("working-diff-header-src/last.rs");
+    let header = elements.iter().find(|e| e.key.as_deref() == header);
+    let [_, y, _, h] = header.unwrap().rect;
+    assert!(y > 0. && y + h <= 800., "at {y}");
+    rt.update(|_, tx| tx.select_all_text(key));
+    rt.frame(5.);
+    let mac = cfg!(target_os = "macos");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('c'),
+        mods: rune::Mods {
+            cmd: mac,
+            ctrl: !mac,
+            ..Default::default()
+        },
+    });
+    rt.frame(5.1);
+    let copied = clipboard.text().unwrap().to_string();
+    assert_eq!(copied.lines().count(), 1002);
+    assert!(copied.ends_with("line 498\nline 499"));
 }

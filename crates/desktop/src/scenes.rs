@@ -2476,7 +2476,8 @@ pub(crate) fn working_diff_scene(s: &mut State) {
             ..binary.clone()
         },
         binary,
-    ]));
+    ]
+    .into()));
     s.open_working_diff("src/lib.rs");
 }
 
@@ -2588,7 +2589,8 @@ pub(crate) static SCENES: SceneTable = &[
                 deletions: 0.,
                 ..modified
             },
-        ]));
+        ]
+        .into()));
     }),
     ("working-diff", working_diff_scene),
     ("explorer-search", |s| {

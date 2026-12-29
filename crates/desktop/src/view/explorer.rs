@@ -784,7 +784,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             tr(lang, "表示する変更はありません")
         }
         Some(Ok(files)) => {
-            for file in files {
+            for file in files.iter() {
                 list.push_child(change_row(lang, file, discard, t, overlay));
             }
             let target =
