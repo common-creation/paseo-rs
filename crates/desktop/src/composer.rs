@@ -4088,12 +4088,54 @@ fn file_name(path: &Path) -> String {
 pub(crate) fn accepts_files(state: &State) -> bool {
     state
         .selected_composer_key()
-        .is_some_and(|key| !state.compose.creating.contains_key(&key))
+        .is_some_and(|key| accepts_files_for(state, &key))
 }
 
-/// Whether an unfocused pane's composer owner takes files now.
+/// Whether an unfocused pane's composer owner takes files now. As upstream's, it does not while
+/// one is uploading.
 pub(crate) fn accepts_files_for(state: &State, key: &ComposerDraftKey) -> bool {
+    let uploading = |attachment: &ComposerAttachment| {
+        matches!(
+            &attachment.kind,
+            AttachmentKind::File {
+                status: UploadStatus::Uploading(_),
+                ..
+            }
+        )
+    };
+    let attachments = state.compose.attachments.get(key);
     !state.compose.creating.contains_key(key)
+        && !attachments.is_some_and(|items| items.iter().any(uploading))
+}
+
+/// A file of a workspace on its way to a chat (upstream `WorkspaceFileDragPayload`).
+#[derive(Clone, Debug)]
+pub(crate) struct DraggedFile {
+    pub(crate) workspace: String,
+    /// The path its attachment has.
+    pub(crate) path: String,
+}
+
+impl DraggedFile {
+    /// Whether the composer takes it: a chat of its own workspace does, a form for a new
+    /// workspace does not.
+    pub(crate) fn fits(&self, state: &State, key: &ComposerDraftKey) -> bool {
+        let form = || {
+            let layout = state.workspace_tabs.get(&self.workspace);
+            let mut tabs = layout
+                .into_iter()
+                .flat_map(|layout| layout.panes())
+                .flat_map(|(pane, _)| &pane.slots);
+            tabs.any(|tab| {
+                matches!(tab, WorkspaceTabSlot::Other(WorkspaceTab::NewWorkspace { id })
+                    if ComposerDraftKey::draft_tab(&self.workspace, *id) == *key)
+            })
+        };
+        !key.is_remote()
+            && key.workspace_id == self.workspace
+            && accepts_files_for(state, key)
+            && !form()
+    }
 }
 
 /// Adds picked, dropped or pasted files to the selected composer.

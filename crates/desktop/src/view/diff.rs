@@ -683,7 +683,16 @@ fn diff_row(
             let view = view(state, of);
             let collapsed = view.is_some_and(|view| view.collapsed.contains(&file.path));
             let working = tab.map(|tab| (tab, collapsed));
-            let header = header(lang, rows.key(index), file, working, t);
+            let mut header = header(lang, rows.key(index), file, working, t);
+            if working.is_some()
+                && !file.is_deleted
+                && let Some(at) = state.diff_file(&file.path)
+            {
+                header = header.drag_payload(crate::composer::DraggedFile {
+                    workspace: state.selected_workspace.clone(),
+                    path: at.target().to_owned(),
+                });
+            }
             let scroll = scroll.filter(|_| !collapsed && !file.hunks.is_empty());
             header.children(scroll.map(|scroll| sideways_viewport(scroll, gutter, rows.layout())))
         }

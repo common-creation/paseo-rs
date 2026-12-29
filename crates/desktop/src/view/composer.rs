@@ -19,7 +19,7 @@ use super::tracks::PillPane;
 use crate::completion::{self, ClientCommand, Popup, Row, Source};
 use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
-    UploadStatus,
+    DraggedFile, UploadStatus,
 };
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
@@ -783,6 +783,36 @@ fn file_drop_zone_inner(
         .on_drop_hover(move |state: &mut State, over: bool, _tx: &mut Tx| {
             state.compose.drop_hover = over;
             state.compose.drop_hover_pane = over.then_some(drop_pane);
+        });
+    // Files of the workspace come from the Explorer and the diff.
+    let taker = move |state: &State, file: &DraggedFile| {
+        owner
+            .clone()
+            .or_else(|| state.selected_composer_key())
+            .filter(|key| file.fits(state, key))
+    };
+    let drop = taker.clone();
+    pane = pane
+        .accepts_payload(move |state: &State, payload| {
+            payload
+                .downcast_ref::<DraggedFile>()
+                .is_some_and(|file| taker(state, file).is_some())
+        })
+        .on_payload_hover(move |state: &mut State, hover, _| {
+            let over = hover.point().is_some();
+            state.compose.drop_hover = over;
+            state.compose.drop_hover_pane = over.then_some(drop_pane);
+        })
+        .on_payload_drop_as(move |state: &mut State, file: &DraggedFile, _, tx| {
+            state.compose.drop_hover = false;
+            state.compose.drop_hover_pane = None;
+            let Some(key) = drop(state, file) else {
+                return;
+            };
+            let whole = composer::WorkspaceFileSelection::WholeFile;
+            composer::attach_workspace_file(state, &key, &file.path, whole);
+            state.focus_composer_owner(&key);
+            tx.focus(state.composer_input_key(&key), false);
         });
     if state.compose.drop_hover && state.compose.drop_hover_pane == Some(drop_pane) {
         let key = super::pane_key(pane_id, "file-drop-backdrop");

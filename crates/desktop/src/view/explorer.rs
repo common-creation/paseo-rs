@@ -1092,7 +1092,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
         }
     }
     for item in rows {
-        list.push_child(tree_row(lang, item, m, t, kit, overlay));
+        list.push_child(tree_row(s, item, m, t, kit, overlay));
     }
     if s.explorer_can_edit() {
         list.push_child(el().w_full().grow(1.).min_h(24.).on_secondary_press(
@@ -1184,7 +1184,8 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
         .min_h(0.)
 }
 
-fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: bool) -> El {
+fn tree_row(s: &State, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: bool) -> El {
+    let lang = s.settings.lang();
     if item.error {
         let path = item.path;
         return col()
@@ -1309,6 +1310,12 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
                 .shrink()
                 .truncate(),
         );
+    }
+    if !dir {
+        line = line.drag_payload(crate::composer::DraggedFile {
+            workspace: s.selected_workspace.clone(),
+            path: path.clone(),
+        });
     }
     line.on_press_tx(move |s: &mut State, tx| {
         if dir {

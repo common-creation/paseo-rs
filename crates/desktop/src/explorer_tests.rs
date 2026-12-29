@@ -1618,6 +1618,91 @@ fn a_file_attaches_to_the_chat_beside_it() {
 }
 
 #[test]
+fn a_file_dragged_onto_a_chat_attaches_to_it() {
+    use crate::state::{PaneDirection, WorkspaceTab, open_workspace_tab};
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    crate::state::close_workspace_tab(&mut s, &WorkspaceTab::WorkingDiff);
+    open_workspace_tab(&mut s, WorkspaceTab::NewAgent { id: 7 });
+    let chat = s.selected_composer_key().unwrap();
+    let left = s.focused_pane_id();
+    assert!(s.split_pane(PaneDirection::Right));
+    s.open_working_diff("");
+    s.select_explorer_tab(ExplorerTab::Files);
+    let mut rt = rune::Runtime::new(s, crate::view, (1600., 900.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    let center = |rt: &rune::Runtime<State>, key: &str| {
+        let ([x, y, w, h], _) = rt.presented(key).unwrap();
+        (x + w / 2., y + h / 2.)
+    };
+    let onto = center(&rt, &crate::view::pane_key(left, "drop-target"));
+    let drag = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = center(rt, key);
+        rt.pointer_down(x, y);
+        rt.pointer_move(onto.0, onto.1);
+        rt.frame(0.1);
+        let over = rt.state.compose.drop_hover;
+        rt.pointer_up(onto.0, onto.1);
+        rt.frame(0.1);
+        assert!(!rt.state.compose.drop_hover);
+        over
+    };
+    let attached = |rt: &rune::Runtime<State>| {
+        let attached = rt.state.compose.attachments.get(&chat);
+        attached.map_or(0, Vec::len)
+    };
+    let row = |rt: &rune::Runtime<State>, kind: Kind| {
+        let rows = visible_rows(rt.state.explorer_model().unwrap());
+        let row = rows.into_iter().find(|row| row.kind == kind).unwrap();
+        format!("explorer-row-{}", row.path)
+    };
+    let folder = row(&rt, Kind::Directory);
+    assert!(!drag(&mut rt, &folder));
+    assert_eq!(attached(&rt), 0);
+    let file = row(&rt, Kind::File);
+    assert!(drag(&mut rt, &file));
+    assert_eq!(attached(&rt), 1);
+    assert_eq!(rt.state.selected_composer_key().as_ref(), Some(&chat));
+    let header = rt
+        .elements()
+        .iter()
+        .find(|e| e.label.as_deref() == Some("src/main.rs 変更"))
+        .and_then(|e| e.key.clone())
+        .unwrap();
+    assert!(drag(&mut rt, &header));
+    assert_eq!(attached(&rt), 2);
+    // Not into a chat of another workspace, nor into the form for a new one.
+    let file = crate::composer::DraggedFile {
+        workspace: "elsewhere".into(),
+        path: "a.rs".into(),
+    };
+    assert!(!file.fits(&rt.state, &chat));
+    open_workspace_tab(&mut rt.state, WorkspaceTab::NewWorkspace { id: 9 });
+    let file = crate::composer::DraggedFile {
+        workspace: rt.state.selected_workspace.clone(),
+        path: "a.rs".into(),
+    };
+    assert!(file.fits(&rt.state, &chat));
+    let form = rt.state.selected_composer_key().unwrap();
+    assert!(!file.fits(&rt.state, &form));
+    assert!(rt.state.split_pane(PaneDirection::Right));
+    assert!(!file.fits(&rt.state, &form));
+    // Nor while the chat uploads another.
+    let upload = crate::composer::ComposerAttachment {
+        id: 99,
+        name: "a.txt".into(),
+        size: 1,
+        mime_type: "text/plain".into(),
+        kind: crate::composer::AttachmentKind::File {
+            path: "/tmp/a.txt".into(),
+            status: crate::composer::UploadStatus::Uploading(1),
+        },
+    };
+    crate::composer::push_attachment(&mut rt.state, &chat, upload);
+    assert!(!file.fits(&rt.state, &chat));
+}
+
+#[test]
 fn revealing_a_file_scrolls_to_its_row() {
     let mut state = State::default();
     crate::scenes::explorer_files(&mut state);
