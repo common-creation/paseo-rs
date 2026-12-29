@@ -306,6 +306,7 @@ fn tab_changed(
             location: input.location.clone(),
             workspace_id: input.workspace_id.clone(),
             agent_id: input.agent_id.clone(),
+            instance: input.tab.instance.clone(),
             file: file.map(|file| (file.tab_id.clone(), file.path.clone())),
         };
         emit_event(&state.shared, PluginUiEvent::TabChanged { tab, change });

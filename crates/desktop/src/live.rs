@@ -1603,6 +1603,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.compose.toast = Some(composer::Toast::new(toast));
                 }
             }
+            BridgeEvent::PluginLayoutCall(call) => state.answer_plugin_layout(*call),
             BridgeEvent::PluginComposerCall(call) => {
                 if !state.plugin_on_display(&call.plugin_id) {
                     let error = "The plugin's host is not displayed.";
@@ -1624,6 +1625,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 agent_panel,
                 location,
+                launch,
             } => {
                 crate::state::open_requested_panel(
                     state,
@@ -1633,6 +1635,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     agent_id.as_deref(),
                     agent_panel,
                     &location,
+                    launch,
                 );
             }
             BridgeEvent::PluginPanelsUpdated { plugins } => {
@@ -1907,6 +1910,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::plugin_notifications::poll(state, tx);
     crate::notifications::poll(state, tx);
     changed |= crate::terminal::poll(state, seconds, tx);
+    state.publish_layouts();
     state.flush_layout();
     changed
 }

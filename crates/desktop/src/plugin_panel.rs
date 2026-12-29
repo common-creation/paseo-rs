@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use paseo_plugin_compiler::SemverRequirement;
 use paseo_plugin_ui::{
     ClientPluginBundle, ComposerPillContribution, ComposerSurface, HostCallError, HostCompletion,
-    NeutralNode, NeutralUiTree, PanelRenderInput, PluginClientHost, PluginComposerRequest,
-    PluginEntities, PluginFileRequest, PluginFileTarget, PluginHostSummary, PluginPanelTab,
-    PluginSessionRequest, PluginTabChange, PluginUiEvent, PluginUiRuntime, RpcEventSink,
-    RpcInvocation, RpcOutput, RpcSubscriptionEvent,
+    LayoutCommand, LayoutError, LayoutState, LayoutTabLocation, NeutralNode, NeutralUiTree,
+    PanelRenderInput, PluginClientHost, PluginComposerRequest, PluginEntities, PluginFileRequest,
+    PluginFileTarget, PluginHostSummary, PluginPanelTab, PluginSessionRequest, PluginTabChange,
+    PluginUiEvent, PluginUiRuntime, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
 };
 use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
@@ -31,11 +31,12 @@ use crate::plugin_composers::PluginComposerCall;
 use crate::plugin_shortcuts::PluginShortcuts;
 use crate::plugin_sidebar_view::{self, SidebarViewEvent, SidebarViewMount};
 use crate::preferences::PreferenceStore;
+use crate::state::plugin_layout::{LayoutMirror, PluginLayoutCall};
 use crate::state::{
     OpenPluginPanels, PluginActionKind, PluginActionOutcome, PluginConsoleEntry,
-    PluginInstallation, PluginPanelTarget, PluginRowInput, PluginRowKey, PluginRowSnapshot,
-    PluginRows, PluginRuntimeDetails, PluginRuntimeSnapshot, PluginScreenRoute, PluginStatus,
-    PluginWorkspacePanelSnapshot,
+    PluginInstallation, PluginPanelTabs, PluginPanelTarget, PluginRowInput, PluginRowKey,
+    PluginRowSnapshot, PluginRows, PluginRuntimeDetails, PluginRuntimeSnapshot, PluginScreenRoute,
+    PluginStatus, PluginWorkspacePanelSnapshot,
 };
 
 use crate::bridge::{
@@ -176,6 +177,7 @@ pub(crate) enum PluginPanelCommand {
     /// list them.
     TerminalsChanged(String, Result<Vec<String>, String>),
     CompactChanged(bool),
+    LayoutsChanged,
     NavigationChanged {
         current_screen: Option<PluginScreenRoute>,
         sidebar_visible: bool,
@@ -189,6 +191,7 @@ pub(crate) enum PluginPanelCommand {
         workspace_id: String,
         workspace_name: String,
         open_panels: OpenPluginPanels,
+        panel_tabs: PluginPanelTabs,
     },
     DispatchUiEvent {
         plugin_id: String,
@@ -377,17 +380,28 @@ struct ActivePanelInstance {
 /// Where the plugin settings file keeps the `tab.state` of a plugin's panel.
 fn tab_state_key(server: &str, plugin: &str, tab: &PluginPanelTab) -> String {
     let file = tab.file.as_ref().map(|(_, path)| path);
-    serde_json::json!([
+    // A panel with an identity is the same one for any agent.
+    let agent = tab.agent_id.as_ref();
+    let agent = agent.filter(|_| tab.instance.key.is_none());
+    // A tab takes its state along to the Explorer and back.
+    let location = match &*tab.location {
+        "explorer" => "workspace",
+        location => location,
+    };
+    let mut key = serde_json::json!([
         "tab",
         server,
         plugin,
         tab.panel_id,
-        tab.location,
+        location,
         tab.workspace_id,
-        tab.agent_id,
+        agent,
         file
-    ])
-    .to_string()
+    ]);
+    if let (false, Some(parts)) = (tab.instance.is_default(), key.as_array_mut()) {
+        parts.push(serde_json::json!(tab.instance));
+    }
+    key.to_string()
 }
 
 /// The [`tab_state_key`]s of every panel that kept a state for one file's tab.
@@ -651,6 +665,7 @@ struct SupervisorState {
     sidebar_view: SidebarViewMount,
     workspace_input: Option<PanelRenderInput>,
     open_panels: OpenPluginPanels,
+    panel_tabs: PluginPanelTabs,
     composer: ComposerMount,
     file_panels: FilePanelMounts,
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
@@ -701,6 +716,7 @@ impl SupervisorState {
             sidebar_view: SidebarViewMount::default(),
             workspace_input: None,
             open_panels: BTreeSet::new(),
+            panel_tabs: BTreeMap::new(),
             composer: ComposerMount::default(),
             file_panels: FilePanelMounts::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
@@ -890,6 +906,16 @@ impl SupervisorState {
                     self.emit_snapshot();
                 }
             }
+            PluginPanelCommand::LayoutsChanged => {
+                for entry in self.entries.values() {
+                    let reads = entry.host.as_ref();
+                    if reads.is_some_and(|host| host.reads_layouts())
+                        && let Some(runtime) = &entry.runtime
+                    {
+                        let _ = runtime.layouts_changed();
+                    }
+                }
+            }
             PluginPanelCommand::NavigationChanged {
                 current_screen,
                 sidebar_visible,
@@ -921,31 +947,22 @@ impl SupervisorState {
                 workspace_id,
                 workspace_name,
                 open_panels,
+                panel_tabs,
             } => {
                 let mut input = PanelRenderInput::new(workspace_id, workspace_name);
                 input.host_id.clone_from(&self.server_id);
                 input.host_label = host_label;
                 input.theme = theme.panel_theme();
-                if self.workspace_input.as_ref() != Some(&input) || self.open_panels != open_panels
+                if self.workspace_input.as_ref() != Some(&input)
+                    || self.open_panels != open_panels
+                    || self.panel_tabs != panel_tabs
                 {
+                    self.panel_tabs = panel_tabs;
                     // Badges know their own workspace; only the theme and host label reach them.
                     let restyled = self.workspace_input.as_ref().is_none_or(|old| {
                         old.theme != input.theme || old.host_label != input.host_label
                     });
-                    let previous = std::mem::replace(&mut self.open_panels, open_panels);
-                    if let Some(old) = &self.workspace_input
-                        && old.workspace_id == input.workspace_id
-                    {
-                        let closed = previous.difference(&self.open_panels);
-                        for (plugin, target, location) in closed {
-                            // The Explorer hides panels it keeps, and says when it closes one.
-                            if location == "workspace" {
-                                let tab = panel_tab(target, location, &old.workspace_id);
-                                let key = tab_state_key(&self.server_id, plugin, &tab);
-                                lock(&self.settings).forget(&key);
-                            }
-                        }
-                    }
+                    self.open_panels = open_panels;
                     self.workspace_input = Some(input);
                     self.render_all_panels(RenderScope::All);
                     if restyled {
@@ -1883,6 +1900,7 @@ impl SupervisorState {
                 locations: vec!["settings".into()],
                 context: "settings".into(),
                 min_width: None,
+                launch: None,
             }
         }));
         // Workspace registrations also supply the parameterless launchers. Agent
@@ -1890,17 +1908,17 @@ impl SupervisorState {
         let mut targets = BTreeMap::new();
         for contribution in &contributions {
             for location in &contribution.locations {
-                if contribution.context == "agent" {
-                    for (plugin, target, requested_location) in &self.open_panels {
-                        if plugin == plugin_id
-                            && target.panel_id == contribution.id
-                            && target.agent_id.is_some()
-                            && requested_location == location
-                        {
-                            targets.insert((target.clone(), location.clone()), contribution);
-                        }
+                let of_agent = contribution.context == "agent";
+                for (plugin, target, requested_location) in &self.open_panels {
+                    if plugin == plugin_id
+                        && target.panel_id == contribution.id
+                        && target.agent_id.is_some() == of_agent
+                        && requested_location == location
+                    {
+                        targets.insert((target.clone(), location.clone()), contribution);
                     }
-                } else {
+                }
+                if !of_agent {
                     targets.insert(
                         (contribution.id.as_str().into(), location.clone()),
                         contribution,
@@ -2010,6 +2028,8 @@ impl SupervisorState {
                         locations: contribution.locations.clone(),
                         panel_id: target.panel_id.clone(),
                         agent_id: target.agent_id.clone(),
+                        instance: target.instance.clone(),
+                        launch: contribution.launch.clone(),
                         workspace_id: input.workspace_id.clone(),
                         title: contribution.title.clone(),
                         modified: false,
@@ -2025,6 +2045,7 @@ impl SupervisorState {
             panel.title.clone_from(title.unwrap_or(&contribution.title));
             panel.modified = active.is_some_and(|active| active.modified);
             panel.min_width = contribution.min_width;
+            panel.launch.clone_from(&contribution.launch);
             panel.icon.clone_from(&contribution.icon);
             panel.workspace_id.clone_from(&input.workspace_id);
             if !entry.active_panel_instances.contains_key(&key) {
@@ -2063,6 +2084,8 @@ impl SupervisorState {
                     let tab = panel_tab(target, location, &input.workspace_id);
                     let key = tab_state_key(&self.server_id, plugin_id, &tab);
                     input.tab_state = lock(&self.settings).get(&key).cloned();
+                    let tab = (plugin_id.to_owned(), target.clone());
+                    input.tab = self.panel_tabs.get(&tab).cloned().unwrap_or_default();
                     runtime.render_workspace_panel(&target.panel_id, input.clone())
                 }
             };
@@ -2319,6 +2342,7 @@ impl SupervisorState {
         let target = PluginPanelTarget {
             panel_id: tab.panel_id,
             agent_id: tab.agent_id,
+            instance: tab.instance,
         };
         let key = (target, tab.location);
         let Some(entry) = self.entries.get_mut(plugin_id) else {
@@ -2478,6 +2502,7 @@ impl SupervisorState {
                         panel_id,
                         workspace_id,
                         agent_id,
+                        launch,
                         location,
                     } => {
                         let Some(runtime) = self
@@ -2514,6 +2539,7 @@ impl SupervisorState {
                                 agent_id,
                                 agent_panel: panel.context == "agent",
                                 location: resolved.to_owned(),
+                                launch,
                             },
                         );
                     }
@@ -2889,6 +2915,7 @@ fn surface(id: &str, title: String, location: &str) -> paseo_plugin_ui::Workspac
         locations: vec![location.into()],
         context: location.into(),
         min_width: None,
+        launch: None,
     }
 }
 
@@ -2902,6 +2929,7 @@ pub(crate) fn panel_tab(
         location: location.to_owned(),
         workspace_id: workspace_id.to_owned(),
         agent_id: target.agent_id.clone(),
+        instance: target.instance.clone(),
         file: None,
     }
 }
@@ -3010,6 +3038,8 @@ struct DesktopPluginHost {
     timelines: tokio_mpsc::UnboundedSender<PluginTimelineCommand>,
     /// The UI, which owns the composers.
     ui: Option<(Sender<BridgeEvent>, BridgeWaker)>,
+    /// The workspace layouts the plugin read.
+    layouts: Arc<LayoutMirror>,
     lang: Lang,
     /// The directory the plugin starts with.
     entities: Arc<PluginEntities>,
@@ -3033,6 +3063,7 @@ impl DesktopPluginHost {
             subscriptions: Mutex::default(),
             timelines: tokio_mpsc::unbounded_channel().0,
             ui: None,
+            layouts: Arc::default(),
             lang: Lang::En,
             entities: Arc::default(),
         }
@@ -3047,6 +3078,33 @@ impl DesktopPluginHost {
         if let Err(tokio_mpsc::error::SendError(command)) = self.timelines.send(command) {
             command.refuse("the daemon is unavailable");
         }
+    }
+
+    fn reads_layouts(&self) -> bool {
+        !self.layouts.is_empty()
+    }
+
+    /// Asks the UI, which answers with its next frame.
+    fn ask_layout(
+        &self,
+        workspace_id: &str,
+        command: Option<LayoutCommand>,
+    ) -> Result<Option<LayoutTabLocation>, LayoutError> {
+        const WAIT: Duration = Duration::from_secs(2);
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let call = BridgeEvent::PluginLayoutCall(Box::new(PluginLayoutCall {
+            plugin_id: self.plugin_id.clone(),
+            workspace: workspace_id.to_owned(),
+            command,
+            mirror: self.layouts.clone(),
+            reply,
+        }));
+        let ui = self.ui.as_ref();
+        if !ui.is_some_and(|(events, waker)| emit(events, waker, call)) {
+            return Err(LayoutError::Unavailable);
+        }
+        let answer = answer.recv_timeout(WAIT);
+        answer.unwrap_or(Err(LayoutError::Unavailable))
     }
 
     fn settings_key(&self, id: &str) -> String {
@@ -3217,6 +3275,22 @@ impl PluginClientHost for DesktopPluginHost {
             completion,
         };
         self.send_to(None, PluginTimelineCommand::File(command));
+    }
+
+    fn workspace_layout(&self, workspace_id: &str) -> Option<Arc<LayoutState>> {
+        if let Some(read) = self.layouts.get(workspace_id) {
+            return read;
+        }
+        let _ = self.ask_layout(workspace_id, None);
+        self.layouts.get(workspace_id).flatten()
+    }
+
+    fn arrange_workspace(
+        &self,
+        workspace_id: &str,
+        command: LayoutCommand,
+    ) -> Result<Option<LayoutTabLocation>, LayoutError> {
+        self.ask_layout(workspace_id, Some(command))
     }
 
     fn composer_request(
@@ -4598,6 +4672,7 @@ mod tests {
             host_label: "Local".into(),
             workspace_id: workspace.into(),
             workspace_name: "Workspace".into(),
+            panel_tabs: Default::default(),
             open_panels: open
                 .then(|| (ID.into(), "notes".into(), "workspace".into()))
                 .into_iter()
@@ -4619,6 +4694,11 @@ mod tests {
         assert_eq!(label(&state, &notes).as_deref(), Some("kept"));
         assert_eq!(tab(&state), ("Notes".into(), false, Some(480)));
         state.process_command(show("ws", false));
+        state.process_command(PluginPanelCommand::PanelTabClosed {
+            plugin_id: ID.into(),
+            // It is the same tab in the Explorer.
+            tab: panel_tab(&notes.0, "explorer", "ws"),
+        });
         state.process_command(show("ws", true));
         assert_eq!(label(&state, &notes).as_deref(), Some("undefined"));
 
@@ -4787,6 +4867,7 @@ mod tests {
             host_label: "Local".into(),
             workspace_id: "ws".into(),
             workspace_name: "Workspace".into(),
+            panel_tabs: Default::default(),
             open_panels: ["broken", "other"]
                 .map(|id| (ID.to_owned(), id.into(), "workspace".to_owned()))
                 .into(),
@@ -4825,6 +4906,81 @@ mod tests {
         assert!(panels[&key("broken")].render_failed);
         assert_eq!(panels[&key("broken")].tree.as_ref(), Some(&tree));
         state.shutdown_all_runtimes();
+    }
+
+    #[test]
+    fn a_plugin_arranges_the_workspace_of_the_window() {
+        let source = r#"
+            const params = { safeParse: (value) => typeof value.pr === "string"
+                ? { success: true, data: value } : { success: false } };
+            export default function contribute(client) {
+                const remove = client.addWorkspacePanel({
+                    id: "review", title: "Review", params, identity: ({ pr }) => pr,
+                    Component: () => null,
+                });
+                const layout = client.workspaceLayout("ws-paseo");
+                const before = layout.get().tabs.length;
+                layout.subscribe(() => {
+                    const tab = layout.get().tabs.find((tab) => tab.panelId.endsWith("/review"));
+                    if (tab && layout.get().tabs.length === before + 1)
+                        layout.open({ panelId: "paseo/file", params: { path: tab.params.pr } });
+                });
+                layout.open({ panelId: "review", params: { pr: "7" } }, { intent: "background" });
+                return remove;
+            }"#;
+        let mut window = crate::state::State::default();
+        crate::scenes::live_plugin_panel_scene(&mut window);
+        window.set_plugin_approval(ID, true);
+        let (events, received) = channel();
+        let (sent, commands) = channel();
+        window.bridge_commands = Some(sent);
+        let (tell, told) = channel::<PluginPanelCommand>();
+        let supervisor = std::thread::spawn(move || {
+            let (control, _requests) = tokio_mpsc::channel(8);
+            let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+            state.approved_plugins.insert(ID.into());
+            state.replace_plugins(vec![plugin()]);
+            let mut catalog = catalog_entry("layout");
+            let mut bundle: Value =
+                serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+            bundle["graph"]["modules"]["client.js"]["source"] = Value::from(source);
+            catalog.client_bundle_hash =
+                Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+            catalog.client_bundle = Some(bundle.to_string());
+            state.catalog_loaded(vec![catalog]);
+            assert_eq!(state.entries[ID].error, None);
+            for command in told {
+                state.process_command(command);
+            }
+            state.shutdown_all_runtimes();
+        });
+        let file = |window: &crate::state::State| {
+            let tab = crate::state::WorkspaceTab::File { path: "7".into() };
+            window.active_tab == crate::state::ActiveTab::Other(tab)
+        };
+        let started = Instant::now();
+        while !file(&window) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            if let Ok(BridgeEvent::PluginLayoutCall(call)) =
+                received.recv_timeout(Duration::from_millis(10))
+            {
+                window.answer_plugin_layout(*call);
+            }
+            window.publish_layouts();
+            for command in commands.try_iter() {
+                if command == crate::bridge::BridgeCommand::PluginLayoutsChanged {
+                    tell.send(PluginPanelCommand::LayoutsChanged).unwrap();
+                }
+            }
+        }
+        let open = window.selected_workspace_tabs().iter().any(|slot| {
+            matches!(slot, crate::state::WorkspaceTabSlot::Other(
+                crate::state::WorkspaceTab::PluginPanel { plugin_id, instance, .. },
+            ) if plugin_id == ID && instance.key.as_deref() == Some("7"))
+        });
+        assert!(open);
+        drop(tell);
+        supervisor.join().unwrap();
     }
 
     #[test]
@@ -4875,6 +5031,7 @@ mod tests {
                 PluginPanelTarget {
                     panel_id: "details".into(),
                     agent_id: Some(agent.into()),
+                    instance: Default::default(),
                 },
                 "workspace".to_owned(),
             )
@@ -4884,6 +5041,7 @@ mod tests {
             host_label: "Local".into(),
             workspace_id: "ws".into(),
             workspace_name: "Workspace".into(),
+            panel_tabs: Default::default(),
             open_panels: ids
                 .iter()
                 .map(|id| {

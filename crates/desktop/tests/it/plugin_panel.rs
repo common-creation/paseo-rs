@@ -214,6 +214,7 @@ async fn start_counter_bridge(
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            panel_tabs: Default::default(),
             theme: Default::default(),
             host_label: "Fixture host".into(),
             open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),
@@ -310,6 +311,7 @@ async fn palette_selection_opens_counter_tab() {
             agent_id: None,
             plugin_id: "local-example".into(),
             panel_id: "counter".into(),
+            instance: Default::default(),
         })
     );
     shutdown_bridge(&bridge);

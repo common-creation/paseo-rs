@@ -872,7 +872,7 @@ impl State {
         self.open_file_tab_inner(path, lines, false);
     }
 
-    /// Reads the file of a tab that was put in a workspace that is not shown.
+    /// Reads the file of a tab that was put in a workspace without showing it.
     pub(crate) fn place_file_tab(
         &mut self,
         workspace: &str,
@@ -881,10 +881,13 @@ impl State {
     ) {
         self.ensure_file_tabs();
         let key = (workspace.to_owned(), path.to_owned());
-        if let (Some(file), Some((start, end))) = (self.files.get_mut(&key), lines) {
+        if let Some(file) = self.files.get_mut(&key) {
             file.opened_lines = lines;
-            file.panel.opened(true);
-            file.select_line(start, end);
+            file.panel.opened(lines.is_some());
+            match lines {
+                Some((start, end)) => file.select_line(start, end),
+                None => file.scroll_target = None,
+            }
         }
     }
 
@@ -1310,9 +1313,8 @@ impl State {
     /// The editor key of the workspace's focused pane, matching the view's keying.
     pub(crate) fn file_editor_key(&self) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
-            (layout.is_split()
-                && !(self.explorer_open && self.explorer_sheet().is_some()))
-            .then_some(layout.focused_pane_id)
+            (layout.is_split() && !(self.explorer_open && self.explorer_sheet().is_some()))
+                .then_some(layout.focused_pane_id)
         });
         // The input field is keyed `input` inside the code beside the line numbers.
         crate::view::pane_key(pane_id, "file-editor/file-code/input")

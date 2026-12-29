@@ -24,6 +24,8 @@ fn panel(location: &str, tree: Option<NeutralUiTree>) -> PluginWorkspacePanelSna
         plugin_id: ID.into(),
         panel_id: "form".into(),
         agent_id: None,
+        instance: Default::default(),
+        launch: Some(Default::default()),
         workspace_id: String::new(),
         title: "Form".into(),
         modified: false,
@@ -302,6 +304,7 @@ fn a_closed_tab_takes_what_was_typed_into_it_along() {
         plugin_id: ID.into(),
         panel_id: "form".into(),
         agent_id: None,
+        instance: Default::default(),
     };
     app.rt.update(|state, _| {
         state.workspaces = State::default().workspaces;
@@ -417,11 +420,16 @@ fn the_tab_of_a_blocked_plugin_offers_to_allow_it() {
         crate::state::open_plugin_panel_tab(state, ID, "form");
     });
     rt.frame(0.);
-    assert_eq!(rt.state.plugin_panel_title(ID, "form", None), "Notes");
+    assert_eq!(
+        rt.state
+            .plugin_panel_title(ID, "form", None, &Default::default()),
+        "Notes"
+    );
     rt.update(|state, _| state.set_plugin_approval(ID, false));
     rt.frame(0.);
     assert_eq!(
-        rt.state.plugin_panel_title(ID, "form", None),
+        rt.state
+            .plugin_panel_title(ID, "form", None, &Default::default()),
         "このデバイスでブロックされています"
     );
     rt.click("live-plugin-panels-empty-allow");
@@ -444,6 +452,7 @@ fn a_broken_panel_is_retried_alone() {
             plugin_id: ID.into(),
             panel_id: "form".into(),
             agent_id: None,
+            instance: Default::default(),
             location: "screen".into(),
         }));
 }

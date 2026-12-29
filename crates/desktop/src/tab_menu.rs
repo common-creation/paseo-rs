@@ -209,6 +209,14 @@ fn close_warning(s: &State, tabs: &[Slot], together: Option<&'static str>) -> Op
     close_warning_with(s, tabs, &[], together)
 }
 
+/// Whether closing a draft's tab loses something.
+fn unsaved_draft(s: &State, key: &ComposerDraftKey) -> bool {
+    let fork = s.compose.drafts.get(key);
+    let fork = fork.and_then(|draft| draft.fork.as_ref());
+    !s.compose.creating.contains_key(key)
+        && (!s.composer_is_empty(key) || fork.is_some_and(|fork| fork.history.is_some()))
+}
+
 /// The same with `views` of the Explorer closing too.
 fn close_warning_with(
     s: &State,
@@ -237,14 +245,7 @@ fn close_warning_with(
             else {
                 return false;
             };
-            let key = ComposerDraftKey::draft_tab(&s.selected_workspace, *id);
-            !s.compose.creating.contains_key(&key)
-                && (!s.composer_is_empty(&key)
-                    || s.compose
-                        .drafts
-                        .get(&key)
-                        .and_then(|draft| draft.fork.as_ref())
-                        .is_some_and(|fork| fork.history.is_some()))
+            unsaved_draft(s, &ComposerDraftKey::draft_tab(&s.selected_workspace, *id))
         })
         .count();
     let agents = tabs.iter().filter_map(|tab| archive_id(s, tab)).count();
@@ -607,6 +608,138 @@ pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: boo
         }
     }
     s.sync_composer_owner();
+}
+
+/// Whether a tab of a workspace that is not shown can close without a question, which would come
+/// up over another workspace.
+fn closes_unasked(s: &State, workspace: &str, tab: &ExplorerTab) -> bool {
+    match tab.slot() {
+        Some(Slot::Other(WorkspaceTab::File { path })) => {
+            let file = s.files.get(&(workspace.to_owned(), path));
+            !file.is_some_and(|file| file.unsaved())
+        }
+        Some(Slot::Other(WorkspaceTab::NewAgent { id })) => {
+            !unsaved_draft(s, &ComposerDraftKey::draft_tab(workspace, id))
+        }
+        // Its process would stop.
+        Some(Slot::Other(WorkspaceTab::Terminal { .. })) => false,
+        Some(Slot::Agent(id) | Slot::PendingAgent(id)) => {
+            let mut agents = s.workspaces.iter().flat_map(|ws| &ws.agents);
+            !agents.any(|a| a.id == id && a.parent_agent_id.is_none() && a.turn_running())
+        }
+        _ => true,
+    }
+}
+
+/// Closes a tab of a workspace that is not shown, unless there is something to ask about.
+pub(crate) fn close_hidden(s: &mut State, workspace: &str, pane: u64, tab: &ExplorerTab) {
+    if !closes_unasked(s, workspace, tab) {
+        return;
+    }
+    if let Some(slot) = tab.slot()
+        && let Some(id) = slot.agent_id()
+    {
+        let mut agents = s.workspaces.iter().flat_map(|ws| &ws.agents);
+        if agents.any(|agent| agent.id == id && agent.parent_agent_id.is_some()) {
+            s.closed_child_tabs.insert(id.to_owned());
+        } else {
+            if !send(s, BridgeCommand::ArchiveAgents(vec![id.to_owned()])) {
+                return;
+            }
+            let slots = s.workspace_tabs.get(workspace);
+            let slots = slots.and_then(|layout| layout.pane(pane));
+            let index = slots.and_then(|pane| pane.slots.iter().position(|open| *open == slot));
+            let place = (workspace.to_owned(), pane, index.unwrap_or_default());
+            s.pending_archives.insert(id.to_owned(), place);
+        }
+        s.reconcile_workspace_tabs();
+        if !s.live_mode {
+            s.finish_tab_archive(id, None);
+        }
+        return;
+    }
+    let mut parents = s.tab_parents.iter();
+    let parent = parents
+        .find(|(ws, child, _)| ws == workspace && ExplorerTab::of(child) == *tab)
+        .map(|(_, _, parent)| parent.clone());
+    if pane == EXPLORER_PANE {
+        let selected = s.explorer_selected(workspace);
+        let parent = parent.as_ref().map(ExplorerTab::of);
+        let strip = s.explorer_strip_of(workspace);
+        let index = strip.tabs.iter().position(|open| open == tab);
+        strip.tabs.retain(|open| open != tab);
+        strip.history.retain(|shown| shown != tab);
+        let parent = parent.filter(|parent| strip.tabs.contains(parent));
+        let next = parent.or_else(|| {
+            let left = index?.checked_sub(1);
+            let near = strip.tabs.get(index?);
+            near.or_else(|| strip.tabs.get(left?)).cloned()
+        });
+        if selected.as_ref() == Some(tab) {
+            strip.selected = None;
+            if let Some(next) = next {
+                s.show_in_explorer(workspace, next);
+            }
+        }
+    }
+    if let Some(slot) = tab.slot()
+        && let Some(layout) = s.workspace_tabs.get_mut(workspace)
+        && let Some(open) = layout.pane_mut(pane)
+        && let Some(index) = open.slots.iter().position(|open| *open == slot)
+    {
+        let selected = open.selected.as_ref() == Some(&slot);
+        open.detach(index);
+        if selected && pane != EXPLORER_PANE {
+            let left = index.checked_sub(1).and_then(|left| open.slots.get(left));
+            let near = open.slots.get(index).or(left);
+            let parent = parent.filter(|parent| open.slots.contains(parent));
+            open.selected = parent.or_else(|| near.cloned());
+        }
+        if open.slots.is_empty() && pane != EXPLORER_PANE && layout.remove_pane(pane).is_some() {
+            s.forget_pane_toolbar_density(workspace, pane);
+        }
+        s.tab_parents
+            .retain(|(ws, tab, parent)| ws != workspace || !(*tab == slot || *parent == slot));
+    }
+    match tab.slot() {
+        Some(Slot::Other(WorkspaceTab::File { path })) => {
+            if let Some(file) = s.files.remove(&(workspace.to_owned(), path)) {
+                file.close(s.bridge_commands.as_ref());
+            }
+        }
+        Some(Slot::Other(WorkspaceTab::Browser { browser_id })) => s.remove_browser(&browser_id),
+        Some(Slot::Other(WorkspaceTab::ArchivedAgent { agent_id })) => {
+            s.history_controls.archived_reads.remove(&agent_id);
+            s.history_controls.archived_tabs.remove(&agent_id);
+        }
+        Some(Slot::Other(WorkspaceTab::NewAgent { id })) => {
+            let key = ComposerDraftKey::draft_tab(workspace, id);
+            if !s.compose.creating.contains_key(&key) {
+                s.compose.forget_draft(&key);
+            }
+        }
+        _ => {}
+    }
+    let location = match pane {
+        EXPLORER_PANE => "explorer",
+        _ => "workspace",
+    };
+    s.panel_closed(workspace, tab, location);
+    s.mark_layout_dirty();
+}
+
+/// Closes a pane of a workspace that is not shown with its tabs, or none of them. The question
+/// that this comes with otherwise is left out only when no agent is archived.
+pub(crate) fn close_hidden_pane(s: &mut State, workspace: &str, pane: u64, tabs: &[ExplorerTab]) {
+    let agent = |tab: &ExplorerTab| tab.slot().is_some_and(|slot| slot.agent_id().is_some());
+    if tabs
+        .iter()
+        .all(|tab| !agent(tab) && closes_unasked(s, workspace, tab))
+    {
+        for tab in tabs {
+            close_hidden(s, workspace, pane, tab);
+        }
+    }
 }
 
 /// Starts the agent again, for new skills, MCP servers and logins (upstream `useReloadAgent`).

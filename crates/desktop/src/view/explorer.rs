@@ -94,12 +94,20 @@ fn tab_key(tab: &ExplorerTab) -> String {
             plugin_id,
             panel_id,
             agent_id: None,
-        } => format!("explorer-tab-{plugin_id}-{panel_id}"),
+            instance,
+        } => {
+            let instance = crate::state::instance_key(instance);
+            format!("explorer-tab-{plugin_id}-{panel_id}{instance}")
+        }
         ExplorerTab::Plugin {
             plugin_id,
             panel_id,
             agent_id: Some(agent),
-        } => format!("explorer-tab-{plugin_id}:{panel_id}:agent:{agent}"),
+            instance,
+        } => {
+            let instance = crate::state::instance_key(instance);
+            format!("explorer-tab-{plugin_id}:{panel_id}:agent:{agent}{instance}")
+        }
     }
 }
 
@@ -129,8 +137,15 @@ fn tab_face<'a>(s: &'a State, tab: &ExplorerTab, t: &Theme) -> (String, TabGlyph
             plugin_id,
             panel_id,
             agent_id,
+            instance,
         } => {
-            let panel = s.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer");
+            let agent = agent_id.as_deref();
+            let panel = s
+                .plugin_panel(plugin_id, panel_id, agent, instance, "explorer")
+                .or_else(|| {
+                    let registered = s.registered_panel(plugin_id, panel_id);
+                    registered.filter(|_| agent.is_none())
+                });
             (
                 panel.map_or_else(|| panel_id.clone(), |panel| panel.tab_title()),
                 TabGlyph::Plugin(s, panel.and_then(|panel| panel.icon.as_ref())),
@@ -472,9 +487,11 @@ pub(super) fn panel(
         plugin_id,
         panel_id,
         agent_id,
+        instance,
     } = &current
     {
-        let panel = s.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer");
+        let agent = agent_id.as_deref();
+        let panel = s.plugin_panel(plugin_id, panel_id, agent, instance, "explorer");
         body = body.scroll(ScrollSpec::default());
         if let Some(p) = panel
             && agent_id
@@ -499,7 +516,7 @@ pub(super) fn panel(
                 let root = agent_id.as_ref().map_or_else(
                     || "explorer-root".to_owned(),
                     |id| format!("explorer-root-agent-{id}"),
-                );
+                ) + &crate::state::instance_key(instance);
                 body.push_child(crate::plugin_view::render_panel_tree(
                     s,
                     tree,
@@ -546,8 +563,15 @@ pub(super) fn docked_width(s: &State, available: f32) -> f32 {
             plugin_id,
             panel_id,
             agent_id,
+            instance,
         } => s
-            .plugin_panel(&plugin_id, &panel_id, agent_id.as_deref(), "explorer")
+            .plugin_panel(
+                &plugin_id,
+                &panel_id,
+                agent_id.as_deref(),
+                &instance,
+                "explorer",
+            )
             .and_then(|panel| panel.min_width),
         _ => None,
     };

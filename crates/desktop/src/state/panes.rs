@@ -242,12 +242,13 @@ impl SplitNode {
         }
     }
 
-    /// Puts an empty pane next to `target`, `before` or after it.
+    /// Puts an empty pane next to `target`, `before` or after it. It takes `share` of its place.
     fn split(
         &mut self,
         target: u64,
         axis: SplitDirection,
         before: bool,
+        share: f64,
         new_id: u64,
         depth: usize,
     ) -> bool {
@@ -268,7 +269,11 @@ impl SplitNode {
                     } else {
                         vec![Self::Pane(old), new_pane()]
                     },
-                    sizes: vec![0.5, 0.5],
+                    sizes: if before {
+                        vec![share, 1.0 - share]
+                    } else {
+                        vec![1.0 - share, share]
+                    },
                 };
                 true
             }
@@ -281,15 +286,17 @@ impl SplitNode {
                 if *direction == axis
                     && let Some(i) = children.iter().position(|c| c.id() == target)
                 {
-                    children.insert(if before { i } else { i + 1 }, new_pane());
-                    sizes[i] /= 2.0;
-                    sizes.insert(i + 1, sizes[i]);
+                    let at = if before { i } else { i + 1 };
+                    children.insert(at, new_pane());
+                    let new = sizes[i] * share;
+                    sizes[i] -= new;
+                    sizes.insert(at, new);
                     normalize(sizes);
                     return true;
                 }
                 children
                     .iter_mut()
-                    .any(|c| c.split(target, axis, before, new_id, depth + 1))
+                    .any(|c| c.split(target, axis, before, share, new_id, depth + 1))
             }
             _ => false,
         }
@@ -404,7 +411,7 @@ impl WorkspaceLayout {
         self.pane_mut(self.focused_pane_id).expect("focused leaf")
     }
 
-    pub(super) fn remove_pane(&mut self, id: u64) -> Option<Pane> {
+    pub(crate) fn remove_pane(&mut self, id: u64) -> Option<Pane> {
         if id == EXPLORER_PANE {
             self.focused_pane_id = self.main_pane_id();
             return Some(std::mem::replace(&mut self.explorer, Pane::explorer()));
@@ -643,7 +650,7 @@ impl State {
         if max > u64::MAX - 2
             || !layout
                 .root
-                .split(layout.focused_pane_id, axis, false, max + 1, 1)
+                .split(layout.focused_pane_id, axis, false, 0.5, max + 1, 1)
         {
             return false;
         }
@@ -670,8 +677,11 @@ impl State {
     /// The pane at the workspace's right edge where supporting views open, made when there is
     /// none (upstream `ensureSidePane`). A new one is empty: the caller gives it a tab.
     pub(super) fn ensure_side_pane(&mut self) -> Option<u64> {
-        let workspace = self.selected_workspace.clone();
-        let layout = self.workspace_tabs.entry(workspace.clone()).or_default();
+        self.ensure_side_pane_of(&self.selected_workspace.clone())
+    }
+
+    pub(super) fn ensure_side_pane_of(&mut self, workspace: &str) -> Option<u64> {
+        let layout = self.workspace_tabs.entry(workspace.to_owned()).or_default();
         if let Some(id) = layout.side_pane_id {
             return Some(id);
         }
@@ -679,9 +689,11 @@ impl State {
         if max > u64::MAX - 2 || layout.root.depth() >= MAX_DEPTH {
             return None;
         }
-        self.keep_implicit_composer();
-        self.forget_pane_toolbar_density(&workspace, max + 1);
-        let layout = self.workspace_tabs.get_mut(&workspace)?;
+        if workspace == self.selected_workspace {
+            self.keep_implicit_composer();
+        }
+        self.forget_pane_toolbar_density(workspace, max + 1);
+        let layout = self.workspace_tabs.get_mut(workspace)?;
         let main = std::mem::replace(&mut layout.root, SplitNode::Pane(Pane::default()));
         layout.root = SplitNode::Group {
             id: max + 2,
@@ -765,7 +777,7 @@ impl State {
     }
 
     /// Gives the composer of a pane without tabs one of its own, so that it stays with the pane.
-    fn keep_implicit_composer(&mut self) {
+    pub(super) fn keep_implicit_composer(&mut self) {
         let layout = self.selected_workspace_layout();
         if layout.is_some_and(|layout| layout.focused().slots.is_empty()) {
             let key = ComposerDraftKey::empty_workspace(&self.selected_workspace);
@@ -831,11 +843,11 @@ impl State {
 
     // A Rust new-agent tab can own real work. Only a pristine one stands in
     // for upstream's disposable new_tab.
-    fn placeholder(&self, pane: &Pane) -> Option<ComposerDraftKey> {
+    pub(super) fn placeholder(&self, workspace: &str, pane: &Pane) -> Option<ComposerDraftKey> {
         let [Slot::Other(WorkspaceTab::NewAgent { id })] = pane.slots.as_slice() else {
             return None;
         };
-        let key = ComposerDraftKey::draft_tab(&self.selected_workspace, *id);
+        let key = ComposerDraftKey::draft_tab(workspace, *id);
         (self.pristine_draft(&key) && !self.compose.creating.contains_key(&key)).then_some(key)
     }
 
@@ -868,27 +880,51 @@ impl State {
         let Some(index) = layout.focused().slots.iter().position(|s| s == &active) else {
             return false;
         };
-        if self.placeholder(layout.focused()).is_some() {
+        let (workspace, source) = (self.selected_workspace.clone(), layout.focused_pane_id);
+        if self.placeholder(&workspace, layout.focused()).is_some() {
             return self.close_pane();
         }
-        self.move_slot(layout.focused_pane_id, index, target, None);
+        self.move_slot(&workspace, source, index, target, None);
         true
+    }
+
+    /// Clears a pane whose only tab stands in for the one that comes now. The draft that it was
+    /// is let go once the pane shows the other one.
+    pub(super) fn take_placeholder(
+        &mut self,
+        workspace: &str,
+        pane: u64,
+    ) -> Option<ComposerDraftKey> {
+        let layout = self.workspace_tabs.get_mut(workspace)?;
+        let key = layout.pane(pane).cloned();
+        let key = self.placeholder(workspace, &key?)?;
+        let layout = self.workspace_tabs.get_mut(workspace)?;
+        let pane = layout.pane_mut(pane)?;
+        pane.slots.clear();
+        pane.history.clear();
+        pane.selected = None;
+        Some(key)
+    }
+
+    pub(super) fn forget_placeholder(&mut self, key: &ComposerDraftKey) {
+        self.compose.forget_draft(key);
+        self.parked_composers.remove(key);
+        self.compose.fullscreen_owners.remove(key);
     }
 
     /// Moves a tab to another pane and focuses it there, `before` one of its tabs or at the end.
     pub(crate) fn move_slot(
         &mut self,
+        workspace: &str,
         source: u64,
         index: usize,
         target: u64,
         before: Option<&Slot>,
     ) {
-        let layout = self.selected_workspace_layout().expect("source layout");
-        let placeholder = layout.pane(target).and_then(|p| self.placeholder(p));
-        let layout = self
-            .workspace_tabs
-            .get_mut(&self.selected_workspace)
-            .unwrap();
+        let layout = self.workspace_tabs.get(workspace).expect("source layout");
+        let pane = layout.pane(target);
+        let placeholder = pane.and_then(|pane| self.placeholder(workspace, pane));
+        let layout = self.workspace_tabs.get_mut(workspace).unwrap();
         let pane = layout.pane_mut(source).expect("source pane");
         let slot = pane.detach(index);
         let emptied = pane.slots.is_empty();
@@ -908,26 +944,34 @@ impl State {
             .insert(place.unwrap_or(pane.slots.len()), slot.clone());
         pane.select(Some(slot));
         if emptied {
-            let ws = self.selected_workspace.clone();
-            self.forget_pane_toolbar_density(&ws, source);
+            self.forget_pane_toolbar_density(workspace, source);
         }
-        self.pane_changed();
+        if workspace == self.selected_workspace {
+            self.pane_changed();
+        }
     }
 
-    /// Makes an empty pane at a side of `target` for a tab dropped there.
-    pub(crate) fn split_beside(&mut self, target: u64, side: PaneDirection) -> Option<u64> {
+    /// Makes an empty pane at a side of `target` for a tab that comes there. It takes `share` of
+    /// its place.
+    pub(crate) fn split_beside(
+        &mut self,
+        workspace: &str,
+        target: u64,
+        side: PaneDirection,
+        share: f64,
+    ) -> Option<u64> {
         let axis = match side {
             PaneDirection::Left | PaneDirection::Right => SplitDirection::Horizontal,
             PaneDirection::Up | PaneDirection::Down => SplitDirection::Vertical,
         };
         let before = matches!(side, PaneDirection::Left | PaneDirection::Up);
-        let workspace = self.selected_workspace.clone();
-        let layout = self.workspace_tabs.get_mut(&workspace)?;
+        let layout = self.workspace_tabs.get_mut(workspace)?;
         let max = layout.root.max_id();
-        if max >= EXPLORER_PANE - 2 || !layout.root.split(target, axis, before, max + 1, 1) {
+        let split = |root: &mut SplitNode| root.split(target, axis, before, share, max + 1, 1);
+        if max >= EXPLORER_PANE - 2 || !split(&mut layout.root) {
             return None;
         }
-        self.forget_pane_toolbar_density(&workspace, max + 1);
+        self.forget_pane_toolbar_density(workspace, max + 1);
         Some(max + 1)
     }
 
@@ -939,7 +983,7 @@ impl State {
         if matches!(layout.root, SplitNode::Pane(_)) {
             return false;
         }
-        let placeholder = self.placeholder(layout.focused());
+        let placeholder = self.placeholder(&self.selected_workspace, layout.focused());
         if placeholder.is_none() && !layout.focused().slots.is_empty() {
             return crate::tab_menu::request_pane_close(self);
         }

@@ -69,7 +69,7 @@ impl State {
         self.reply_browser(replies);
     }
 
-    pub(super) fn remove_browser(&mut self, id: &str) {
+    pub(crate) fn remove_browser(&mut self, id: &str) {
         if let Some(host) = self.browsers.remove(id).map(|browser| browser.server_id)
             && !self
                 .browsers

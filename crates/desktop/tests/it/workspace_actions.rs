@@ -625,6 +625,7 @@ async fn selected_checkout_projects_remote_availability() {
         _ => None,
     });
     send(BridgeCommand::PluginWorkspaceInput {
+        panel_tabs: Default::default(),
         theme: Default::default(),
         host_label: "Fixture host".into(),
         open_panels: Default::default(),

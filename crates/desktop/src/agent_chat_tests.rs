@@ -330,6 +330,7 @@ fn the_agents_tab_takes_the_keys_back_from_a_chat_beside_it() {
             plugin_id: "local-example".into(),
             panel_id: "counter".into(),
             agent_id: None,
+            instance: Default::default(),
         });
     });
     settle(&mut rt);

@@ -190,10 +190,17 @@ fn mounted<'a>(state: &'a State, plugin_id: &str) -> Vec<&'a NeutralUiTree> {
             plugin_id: shown,
             panel_id,
             agent_id,
+            instance,
         } = state.explorer_tab()
         && shown == plugin_id
     {
-        let panel = state.plugin_panel(plugin_id, &panel_id, agent_id.as_deref(), "explorer");
+        let panel = state.plugin_panel(
+            plugin_id,
+            &panel_id,
+            agent_id.as_deref(),
+            &instance,
+            "explorer",
+        );
         trees.extend(panel.and_then(panel_tree));
     }
     let focused = match (&state.page, &state.active_tab) {
@@ -210,9 +217,16 @@ fn mounted<'a>(state: &'a State, plugin_id: &str) -> Vec<&'a NeutralUiTree> {
                 plugin_id: shown,
                 panel_id,
                 agent_id,
+                instance,
             }),
         ) if shown == plugin_id => state
-            .plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "workspace")
+            .plugin_panel(
+                plugin_id,
+                panel_id,
+                agent_id.as_deref(),
+                instance,
+                "workspace",
+            )
             .and_then(panel_tree),
         (Page::Workspace, ActiveTab::Other(WorkspaceTab::File { path })) => state
             .plugin_file_view(path)

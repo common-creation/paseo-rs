@@ -1192,6 +1192,7 @@ pub enum BridgeCommand {
         workspace_id: String,
         workspace_name: String,
         open_panels: crate::state::OpenPluginPanels,
+        panel_tabs: crate::state::PluginPanelTabs,
     },
     /// Dispatch one event against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
@@ -1206,6 +1207,7 @@ pub enum BridgeCommand {
         plugin_id: String,
         panel_id: String,
         agent_id: Option<String>,
+        instance: paseo_plugin_ui::PanelInstance,
         location: String,
     },
     SelectPluginCommand {
@@ -1251,6 +1253,8 @@ pub enum BridgeCommand {
     /// The composer plugins draw pills above.
     PluginComposer(crate::plugin_composer::ComposerMount),
     /// The plugin panel's tab was closed in the Explorer.
+    /// The layout of a workspace that plugins read is another one now.
+    PluginLayoutsChanged,
     PluginPanelTabClosed {
         plugin_id: String,
         tab: paseo_plugin_ui::PluginPanelTab,
@@ -1653,6 +1657,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("PluginFilePanels")
                 .field(mounts)
                 .finish(),
+            Self::PluginLayoutsChanged => formatter.write_str("PluginLayoutsChanged"),
             Self::PluginPanelTabClosed { plugin_id, tab } => formatter
                 .debug_struct("PluginPanelTabClosed")
                 .field("plugin_id", plugin_id)
@@ -3581,6 +3586,7 @@ pub enum BridgeEvent {
     },
     /// A plugin changes a composer or the New workspace screen.
     PluginComposerCall(Box<crate::plugin_composers::PluginComposerCall>),
+    PluginLayoutCall(Box<crate::state::plugin_layout::PluginLayoutCall>),
     /// A file panel changed how its tab is labelled.
     PluginFileTab(crate::file_panels::FileTabUpdate),
     OpenPluginPanel {
@@ -3590,6 +3596,7 @@ pub enum BridgeEvent {
         agent_id: Option<String>,
         agent_panel: bool,
         location: String,
+        launch: paseo_plugin_ui::PanelLaunch,
     },
     OpenPluginAgent {
         agent_id: String,
@@ -7333,6 +7340,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::TransformTimeline(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
+            | Ok(BridgeCommand::PluginLayoutsChanged)
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::RetryPluginPanel { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
@@ -10395,12 +10403,16 @@ async fn run_connected(
                                     let command = PluginPanelCommand::TransformTimeline(request);
                                     plugin_hosts.send(Some(&server_id), command);
                                 }
+                                Ok(BridgeCommand::PluginLayoutsChanged) => {
+                                    plugin_hosts.show(PluginPanelCommand::LayoutsChanged);
+                                }
                                 Ok(BridgeCommand::PluginWorkspaceInput {
                                     theme,
                                     host_label,
                                     workspace_id,
                                     workspace_name,
                                     open_panels,
+                                    panel_tabs,
                                 }) => {
                                     // The UI replays this selection on reconnect and directory changes,
                                     // including workspaces without a selected agent or plugin panel.
@@ -10411,6 +10423,7 @@ async fn run_connected(
                                             workspace_id,
                                             workspace_name,
                                             open_panels,
+                                            panel_tabs,
                                         });
                                 }
                                 Ok(BridgeCommand::DispatchPluginUiEvent {
@@ -10428,10 +10441,10 @@ async fn run_connected(
                                         payload,
                                     });
                                 }
-                                Ok(BridgeCommand::RetryPluginPanel { plugin_id, panel_id, agent_id, location }) => {
+                                Ok(BridgeCommand::RetryPluginPanel { plugin_id, panel_id, agent_id, instance, location }) => {
                                     plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::RetryPanel {
                                         plugin_id,
-                                        target: crate::state::PluginPanelTarget { panel_id, agent_id },
+                                        target: crate::state::PluginPanelTarget { panel_id, agent_id, instance },
                                         location,
                                     });
                                 }

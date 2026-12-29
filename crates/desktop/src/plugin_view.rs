@@ -38,6 +38,7 @@ pub(crate) fn plugin_panel_tab(
     plugin_id: &str,
     panel_id: &str,
     agent_id: Option<&str>,
+    instance: &paseo_plugin_ui::PanelInstance,
     palette: PluginPalette,
     pane: Option<u64>,
 ) -> El {
@@ -71,7 +72,7 @@ pub(crate) fn plugin_panel_tab(
                 state,
                 lang,
                 plugin,
-                state.plugin_panel(plugin_id, panel_id, agent_id, "workspace"),
+                state.plugin_panel(plugin_id, panel_id, agent_id, instance, "workspace"),
                 &palette,
                 pane,
             )),
@@ -228,6 +229,7 @@ pub(crate) fn retry_button(
         plugin_id: panel.plugin_id.clone(),
         panel_id: panel.panel_id.clone(),
         agent_id: panel.agent_id.clone(),
+        instance: panel.instance.clone(),
         location: panel.location.clone(),
     };
     crate::view::action_button(
@@ -829,9 +831,10 @@ fn text_input_scope(
     location: &str,
     workspace_id: &str,
     agent_id: &str,
+    instance: &paseo_plugin_ui::PanelInstance,
     params: Option<&BTreeMap<String, String>>,
 ) -> String {
-    format!("{:?}", (location, workspace_id, agent_id, params))
+    format!("{:?}", (location, workspace_id, agent_id, instance, params))
 }
 
 /// Drops what was typed into the panel of a tab that was closed.
@@ -842,7 +845,13 @@ pub(crate) fn forget_text_inputs(
     location: &str,
 ) {
     let agent = target.agent_id.as_deref().unwrap_or_default();
-    let scope = text_input_scope(location, &state.selected_workspace, agent, None);
+    let scope = text_input_scope(
+        location,
+        &state.selected_workspace,
+        agent,
+        &target.instance,
+        None,
+    );
     let panel = format!("{plugin_id}\0{}\0", target.panel_id);
     state
         .plugin_text_inputs
@@ -898,7 +907,13 @@ pub(crate) fn sync_plugin_text_inputs(
             let params = screen
                 .filter(|_| panel.location == "screen")
                 .map(|route| &route.params);
-            let scope = text_input_scope(&panel.location, &panel.workspace_id, agent, params);
+            let scope = text_input_scope(
+                &panel.location,
+                &panel.workspace_id,
+                agent,
+                &panel.instance,
+                params,
+            );
             Some((scope, tree))
         });
         let files = runtime.file_panels.trees.iter();

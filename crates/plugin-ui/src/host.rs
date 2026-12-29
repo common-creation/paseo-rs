@@ -550,7 +550,9 @@ pub(crate) struct PluginClientHostState {
     pub sidebar_view_exports: Option<JsObject>,
     pub plugin_id: String,
     pub terminals_observed: bool,
-    pub workspace_layouts: BTreeMap<String, JsObject>,
+    /// What `workspace_layout.js` returned.
+    pub layout_exports: Option<JsObject>,
+    pub panel_definitions: crate::workspace_layout::PanelDefinitions,
     /// Bumped per settings id when the daemon reports `plugin_settings_changed`.
     pub settings_generations: BTreeMap<String, u64>,
 }
@@ -636,7 +638,8 @@ impl PluginClientHostState {
             entity_exports: None,
             sidebar_view_exports: None,
             plugin_id: String::new(),
-            workspace_layouts: BTreeMap::new(),
+            layout_exports: None,
+            panel_definitions: BTreeMap::new(),
             settings_generations: BTreeMap::new(),
         }
     }
@@ -2363,7 +2366,6 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         ("useAgent", use_agent),
         ("useProject", use_project),
         ("useTerminal", use_terminal),
-        ("useWorkspaceLayout", use_workspace_layout),
         ("usePaseo", use_paseo),
         ("useTranslation", use_translation),
         ("defineTranslations", define_translations),
@@ -2397,15 +2399,11 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
         let hook = shortcuts.get(JsString::from(name), context)?;
         module.set_export(&JsString::from(name), hook)?;
     }
-    let unavailable = context.eval(boa_engine::Source::from_bytes(
-        r#"(class PluginWorkspaceUnavailableError extends Error {
-            constructor(message = "The workspace is not available on this client.") {
-                super(message);
-                this.name = "PluginWorkspaceUnavailableError";
-            }
-        })"#,
-    ))?;
-    module.set_export(&js_string!("PluginWorkspaceUnavailableError"), unavailable)?;
+    let layouts = crate::workspace_layout::exports(context)?;
+    for name in ["PluginWorkspaceUnavailableError", "useWorkspaceLayout"] {
+        let export = layouts.get(JsString::from(name), context)?;
+        module.set_export(&JsString::from(name), export)?;
+    }
     let files = crate::file_panel::exports(context)?;
     for name in [
         "useTabState",
@@ -5308,222 +5306,6 @@ fn add_header_button(
     add_button(args, true, context)
 }
 
-fn workspace_layout_state(context: &mut Context) -> JsResult<JsValue> {
-    let panes = JsArray::new(context)?;
-    let tabs = JsArray::new(context)?;
-    let explorer = ObjectInitializer::new(context)
-        .property(js_string!("visible"), false, Attribute::all())
-        .build();
-    let state = ObjectInitializer::new(context)
-        .property(js_string!("panes"), panes, Attribute::all())
-        .property(js_string!("tabs"), tabs, Attribute::all())
-        .property(
-            js_string!("focusedPaneId"),
-            JsValue::null(),
-            Attribute::all(),
-        )
-        .property(
-            js_string!("focusedTabId"),
-            JsValue::null(),
-            Attribute::all(),
-        )
-        .property(js_string!("explorer"), explorer, Attribute::all())
-        .build();
-    Ok(state.into())
-}
-
-fn workspace_layout_open(
-    _this: &JsValue,
-    args: &[JsValue],
-    workspace_id: &str,
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let target = args
-        .first()
-        .and_then(JsValue::as_object)
-        .ok_or_else(|| type_error("workspaceLayout.open expects a panel target"))?;
-    let panel_id = target
-        .get(js_string!("panelId"), context)?
-        .as_string()
-        .map(|value| value.to_std_string_escaped())
-        .ok_or_else(|| type_error("workspaceLayout.open requires a panelId"))?;
-    let panel_id = panel_id
-        .split_once('/')
-        .map_or(panel_id.as_str(), |(_, local)| local)
-        .to_owned();
-    let params = target.get(js_string!("params"), context)?;
-    let agent_id = params
-        .as_object()
-        .and_then(|params| params.get(js_string!("agentId"), context).ok())
-        .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()));
-    let location = args
-        .get(1)
-        .and_then(JsValue::as_object)
-        .and_then(|options| options.get(js_string!("placement"), context).ok())
-        .and_then(|placement| placement.as_object())
-        .and_then(|placement| {
-            placement
-                .get(js_string!("type"), context)
-                .ok()
-                .and_then(|kind| kind.as_string().map(|s| s.to_std_string_escaped()))
-        })
-        .and_then(|kind| (kind == "explorer").then_some("explorer".to_owned()));
-    let state = HostStateHandle::get(context)?;
-    let (shared, tab_id) = {
-        let mut state = state.0.borrow_mut();
-        let tab_id = state.allocate_operation_id();
-        (state.shared.clone(), tab_id)
-    };
-    emit_event(
-        &shared,
-        PluginUiEvent::OpenPanelRequested {
-            panel_id,
-            workspace_id: if workspace_id.is_empty() {
-                None
-            } else {
-                Some(workspace_id.to_owned())
-            },
-            agent_id,
-            location,
-        },
-    );
-    let result = ObjectInitializer::new(context)
-        .property(
-            js_string!("tabId"),
-            JsString::from(format!("tab-{tab_id}")),
-            Attribute::all(),
-        )
-        .property(js_string!("paneId"), JsValue::null(), Attribute::all())
-        .build();
-    Ok(result.into())
-}
-
-fn workspace_layout_noop(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::undefined())
-}
-
-fn workspace_layout_get(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    workspace_layout_state(context)
-}
-
-fn workspace_layout_subscribe(
-    _: &JsValue,
-    _: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    Ok(
-        NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
-            .to_js_function(context.realm())
-            .into(),
-    )
-}
-
-pub(crate) fn create_workspace_layout_handle(
-    workspace_id: &str,
-    context: &mut Context,
-) -> JsResult<JsObject> {
-    let state = HostStateHandle::get(context)?;
-    if let Some(handle) = state.0.borrow().workspace_layouts.get(workspace_id) {
-        return Ok(handle.clone());
-    }
-    let explorer = {
-        let mut explorer = ObjectInitializer::new(context);
-        for name in ["show", "hide", "toggle"] {
-            explorer.function(
-                NativeFunction::from_copy_closure(workspace_layout_noop),
-                JsString::from(name),
-                0,
-            );
-        }
-        explorer.build()
-    };
-    let mut handle = ObjectInitializer::new(context);
-    handle.property(
-        js_string!("workspaceId"),
-        JsString::from(workspace_id),
-        Attribute::all(),
-    );
-    handle.function(
-        NativeFunction::from_copy_closure_with_captures(
-            |this, args, id: &String, context| workspace_layout_open(this, args, id, context),
-            workspace_id.to_owned(),
-        ),
-        js_string!("open"),
-        2,
-    );
-    for name in ["focus", "close", "closePane"] {
-        handle.function(
-            NativeFunction::from_copy_closure(workspace_layout_noop),
-            JsString::from(name),
-            1,
-        );
-    }
-    handle.function(
-        NativeFunction::from_copy_closure(|_, args, context| {
-            let Some(target) = args.first().and_then(JsValue::as_object) else {
-                return Ok(JsValue::undefined());
-            };
-            let tab_id = target
-                .get(js_string!("tabId"), context)
-                .ok()
-                .and_then(|value| value.as_string().map(|s| s.to_std_string_escaped()))
-                .unwrap_or_default();
-            Ok(ObjectInitializer::new(context)
-                .property(
-                    js_string!("tabId"),
-                    JsString::from(tab_id),
-                    Attribute::all(),
-                )
-                .property(js_string!("paneId"), JsValue::null(), Attribute::all())
-                .build()
-                .into())
-        }),
-        js_string!("move"),
-        2,
-    );
-    handle.property(js_string!("explorer"), explorer, Attribute::all());
-    handle.function(
-        NativeFunction::from_copy_closure(workspace_layout_get),
-        js_string!("get"),
-        0,
-    );
-    handle.function(
-        NativeFunction::from_copy_closure(workspace_layout_subscribe),
-        js_string!("subscribe"),
-        1,
-    );
-    let handle = handle.build();
-    state
-        .0
-        .borrow_mut()
-        .workspace_layouts
-        .insert(workspace_id.to_owned(), handle.clone());
-    Ok(handle)
-}
-
-fn use_workspace_layout(
-    _this: &JsValue,
-    args: &[JsValue],
-    context: &mut Context,
-) -> JsResult<JsValue> {
-    let workspace_id = args
-        .first()
-        .and_then(JsValue::as_string)
-        .ok_or_else(|| type_error("useWorkspaceLayout requires a workspace id"))?
-        .to_std_string_escaped();
-    let handle = create_workspace_layout_handle(&workspace_id, context)?;
-    if let Some(selector) = args
-        .get(1)
-        .and_then(|value| value.as_object())
-        .and_then(JsFunction::from_object)
-    {
-        let state = workspace_layout_state(context)?;
-        selector.call(&JsValue::undefined(), &[state], context)
-    } else {
-        Ok(handle.into())
-    }
-}
-
 fn use_agent(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let hook = next_hook(context)?;
     let id = entity_id(args.first(), context)?
@@ -5735,7 +5517,7 @@ fn watch_entities(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     Ok(JsValue::undefined())
 }
 
-fn shallow_equal_values_of(
+pub(crate) fn shallow_equal_values_of(
     _: &JsValue,
     args: &[JsValue],
     context: &mut Context,
@@ -5950,7 +5732,7 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
                 .and_then(JsValue::as_string)
                 .map(|value| value.to_std_string_escaped())
                 .unwrap_or_default();
-            Ok(create_workspace_layout_handle(&workspace_id, context)?.into())
+            crate::workspace_layout::handle(&workspace_id, context)
         }),
         js_string!("workspaceLayout"),
         1,
@@ -6723,11 +6505,14 @@ fn validate_panel(
     source: &JsObject,
     panel_context: String,
     context: &mut Context,
-) -> JsResult<Option<(WorkspacePanelContribution, JsFunction)>> {
+) -> JsResult<Option<(WorkspacePanelContribution, JsFunction, JsObject)>> {
     let kind = RegistrationKind::WorkspacePanel;
     let id = kind.id(source, context)?;
     let title = kind.title(&id, source, context)?;
     let icon = parse_icon(source, context)?;
+    let component =
+        extract_function(source, "Component", context).map_err(|_| kind.not_a_component(&id))?;
+    let definition = crate::workspace_layout::define(source, &id, &panel_context, context)?;
     let locations_value = source.get(js_string!("locations"), context)?;
     let mut locations = Vec::new();
     if locations_value.is_undefined() {
@@ -6782,9 +6567,16 @@ fn validate_panel(
         }
     }
     let min_width = panel_min_width(source, &format!("Workspace panel {id}"), context)?;
-    let component =
-        extract_function(source, "Component", context).map_err(|_| kind.not_a_component(&id))?;
     let component = crate::file_panel::wrap("workspacePanel", component.into(), context)?;
+    crate::workspace_layout::define_locations(&definition, &locations, context)?;
+    // An agent's panel needs one, and is not in the menus that open a panel without params.
+    let launch = if panel_context == "workspace" {
+        let params = JsObject::with_object_proto(context.intrinsics());
+        // One that cannot tell a tab without params apart only opens with some.
+        crate::workspace_layout::resolve(&definition, params.into(), context).unwrap_or_default()
+    } else {
+        None
+    };
     Ok(Some((
         WorkspacePanelContribution {
             id,
@@ -6793,8 +6585,10 @@ fn validate_panel(
             context: panel_context,
             locations,
             min_width,
+            launch,
         },
         component,
+        definition,
     )))
 }
 
@@ -7296,7 +7090,8 @@ fn register_panel(
     panel_context: String,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let Some((metadata, component)) = validate_panel(&source, panel_context, context)? else {
+    let Some((metadata, component, definition)) = validate_panel(&source, panel_context, context)?
+    else {
         return Ok(crate::shortcuts::nothing_registered(context));
     };
     let state = HostStateHandle::get(context)?;
@@ -7305,6 +7100,7 @@ fn register_panel(
         ensure_unique_contribution(&state, RegistrationKind::WorkspacePanel, &metadata.id)?;
         let registration_id = state.allocate_registration_id();
         let key = metadata.id.clone();
+        state.panel_definitions.insert(key.clone(), definition);
         state.workspace_panels.insert(
             key,
             ComponentRegistration {
@@ -7718,7 +7514,8 @@ fn registration_update(
                 .find(|panel| panel.registration_id == *id)
                 .map(|panel| (panel.metadata.id.clone(), panel.metadata.context.clone()))
                 .ok_or_else(|| type_error("workspace panel registration is no longer active"))?;
-            let Some((metadata, component)) = validate_panel(&candidate, panel_context, context)?
+            let Some((metadata, component, definition)) =
+                validate_panel(&candidate, panel_context, context)?
             else {
                 return Ok(JsValue::undefined());
             };
@@ -7727,9 +7524,11 @@ fn registration_update(
                     "registration update cannot change contribution id",
                 ));
             }
-            if let Some(panel) = state.0.borrow_mut().workspace_panels.get_mut(&existing) {
+            let mut state = state.0.borrow_mut();
+            if let Some(panel) = state.workspace_panels.get_mut(&existing) {
                 panel.metadata = metadata;
                 panel.component = component;
+                state.panel_definitions.insert(existing, definition);
             }
         }
         RegistrationKind::CommandCenterItem => {
@@ -7920,7 +7719,7 @@ fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> J
         Some(requested.to_string(context)?.to_std_string_escaped())
     };
     let state = HostStateHandle::get(context)?;
-    let shared = {
+    let (shared, definition, of_agent) = {
         let state = state.0.borrow();
         let Some(panel) = state.workspace_panels.get(&panel_id) else {
             eprintln!("Ignoring openPanel for unknown workspace panel {panel_id:?}");
@@ -7935,12 +7734,33 @@ fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> J
                 ))
                 .into());
         }
-        state.shared.clone()
+        (
+            state.shared.clone(),
+            state.panel_definitions[&panel_id].clone(),
+            panel.metadata.context == "agent",
+        )
+    };
+    // The host turns down an agent's panel without one.
+    let launch = if of_agent && agent_id.is_none() {
+        crate::PanelLaunch::default()
+    } else {
+        let params = JsObject::with_object_proto(context.intrinsics());
+        if let Some(id) = agent_id.as_deref().filter(|_| of_agent) {
+            let id = JsString::from(id);
+            params.create_data_property_or_throw(js_string!("agentId"), id, context)?;
+        }
+        crate::workspace_layout::resolve(&definition, params.into(), context)?.ok_or_else(|| {
+            let plugin_id = &state.0.borrow().plugin_id;
+            plugin_error(format!(
+                "Panel \"{plugin_id}/{panel_id}\" does not accept these params"
+            ))
+        })?
     };
     emit_event(
         &shared,
         PluginUiEvent::OpenPanelRequested {
             agent_id,
+            launch,
             location,
             panel_id,
             workspace_id,

@@ -71,15 +71,36 @@ enum ExplorerTabId {
         panel_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "PanelInstance::is_default")]
+        instance: PanelInstance,
+        #[serde(default, skip_serializing_if = "PanelParams::is_empty")]
+        params: PanelParams,
     },
     /// One of the workspace's own tabs.
     Tab(TabId),
 }
 
+/// What the tabs of a workspace show, saved with them.
+struct Shown<'a> {
+    workspace: &'a str,
+    browsers: &'a BTreeMap<String, BrowserState>,
+    panels: &'a BTreeMap<(String, String, PluginPanelTarget), PanelOpening>,
+}
+
+impl Shown<'_> {
+    fn params(&self, plugin_id: &str, target: PluginPanelTarget) -> PanelParams {
+        let key = (self.workspace.to_owned(), plugin_id.to_owned(), target);
+        let opening = self.panels.get(&key);
+        opening
+            .map(|opening| opening.params.clone())
+            .unwrap_or_default()
+    }
+}
+
 impl ExplorerTabId {
-    fn from_tab(tab: &ExplorerTab, browsers: &BTreeMap<String, BrowserState>) -> Option<Self> {
+    fn from_tab(tab: &ExplorerTab, shown: &Shown) -> Option<Self> {
         Some(match tab {
-            ExplorerTab::Slot(slot) => Self::Tab(TabId::from_slot(slot, browsers)?),
+            ExplorerTab::Slot(slot) => Self::Tab(TabId::from_slot(slot, shown)?),
             ExplorerTab::Files => Self::Files,
             ExplorerTab::Changes => Self::Changes,
             ExplorerTab::PullRequest => Self::PullRequest,
@@ -87,11 +108,21 @@ impl ExplorerTabId {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
             } => Self::Panel {
                 // The layout is the host's already.
                 plugin_id: super::split_host_plugin(plugin_id).0.to_owned(),
                 panel_id: panel_id.clone(),
                 agent_id: agent_id.clone(),
+                instance: instance.clone(),
+                params: shown.params(
+                    plugin_id,
+                    PluginPanelTarget {
+                        panel_id: panel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        instance: instance.clone(),
+                    },
+                ),
             },
             ExplorerTab::Launcher => return None,
         })
@@ -107,6 +138,8 @@ impl ExplorerTabId {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
+                ..
             } => ExplorerTab::Plugin {
                 plugin_id: plugin_host.map_or_else(
                     || plugin_id.clone(),
@@ -114,6 +147,7 @@ impl ExplorerTabId {
                 ),
                 panel_id: panel_id.clone(),
                 agent_id: agent_id.clone(),
+                instance: instance.clone(),
             },
         }
     }
@@ -158,6 +192,10 @@ enum TabId {
         panel_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "PanelInstance::is_default")]
+        instance: PanelInstance,
+        #[serde(default, skip_serializing_if = "PanelParams::is_empty")]
+        params: PanelParams,
     },
     Browser {
         browser_id: String,
@@ -191,10 +229,7 @@ fn is_chat(slot: &WorkspaceTabSlot) -> bool {
 }
 
 impl TabId {
-    fn from_slot(
-        slot: &WorkspaceTabSlot,
-        browsers: &BTreeMap<String, BrowserState>,
-    ) -> Option<Self> {
+    fn from_slot(slot: &WorkspaceTabSlot, shown: &Shown) -> Option<Self> {
         match slot {
             WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff) => {
                 Some(Self::WorkingDiff { working_diff: () })
@@ -214,7 +249,7 @@ impl TabId {
                 })
             }
             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
-                let browser = browsers.get(browser_id)?;
+                let browser = shown.browsers.get(browser_id)?;
                 Some(Self::Browser {
                     browser_id: browser_id.clone(),
                     url: browser.url.clone(),
@@ -227,11 +262,21 @@ impl TabId {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
             }) => Some(Self::Panel {
                 agent_id: agent_id.clone(),
+                instance: instance.clone(),
                 // The layout is the host's already.
                 plugin_id: super::split_host_plugin(plugin_id).0.to_owned(),
                 panel_id: panel_id.clone(),
+                params: shown.params(
+                    plugin_id,
+                    PluginPanelTarget {
+                        panel_id: panel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        instance: instance.clone(),
+                    },
+                ),
             }),
             WorkspaceTabSlot::Other(WorkspaceTab::Terminal { terminal_id }) => {
                 Some(Self::Terminal {
@@ -265,8 +310,11 @@ impl TabId {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
+                ..
             } => WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 agent_id: agent_id.clone(),
+                instance: instance.clone(),
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
             }),
@@ -445,6 +493,28 @@ impl State {
         let fallback_host = super::displayed_host_id(self);
         let plugin_host = self.active_host.clone();
         let mut restored_hosts = BTreeSet::new();
+        let mut panels = BTreeMap::new();
+        let mut open_panel = |ws: &str, slot: Option<WorkspaceTabSlot>, params: &PanelParams| {
+            if let Some(WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                plugin_id,
+                panel_id,
+                agent_id,
+                instance,
+            })) = slot
+                && !params.is_empty()
+            {
+                let target = PluginPanelTarget {
+                    panel_id,
+                    agent_id,
+                    instance,
+                };
+                let opening = PanelOpening {
+                    params: params.clone(),
+                    revision: 0,
+                };
+                panels.insert((ws.to_owned(), plugin_id, target), opening);
+            }
+        };
         let Some(store) = &mut self.layout.store else {
             return false;
         };
@@ -497,6 +567,9 @@ impl State {
                     if !gone && !tabs.contains(&tab) {
                         if let ExplorerTab::Slot(slot) = &tab {
                             explorer.slots.push(slot.clone());
+                        }
+                        if let ExplorerTabId::Panel { params, .. } = id {
+                            open_panel(&ws.id, tab.slot(), params);
                         }
                         tabs.push(tab);
                     }
@@ -583,6 +656,9 @@ impl State {
                             }
                             browsers.insert(browser_id.clone(), browser);
                         }
+                        (_, TabId::Panel { params, .. }) => {
+                            open_panel(&ws.id, Some(slot.clone()), params);
+                        }
                         _ => (),
                     }
                     seen.push(slot.clone());
@@ -647,6 +723,10 @@ impl State {
                 }
             }
             *previous = layout;
+        }
+        for (key, opening) in panels {
+            // One that was opened since the app started is more recent.
+            self.panel_openings.entry(key).or_insert(opening);
         }
         // Webviews open each tab through its own host's proxy; restore also needs the proxy
         // routes for hosts other than the displayed one. Until a host's features and connection
@@ -766,7 +846,12 @@ impl State {
             });
             doc.explorers.retain(|key, _| !key.starts_with(&prefix));
             for ws in &self.workspaces {
-                let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &self.browsers);
+                let shown = Shown {
+                    workspace: &ws.id,
+                    browsers: &self.browsers,
+                    panels: &self.panel_openings,
+                };
+                let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &shown);
                 if self.explorer_strips.contains_key(&ws.id) {
                     let saved = ExplorerStrip {
                         order: self
@@ -781,7 +866,7 @@ impl State {
                 let Some(layout) = self.workspace_tabs.get(&ws.id) else {
                     continue;
                 };
-                let from_slot = |slot: &WorkspaceTabSlot| TabId::from_slot(slot, &self.browsers);
+                let from_slot = |slot: &WorkspaceTabSlot| TabId::from_slot(slot, &shown);
                 doc.workspaces.insert(
                     format!("{prefix}{}", ws.id),
                     WorkspaceLayout {
@@ -1048,8 +1133,14 @@ mod tests {
                 plugin_id: "p".into(),
                 panel_id: "details".into(),
                 agent_id: agent_id.clone(),
+                instance: PanelInstance::default(),
             });
-            let saved = TabId::from_slot(&slot, &BTreeMap::new()).unwrap();
+            let shown = Shown {
+                workspace: "ws",
+                browsers: &BTreeMap::new(),
+                panels: &BTreeMap::new(),
+            };
+            let saved = TabId::from_slot(&slot, &shown).unwrap();
             let json = serde_json::to_string(&saved).unwrap();
             if agent_id.is_none() {
                 assert_eq!(json, r#"{"plugin_id":"p","panel_id":"details"}"#);
@@ -1197,7 +1288,12 @@ mod tests {
         };
         let mut s = restart(false);
         for id in ["agent-claude", "agent-review"] {
-            open_targeted_panel_tab(&mut s, "p", "details", Some(id.into()));
+            let target = PluginPanelTarget {
+                panel_id: "details".into(),
+                agent_id: Some(id.into()),
+                instance: PanelInstance::default(),
+            };
+            open_targeted_panel_tab(&mut s, "p", target, PanelParams::new(), false);
         }
         s.flush_layout();
         let restored = restart(true);
@@ -1283,6 +1379,7 @@ mod tests {
             plugin_id: "p".into(),
             panel_id: "details".into(),
             agent_id: Some(agent.into()),
+            instance: Default::default(),
         };
         let mut s = restart("");
         for tab in [panel("agent-claude"), panel("agent-review")] {

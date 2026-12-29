@@ -1,0 +1,471 @@
+use super::*;
+use paseo_plugin_ui::LayoutIntent::{Background, New, Reveal};
+
+const WS: &str = "ws-paseo";
+const HIDDEN: &str = "ws-plugins";
+const PLUGIN: &str = "p";
+
+fn arrange(s: &mut State, ws: &str, command: Value) -> Arranged {
+    let command = serde_json::from_value(command).unwrap();
+    s.arrange_workspace(ws, PLUGIN, command)
+}
+
+fn open(s: &mut State, ws: &str, panel: &str, params: Value, options: Value) -> Arranged {
+    let mut command = json!({
+        "type": "open",
+        "panelId": panel,
+        "params": params,
+        "intent": "reveal",
+        "placement": { "type": "focused" },
+    });
+    let options = options.as_object().unwrap().clone();
+    command.as_object_mut().unwrap().extend(options);
+    arrange(s, ws, command)
+}
+
+/// Opens one of the plugin's own panels, as its runtime asks for it.
+fn review(
+    s: &mut State,
+    ws: &str,
+    key: &str,
+    intent: LayoutIntent,
+    page: u32,
+) -> LayoutTabLocation {
+    let command = LayoutCommand::Open {
+        panel_id: "p/review".into(),
+        launch: PanelLaunch {
+            agent_id: None,
+            params: [("page".to_owned(), json!(page))].into(),
+            key: Some(key.into()),
+        },
+        intent,
+        placement: LayoutPlacement::Focused,
+        locations: Some(vec!["workspace".into(), "explorer".into()]),
+    };
+    s.arrange_workspace(ws, PLUGIN, command).unwrap().unwrap()
+}
+
+fn error(done: Arranged) -> String {
+    match done {
+        Err(LayoutError::Rejected(message)) => message,
+        done => panic!("{done:?}"),
+    }
+}
+
+fn read(s: &State, ws: &str) -> LayoutState {
+    s.read_layout(ws).unwrap()
+}
+
+fn tab<'a>(layout: &'a LayoutState, id: &str) -> &'a LayoutTab {
+    layout.tabs.iter().find(|tab| tab.id == id).unwrap()
+}
+
+#[test]
+fn a_layout_tells_its_panes_and_tabs() {
+    let mut s = State::default();
+    let layout = read(&s, WS);
+    assert_eq!(layout.panes.len(), 1);
+    assert_eq!(layout.panes[0].kind, "main");
+    assert_eq!(layout.focused_pane_id.as_deref(), Some("0"));
+    assert_eq!(layout.focused_tab_id.as_deref(), Some("tab-agent-claude"));
+    assert!(!layout.explorer.visible);
+    let agent = tab(&layout, "tab-agent-claude");
+    assert_eq!(agent.panel_id, "paseo/agent");
+    assert_eq!(agent.params["agentId"], "agent-claude");
+    assert_eq!(agent.title, s.workspaces[0].agents[0].title);
+    // The Explorer's tabs are there while it is hidden, its pane is not.
+    let files = tab(&layout, "files");
+    assert_eq!(
+        (&*files.pane_id, &*files.panel_id),
+        ("explorer", "paseo/files")
+    );
+    assert_eq!(files.locations, ["explorer"]);
+
+    s.toggle_explorer();
+    let layout = read(&s, WS);
+    let explorer = layout.panes.last().unwrap();
+    assert_eq!((&*explorer.id, explorer.kind), ("explorer", "explorer"));
+    assert_eq!(explorer.tab_ids, ["files", "changes"]);
+    assert_eq!(explorer.active_tab_id.as_deref(), Some("files"));
+    assert!(s.read_layout("missing").is_none());
+}
+
+#[test]
+fn a_panel_is_opened_once_for_each_identity() {
+    for ws in [WS, HIDDEN] {
+        let mut s = State::default();
+        let agent = read(&s, ws).focused_tab_id;
+        let first = review(&mut s, ws, "7", Reveal, 1);
+        assert_eq!(read(&s, ws).focused_tab_id, Some(first.tab_id.clone()));
+        let other = review(&mut s, ws, "8", Background, 1);
+        assert_ne!(other.tab_id, first.tab_id);
+        assert_eq!(read(&s, ws).focused_tab_id, Some(first.tab_id.clone()));
+        // Another one of the same identity stands beside it.
+        let copy = review(&mut s, ws, "7", New, 5);
+        assert_ne!(copy.tab_id, first.tab_id);
+        assert_eq!(read(&s, ws).focused_tab_id, Some(copy.tab_id.clone()));
+
+        assert_eq!(review(&mut s, ws, "7", Background, 2), first);
+        let layout = read(&s, ws);
+        assert_eq!(layout.focused_tab_id, Some(copy.tab_id.clone()));
+        assert_eq!(tab(&layout, &first.tab_id).params["page"], 2);
+        assert_eq!(tab(&layout, &copy.tab_id).params["page"], 5);
+        assert_eq!(tab(&layout, &first.tab_id).panel_id, "p/review");
+        let target = PluginPanelTarget {
+            panel_id: "review".into(),
+            agent_id: None,
+            instance: PanelInstance {
+                key: Some("7".into()),
+                copy: 0,
+            },
+        };
+        let key = (ws.to_owned(), PLUGIN.to_owned(), target);
+        assert_eq!(s.panel_openings[&key].revision, 2);
+
+        for tab in [&copy, &other, &first] {
+            arrange(&mut s, ws, json!({ "type": "close", "tabId": tab.tab_id })).unwrap();
+        }
+        let layout = read(&s, ws);
+        assert!(layout.tabs.iter().all(|tab| tab.panel_id != "p/review"));
+        assert_eq!(layout.focused_tab_id, agent, "{ws}");
+    }
+}
+
+#[test]
+fn an_identity_without_the_agent_moves_the_tab_to_the_other_agent() {
+    let mut s = State::default();
+    let launch = |agent: &str| json!({ "agentId": agent, "key": "one", "locations": ["workspace", "explorer"] });
+    for (placement, pane) in [("focused", "0"), ("explorer", "explorer")] {
+        let mut ids = Vec::new();
+        for agent in ["agent-claude", "agent-review"] {
+            let mut options = launch(agent);
+            options["placement"] = json!({ "type": placement });
+            let panel = format!("p/{placement}");
+            let done = open(&mut s, WS, &panel, json!({}), options)
+                .unwrap()
+                .unwrap();
+            assert_eq!(done.pane_id, pane);
+            ids.push(done.tab_id);
+        }
+        let layout = read(&s, WS);
+        assert_eq!(ids[0], ids[1]);
+        let same = layout.tabs.iter().filter(|tab| tab.id == ids[0]);
+        assert_eq!(same.count(), 1);
+        assert_eq!(tab(&layout, &ids[0]).params["agentId"], "agent-review");
+        let mut openings = s.panel_openings.iter();
+        let opening = openings.find(|((_, _, target), _)| target.panel_id == placement);
+        assert_eq!(opening.unwrap().1.revision, 2);
+
+        // Another one is a tab of its own, for whichever agent it is.
+        let mut options = launch("agent-claude");
+        options["placement"] = json!({ "type": placement });
+        options["intent"] = json!("new");
+        let another = open(&mut s, WS, &format!("p/{placement}"), json!({}), options);
+        let another = another.unwrap().unwrap().tab_id;
+        assert_ne!(another, ids[0]);
+        let layout = read(&s, WS);
+        assert_eq!(tab(&layout, &another).params["agentId"], "agent-claude");
+        assert_eq!(tab(&layout, &ids[0]).params["agentId"], "agent-review");
+    }
+}
+
+#[test]
+fn a_panel_opened_from_a_menu_takes_the_tab_of_its_identity() {
+    let mut s = State::default();
+    let target = |agent: &str| PluginPanelTarget {
+        panel_id: "one".into(),
+        agent_id: Some(agent.into()),
+        instance: PanelInstance {
+            key: Some("k".into()),
+            copy: 0,
+        },
+    };
+    for agent in ["agent-claude", "agent-review"] {
+        crate::state::open_targeted_panel_tab(
+            &mut s,
+            PLUGIN,
+            target(agent),
+            Default::default(),
+            false,
+        );
+    }
+    let layout = read(&s, WS);
+    let mut tabs = layout.tabs.iter().filter(|tab| tab.panel_id == "p/one");
+    assert_eq!(tabs.next().unwrap().params["agentId"], "agent-review");
+    assert!(tabs.next().is_none());
+}
+
+#[test]
+fn a_placement_decides_where_a_new_tab_goes() {
+    for ws in [WS, HIDDEN] {
+        let mut s = State::default();
+        let main = read(&s, ws).focused_tab_id;
+        let at = |placement: Value| json!({ "intent": "background", "placement": placement });
+        let split = at(json!({ "type": "split", "paneId": "0", "side": "right", "size": 0.25 }));
+        let file = json!({ "path": "src/a.rs", "lineStart": 3 });
+        let file = open(&mut s, ws, "paseo/file", file, split)
+            .unwrap()
+            .unwrap();
+        let layout = read(&s, ws);
+        assert_eq!(layout.focused_tab_id, main);
+        assert_eq!(layout.panes.len(), 2);
+        assert_eq!(layout.panes[1].id, file.pane_id);
+        assert_eq!(layout.panes[1].active_tab_id, Some(file.tab_id.clone()));
+        assert_eq!(tab(&layout, &file.tab_id).params["lineStart"], 3);
+        let SplitNode::Group { sizes, .. } = &s.workspace_tabs[ws].root else {
+            panic!()
+        };
+        assert_eq!(sizes, &[0.75, 0.25]);
+
+        let beside = at(json!({ "type": "beside" }));
+        let diff = open(&mut s, ws, "paseo/diff", json!({}), beside)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read(&s, ws).panes.len(), 3);
+        assert_eq!(read(&s, ws).focused_tab_id, main);
+        // An open one stays where it is.
+        let again = at(json!({ "type": "pane", "paneId": "0" }));
+        let done = open(&mut s, ws, "paseo/diff", json!({}), again).unwrap();
+        assert_eq!(done, Some(diff.clone()));
+
+        // A move takes the focus along, and leaves no empty pane.
+        let to = |placement: Value| json!({ "type": "move", "tabId": diff.tab_id, "placement": placement });
+        let moved = to(json!({ "type": "pane", "paneId": file.pane_id }));
+        let moved = arrange(&mut s, ws, moved).unwrap().unwrap();
+        assert_eq!(moved.pane_id, file.pane_id);
+        let layout = read(&s, ws);
+        assert_eq!(layout.panes.len(), 2);
+        assert_eq!(layout.focused_tab_id, Some(diff.tab_id.clone()));
+
+        // Into the Explorer, which stays hidden, and back.
+        let moved = arrange(&mut s, ws, to(json!({ "type": "explorer" }))).unwrap();
+        assert_eq!(moved.unwrap().pane_id, "explorer");
+        assert!(!s.explorer_open);
+        assert_eq!(
+            s.explorer_selected(ws).as_ref().map(tab_id),
+            Some(diff.tab_id.clone())
+        );
+        arrange(&mut s, ws, json!({ "type": "focus", "tabId": main })).unwrap();
+        let moved = arrange(&mut s, ws, to(json!({ "type": "focused" }))).unwrap();
+        assert_eq!(moved.unwrap().pane_id, "0");
+        assert_eq!(s.explorer_selected(ws), Some(ExplorerTab::Files));
+
+        let close = json!({ "type": "closePane", "paneId": file.pane_id });
+        arrange(&mut s, ws, close).unwrap();
+        if ws == WS {
+            // As when the user closes it.
+            assert!(s.tab_actions.asks_to_close());
+            continue;
+        }
+        let layout = read(&s, ws);
+        assert_eq!(layout.panes.len(), 1);
+        assert!(layout.tabs.iter().all(|tab| tab.id != file.tab_id));
+        // The last one stays.
+        let close = json!({ "type": "closePane", "paneId": "0" });
+        arrange(&mut s, ws, close).unwrap();
+        assert_eq!(read(&s, ws), layout);
+    }
+}
+
+#[test]
+fn the_only_tab_of_a_pane_can_move_beside_it() {
+    for ws in [WS, HIDDEN] {
+        let mut s = State::default();
+        let beside = json!({ "placement": { "type": "beside" } });
+        let diff = open(&mut s, ws, "paseo/diff", json!({}), beside)
+            .unwrap()
+            .unwrap();
+        let split = json!({ "type": "split", "paneId": diff.pane_id, "side": "bottom" });
+        let command = json!({ "type": "move", "tabId": diff.tab_id, "placement": split });
+        let moved = arrange(&mut s, ws, command).unwrap().unwrap();
+        assert_ne!(moved.pane_id, diff.pane_id);
+        let layout = read(&s, ws);
+        assert_eq!(layout.panes.len(), 3, "{ws}");
+        assert_eq!(layout.focused_tab_id, Some(diff.tab_id));
+        let left = layout
+            .panes
+            .iter()
+            .find(|pane| pane.id == diff.pane_id)
+            .unwrap();
+        let left = tab(&layout, left.active_tab_id.as_ref().unwrap());
+        assert_eq!(left.panel_id, "paseo/draft");
+        // The next tab takes its place.
+        let at = json!({ "placement": { "type": "pane", "paneId": diff.pane_id } });
+        let file = open(&mut s, ws, "paseo/file", json!({ "path": "a" }), at);
+        let layout = read(&s, ws);
+        let pane = layout.panes.iter().find(|pane| pane.id == diff.pane_id);
+        assert_eq!(pane.unwrap().tab_ids, [file.unwrap().unwrap().tab_id]);
+    }
+}
+
+#[test]
+fn a_tab_of_the_explorer_shows_it() {
+    let mut s = State::default();
+    let main = read(&s, WS).focused_tab_id;
+    let background = json!({ "intent": "background" });
+    let done = open(&mut s, WS, "paseo/changes", json!({}), background).unwrap();
+    assert_eq!(done.unwrap().pane_id, "explorer");
+    assert!(!s.explorer_open);
+    let reveal = json!({ "reveal": "src\\main.rs" });
+    open(&mut s, WS, "paseo/files", reveal, json!({})).unwrap();
+    assert!(s.explorer_open);
+    assert_eq!(s.explorer_tab(), ExplorerTab::Files);
+    let selected = s.explorer_model().unwrap().selected.clone();
+    assert_eq!(selected.as_deref(), Some("src/main.rs"));
+    // The keys stay in the workspace.
+    let explorer = json!({ "placement": { "type": "explorer" } });
+    let diff = open(&mut s, WS, "paseo/diff", json!({}), explorer)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&s, WS).focused_tab_id, main);
+    assert_eq!(tab_id(&s.explorer_tab()), diff.tab_id);
+    arrange(&mut s, WS, json!({ "type": "close", "tabId": diff.tab_id })).unwrap();
+    assert_eq!(s.explorer_tab(), ExplorerTab::Changes);
+
+    let simple = |s: &mut State, ws: &str, kind: &str| {
+        arrange(s, ws, json!({ "type": kind })).unwrap();
+        s.explorer_open
+    };
+    assert!(!simple(&mut s, WS, "hideExplorer"));
+    assert!(!simple(&mut s, HIDDEN, "toggleExplorer"));
+    assert!(simple(&mut s, WS, "toggleExplorer"));
+    assert!(simple(&mut s, WS, "showExplorer"));
+    let close = json!({ "type": "closePane", "paneId": "explorer" });
+    arrange(&mut s, WS, close).unwrap();
+    assert!(!s.explorer_open);
+}
+
+#[test]
+fn what_a_layout_does_not_allow_is_refused() {
+    let mut s = State::default();
+    let before = read(&s, WS);
+    let at = |placement: Value| json!({ "placement": placement });
+    let split = |pane: &str| at(json!({ "type": "split", "paneId": pane, "side": "top" }));
+    let browser = json!({ "browserId": "b" });
+    let refused = [
+        (
+            "paseo/files",
+            json!({}),
+            at(json!({ "type": "beside" })),
+            "Panel \"paseo/files\" does not allow a main pane",
+        ),
+        (
+            "paseo/browser",
+            browser,
+            at(json!({ "type": "explorer" })),
+            "Panel \"paseo/browser\" does not allow the Explorer",
+        ),
+        (
+            "paseo/diff",
+            json!({}),
+            split("explorer"),
+            "The Explorer cannot be split",
+        ),
+        (
+            "paseo/diff",
+            json!({}),
+            split("9"),
+            "Pane \"9\" does not exist",
+        ),
+        (
+            "paseo/draft",
+            json!({}),
+            json!({}),
+            "Panel \"paseo/draft\" is not registered",
+        ),
+        (
+            "other/panel",
+            json!({}),
+            json!({}),
+            "Panel \"other/panel\" is not registered",
+        ),
+    ];
+    for (panel, params, options, message) in refused {
+        assert_eq!(error(open(&mut s, WS, panel, params, options)), message);
+    }
+    for (panel, params) in [
+        ("paseo/diff", json!({ "extra": 1 })),
+        ("paseo/agent", json!({})),
+        ("paseo/agent", json!({ "agentId": " " })),
+        ("paseo/terminal", json!({ "terminalId": 1 })),
+        ("paseo/files", json!({ "reveal": "../secret" })),
+        ("paseo/files", json!({ "reveal": "/etc" })),
+        ("paseo/file", json!({ "path": "a", "lineEnd": 2 })),
+        (
+            "paseo/file",
+            json!({ "path": "a", "lineStart": 3, "lineEnd": 2 }),
+        ),
+        ("paseo/file", json!({ "path": "a", "lineStart": 1.5 })),
+    ] {
+        let expected = format!("Panel \"{panel}\" does not accept these params");
+        assert_eq!(error(open(&mut s, WS, panel, params, json!({}))), expected);
+    }
+    let gone = json!({ "type": "move", "tabId": "gone", "placement": { "type": "beside" } });
+    assert_eq!(error(arrange(&mut s, WS, gone)), "Tab \"gone\" is not open");
+    for command in [
+        json!({ "type": "focus", "tabId": "gone" }),
+        json!({ "type": "close", "tabId": "gone" }),
+        json!({ "type": "closePane", "paneId": "gone" }),
+    ] {
+        arrange(&mut s, WS, command).unwrap();
+    }
+    assert_eq!(read(&s, WS), before);
+}
+
+#[test]
+fn closing_asks_about_unsaved_work() {
+    let mut s = State::default();
+    let ids = |s: &State, ws: &str| read(s, ws).tabs.len();
+    // Something the user has open stays open while tabs come.
+    s.open_menu = Some(ShellMenu::Workspace);
+    let terminal = json!({ "terminalId": "t" });
+    let beside = json!({ "placement": { "type": "beside" } });
+    let tab = open(&mut s, WS, "paseo/terminal", terminal.clone(), beside);
+    let tab = tab.unwrap().unwrap();
+    assert_eq!(s.open_menu, Some(ShellMenu::Workspace));
+    let count = ids(&s, WS);
+    arrange(&mut s, WS, json!({ "type": "close", "tabId": tab.tab_id })).unwrap();
+    assert!(s.tab_actions.asks_to_close());
+    assert_eq!(ids(&s, WS), count);
+
+    // There is no place to ask about a workspace that is not shown.
+    let mut s = State::default();
+    let tab = open(&mut s, HIDDEN, "paseo/terminal", terminal, json!({}));
+    let tab = tab.unwrap().unwrap();
+    let count = ids(&s, HIDDEN);
+    arrange(
+        &mut s,
+        HIDDEN,
+        json!({ "type": "close", "tabId": tab.tab_id }),
+    )
+    .unwrap();
+    assert!(!s.tab_actions.asks_to_close());
+    assert_eq!(ids(&s, HIDDEN), count);
+}
+
+#[test]
+fn what_a_plugin_opened_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop-layout.json");
+    let restart = || {
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("srv", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        s
+    };
+    let mut s = restart();
+    review(&mut s, WS, "7", Reveal, 3);
+    review(&mut s, WS, "7", New, 4);
+    review(&mut s, HIDDEN, "7", Background, 5);
+    s.flush_layout();
+    let restored = restart();
+    for ws in [WS, HIDDEN] {
+        let of_plugin = |s: &State| -> Vec<_> {
+            let tabs = read(s, ws).tabs.into_iter();
+            tabs.filter(|tab| tab.panel_id == "p/review").collect()
+        };
+        assert_eq!(of_plugin(&restored), of_plugin(&s));
+        assert!(!of_plugin(&restored).is_empty());
+    }
+}

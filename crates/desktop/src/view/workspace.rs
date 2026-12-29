@@ -475,11 +475,13 @@ impl WorkspaceView<'_> {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
             } => plugin_panel_tab(
                 state,
                 plugin_id,
                 panel_id,
                 agent_id.as_deref(),
+                instance,
                 PluginPalette::new(t),
                 id,
             ),
@@ -2920,12 +2922,23 @@ fn other_tab(
             plugin_id,
             panel_id,
             agent_id,
+            instance,
         } => (
-            state.plugin_panel_title(plugin_id, panel_id, agent_id.as_deref()),
+            state.plugin_panel_title(plugin_id, panel_id, agent_id.as_deref(), instance),
             TabGlyph::Plugin(
                 state,
                 state
-                    .plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "workspace")
+                    .plugin_panel(
+                        plugin_id,
+                        panel_id,
+                        agent_id.as_deref(),
+                        instance,
+                        "workspace",
+                    )
+                    .or_else(|| {
+                        let registered = state.registered_panel(plugin_id, panel_id);
+                        registered.filter(|_| agent_id.is_none())
+                    })
                     .and_then(|panel| panel.icon.as_ref()),
             ),
         ),

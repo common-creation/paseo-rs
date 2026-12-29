@@ -695,12 +695,14 @@ fn plugin_open_panel_requires_workspace_except_in_workspace_commands() {
                 panel_id: "plain".into(),
                 workspace_id: Some("ws".into()),
                 agent_id: None,
+                launch: Default::default(),
                 location: None,
             },
             PluginUiEvent::OpenPanelRequested {
                 panel_id: "plain".into(),
                 workspace_id: None,
                 agent_id: None,
+                launch: Default::default(),
                 location: Some("explorer".into()),
             },
         ]
@@ -737,6 +739,7 @@ fn open_panel_normalizes_options_and_separates_location_instances() {
             panel_id: "both".into(),
             workspace_id: Some("ws".into()),
             agent_id: Some("agent".into()),
+            launch: Default::default(),
             location: Some("explorer".into()),
         }]
     );

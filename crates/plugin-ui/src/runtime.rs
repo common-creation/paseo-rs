@@ -137,6 +137,7 @@ pub(crate) enum WorkerCommand {
     Composers(Arc<crate::PluginComposers>),
     SidebarView(Option<String>),
     Entities(Arc<crate::PluginEntities>),
+    LayoutsChanged,
     SetLocale {
         locale: String,
         respond: Sender<()>,
@@ -516,6 +517,11 @@ impl PluginUiRuntime {
         self.send_control(WorkerCommand::SidebarView(selection.map(str::to_owned)))
     }
 
+    /// The host arranged a workspace whose layout the plugin read.
+    pub fn layouts_changed(&self) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::LayoutsChanged)
+    }
+
     /// Publishes the composers the plugin reaches. Components that read them render again, like
     /// those of [`Self::set_entities`].
     pub fn set_composers(&self, composers: Arc<crate::PluginComposers>) -> Result<(), PluginError> {
@@ -853,6 +859,7 @@ fn worker_main(
             WorkerCommand::Entities(entities) => {
                 worker.set_entities(entities);
             }
+            WorkerCommand::LayoutsChanged => worker.layouts_changed(),
             WorkerCommand::SidebarView(selection) => {
                 worker.set_sidebar_view(selection.as_deref());
             }
@@ -1261,6 +1268,7 @@ impl ClientWorker {
                             || (instance.input.workspace_id == input.workspace_id
                                 && instance.input.agent_id == input.agent_id
                                 && instance.input.location == input.location
+                                && instance.input.tab.instance == input.tab.instance
                                 && file_tab(&instance.input) == file_tab(&input)))
                         && timeline.as_ref().is_none_or(|(item, _)| {
                             instance.timeline.as_ref().is_some_and(|(old, _)| {
@@ -1400,6 +1408,9 @@ impl ClientWorker {
         let props = props.and_then(|props| {
             if let Some(file) = &input.file {
                 crate::file_panel::extend_props(&props, file, instance_id, context)?;
+            }
+            if kind == Some(crate::host::RegistrationKind::WorkspacePanel) {
+                crate::workspace_layout::extend_props(&props, &panel_id, &input, context)?;
             }
             Ok(props)
         });
@@ -2075,6 +2086,19 @@ impl ClientWorker {
         self.render_dirty_instances(false);
     }
 
+    fn layouts_changed(&mut self) {
+        const PHASE: &str = "workspace layout change";
+        let told = crate::workspace_layout::changed(&mut self.context)
+            .map_err(|error| {
+                js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message))
+            })
+            .and_then(|()| pump_jobs(&mut self.context, &self.executor, PHASE));
+        if let Err(error) = told {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        self.render_dirty_instances(false);
+    }
+
     fn open_notification(&mut self, opened: &crate::PluginNotificationOpened) {
         const PHASE: &str = "notification open";
         let context = &mut self.context;
@@ -2379,9 +2403,9 @@ fn command_context(
             properties.push(("agent", agent));
             agent_id = Some(id.clone());
         }
-        let layout = crate::host::create_workspace_layout_handle(id, context)?;
+        let layout = crate::workspace_layout::handle(id, context)?;
         properties.push(("workspace", workspace));
-        properties.push(("workspaceLayout", layout.into()));
+        properties.push(("workspaceLayout", layout));
     }
     let paseo = HostStateHandle::get(context)?
         .0
@@ -2873,7 +2897,8 @@ fn create_panel_props(
         input.agent_id.as_deref().unwrap_or(""),
         input.location
     );
-    let tab_id = file_tab(input).unwrap_or(&tab_id);
+    let layout_id = Some(input.tab.id.as_str()).filter(|id| !id.is_empty());
+    let tab_id = file_tab(input).or(layout_id).unwrap_or(&tab_id);
     let tab = crate::file_panel::tab(tab_id, input.tab_state.as_ref(), instance_id, context)?;
     let mut props = ObjectInitializer::new(context);
     if !input.workspace_id.is_empty() {

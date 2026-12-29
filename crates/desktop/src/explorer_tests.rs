@@ -897,6 +897,8 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
             modified: false,
             min_width: None,
             agent_id: None,
+            instance: Default::default(),
+            launch: Some(Default::default()),
             locations: vec!["explorer".into()],
             location: "explorer".into(),
             plugin_id: "p".into(),
@@ -926,6 +928,7 @@ fn explorer_agent_plugin_requests_its_target_before_the_first_snapshot() {
         Some(&agent),
         true,
         "explorer",
+        Default::default(),
     );
     assert!(s.explorer_open);
     assert!(rx.try_iter().any(|cmd| matches!(cmd,
@@ -947,6 +950,7 @@ fn explorer_agent_plugin_requests_its_target_before_the_first_snapshot() {
             plugin_id: "p".into(),
             panel_id: "details".into(),
             agent_id: Some(agent),
+            instance: Default::default(),
         }
     );
     s.select_explorer_tab(ExplorerTab::Files);
@@ -961,6 +965,7 @@ fn explorer_plugin_agent_tabs_stay_mounted_until_closed() {
         plugin_id: "p".into(),
         panel_id: "details".into(),
         agent_id: Some(agent.into()),
+        instance: Default::default(),
     };
     let mounted = || {
         rx.try_iter()
@@ -1016,6 +1021,7 @@ fn removed_plugin_initializes_files() {
     let (mut s, rx) = plugin_fixture();
     s.select_explorer_tab(ExplorerTab::Plugin {
         agent_id: None,
+        instance: Default::default(),
         plugin_id: "p".into(),
         panel_id: "a".into(),
     });
@@ -1042,6 +1048,7 @@ fn plugin_visibility_follows_open_and_active_tab() {
     };
     s.select_explorer_tab(ExplorerTab::Plugin {
         agent_id: None,
+        instance: Default::default(),
         plugin_id: "p".into(),
         panel_id: "a".into(),
     });

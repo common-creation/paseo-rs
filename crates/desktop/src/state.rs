@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use paseo_plugin_ui::{
-    CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PluginIcon,
-    PluginUiDiagnostic,
+    CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PanelInstance,
+    PanelLaunch, PanelParams, PanelTabInput, PluginIcon, PluginUiDiagnostic,
 };
 use rune::{PointerPress, TextEdit};
 
@@ -73,6 +73,7 @@ pub(crate) use onboarding::Onboarding;
 pub use onboarding::SkillsAction;
 mod panes;
 pub use panes::*;
+pub(crate) mod plugin_layout;
 mod remote_chats;
 mod rewind;
 mod setup;
@@ -487,7 +488,20 @@ pub enum WorkspaceTab {
         plugin_id: String,
         panel_id: String,
         agent_id: Option<String>,
+        instance: PanelInstance,
     },
+}
+
+/// What tells the key of one of several tabs of a panel from the others.
+pub(crate) fn instance_key(instance: &PanelInstance) -> String {
+    let mut key = String::new();
+    if let Some(identity) = &instance.key {
+        key = format!(":keyed:{identity}");
+    }
+    if instance.copy > 0 {
+        key.push_str(&format!(":copy:{}", instance.copy));
+    }
+    key
 }
 
 impl WorkspaceTab {
@@ -508,10 +522,16 @@ impl WorkspaceTab {
                 plugin_id,
                 panel_id,
                 agent_id,
-            } => match agent_id {
-                Some(agent) => format!("tab-plugin-{plugin_id}:{panel_id}:agent:{agent}"),
-                None => format!("tab-plugin-{plugin_id}-{panel_id}"),
-            },
+                instance,
+            } => {
+                let instance = instance_key(instance);
+                match agent_id {
+                    Some(agent) => {
+                        format!("tab-plugin-{plugin_id}:{panel_id}:agent:{agent}{instance}")
+                    }
+                    None => format!("tab-plugin-{plugin_id}-{panel_id}{instance}"),
+                }
+            }
         }
     }
 }
@@ -1046,6 +1066,7 @@ pub struct RowMenu {
 pub struct PluginPanelTarget {
     pub panel_id: String,
     pub agent_id: Option<String>,
+    pub instance: PanelInstance,
 }
 
 impl From<&str> for PluginPanelTarget {
@@ -1053,12 +1074,23 @@ impl From<&str> for PluginPanelTarget {
         Self {
             panel_id: panel_id.into(),
             agent_id: None,
+            instance: Default::default(),
         }
     }
 }
 
 /// (Plugin, target, location) for each mounted panel in the selected workspace.
 pub type OpenPluginPanels = BTreeSet<(String, PluginPanelTarget, String)>;
+
+/// What the tabs of the mounted panels were opened with, by plugin and target.
+pub type PluginPanelTabs = BTreeMap<(String, PluginPanelTarget), PanelTabInput>;
+
+/// What a panel's tab was last opened with, and how often it was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PanelOpening {
+    pub(crate) params: PanelParams,
+    pub(crate) revision: u64,
+}
 
 /// A plugin workspace panel the "+" menu can open as a tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1068,6 +1100,8 @@ pub struct PluginPanelEntry {
     pub panel_id: String,
     pub agent_id: Option<String>,
     pub title: String,
+    /// The tab that opening it without params gives.
+    pub launch: PanelLaunch,
 }
 
 /// The mock local-plugin counter panel shown outside live mode.
@@ -1691,6 +1725,9 @@ pub struct PluginWorkspacePanelSnapshot {
     pub plugin_id: String,
     pub panel_id: String,
     pub agent_id: Option<String>,
+    pub instance: PanelInstance,
+    /// The tab that a menu opens, for a panel that needs no params.
+    pub launch: Option<PanelLaunch>,
     /// Workspace whose render input produced `tree`/`error`. The UI shows and dispatches only
     /// panels whose workspace matches the current selection.
     pub workspace_id: String,
@@ -1707,6 +1744,11 @@ pub struct PluginWorkspacePanelSnapshot {
 }
 
 impl PluginWorkspacePanelSnapshot {
+    /// Whether this is what the plugin registered for a place, and not one of several tabs.
+    pub(crate) fn registers(&self, location: &str) -> bool {
+        self.location == location && self.agent_id.is_none() && self.instance.is_default()
+    }
+
     pub(crate) fn tab_title(&self) -> String {
         let mark = if self.modified { "● " } else { "" };
         format!("{mark}{}", self.title)
@@ -2501,6 +2543,9 @@ pub struct State {
     pub(crate) closed_child_tabs: BTreeSet<String>,
     /// The workspace, a tab and the tab it was opened from (upstream `parentTabIdByTabId`).
     pub(crate) tab_parents: Vec<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
+    /// By workspace, plugin and target.
+    pub(crate) panel_openings: BTreeMap<(String, String, PluginPanelTarget), PanelOpening>,
+    layout_readers: plugin_layout::LayoutReaders,
     /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
@@ -3260,6 +3305,8 @@ impl Default for State {
             row_menu: None,
             closed_child_tabs: BTreeSet::new(),
             tab_parents: Vec::new(),
+            panel_openings: BTreeMap::new(),
+            layout_readers: Default::default(),
             pending_archives: BTreeMap::new(),
             archived_until_removed: BTreeSet::new(),
             tab_actions: Default::default(),
@@ -3968,6 +4015,7 @@ impl State {
             return;
         };
         let mut open_panels = BTreeSet::new();
+        let mut panel_tabs = BTreeMap::new();
         let mut workspace_id = String::new();
         let mut workspace_name = String::new();
         // A closed window has no panels.
@@ -3984,12 +4032,16 @@ impl State {
                     plugin_id,
                     panel_id,
                     agent_id,
+                    instance,
                 }) = slot
                 {
                     let target = PluginPanelTarget {
                         panel_id: panel_id.clone(),
                         agent_id: agent_id.clone(),
+                        instance: instance.clone(),
                     };
+                    let tab = self.panel_tab_input(plugin_id, &target);
+                    panel_tabs.insert((plugin_id.clone(), target.clone()), tab);
                     open_panels.insert((plugin_id.clone(), target, "workspace".into()));
                 }
             }
@@ -4001,10 +4053,17 @@ impl State {
                         plugin_id,
                         panel_id,
                         agent_id,
+                        instance,
                     } = tab
-                        && (mounted || agent_id.is_some())
+                        && (mounted || agent_id.is_some() || !instance.is_default())
                     {
-                        let target = PluginPanelTarget { panel_id, agent_id };
+                        let target = PluginPanelTarget {
+                            panel_id,
+                            agent_id,
+                            instance,
+                        };
+                        let tab = self.panel_tab_input(&plugin_id, &target);
+                        panel_tabs.insert((plugin_id.clone(), target.clone()), tab);
                         open_panels.insert((plugin_id, target, "explorer".into()));
                     }
                 }
@@ -4021,7 +4080,46 @@ impl State {
             workspace_id,
             workspace_name,
             open_panels,
+            panel_tabs,
         });
+    }
+
+    fn panel_tab_input(&self, plugin_id: &str, target: &PluginPanelTarget) -> PanelTabInput {
+        let tab = WorkspaceTab::PluginPanel {
+            plugin_id: plugin_id.to_owned(),
+            panel_id: target.panel_id.clone(),
+            agent_id: target.agent_id.clone(),
+            instance: target.instance.clone(),
+        };
+        let key = (
+            self.selected_workspace.clone(),
+            plugin_id.to_owned(),
+            target.clone(),
+        );
+        let opening = self.panel_openings.get(&key).cloned().unwrap_or_default();
+        PanelTabInput {
+            id: plugin_layout::tab_id(&crate::explorer::ExplorerTab::of(&WorkspaceTabSlot::Other(
+                tab,
+            ))),
+            instance: target.instance.clone(),
+            params: opening.params,
+            revision: opening.revision,
+        }
+    }
+
+    /// A panel's tab of a workspace opens, or shows again with other params.
+    pub(crate) fn note_panel_opening(
+        &mut self,
+        workspace: &str,
+        plugin_id: &str,
+        target: PluginPanelTarget,
+        params: PanelParams,
+    ) {
+        let key = (workspace.to_owned(), plugin_id.to_owned(), target);
+        let opening = self.panel_openings.entry(key).or_default();
+        opening.params = params;
+        opening.revision += 1;
+        self.layout.dirty = true;
     }
 
     /// Queues one nonblocking log read for a live plugin. The request is UI state only until the
@@ -6482,6 +6580,7 @@ impl State {
                     agent_id: None,
                     title: MOCK_COUNTER_PANEL_TITLE.to_owned(),
                     icon: None,
+                    launch: PanelLaunch::default(),
                 })
                 .collect();
         }
@@ -6489,20 +6588,22 @@ impl State {
             .iter()
             .flat_map(|plugin| plugin.panels.iter())
             .filter(|panel| {
-                panel.workspace_id == self.selected_workspace
-                    && panel.location == "workspace"
-                    && panel.agent_id.is_none()
+                panel.workspace_id == self.selected_workspace && panel.registers("workspace")
             })
-            .map(|panel| PluginPanelEntry {
-                plugin_id: panel.plugin_id.clone(),
-                panel_id: panel.panel_id.clone(),
-                agent_id: panel.agent_id.clone(),
-                title: panel.title.clone(),
-                icon: panel.icon.clone(),
+            .filter_map(|panel| {
+                Some(PluginPanelEntry {
+                    plugin_id: panel.plugin_id.clone(),
+                    panel_id: panel.panel_id.clone(),
+                    agent_id: panel.agent_id.clone(),
+                    title: panel.title.clone(),
+                    icon: panel.icon.clone(),
+                    launch: panel.launch.clone()?,
+                })
             })
             .collect()
     }
 
+    /// The panels that the Explorer's menu opens.
     pub(crate) fn explorer_plugin_panels(
         &self,
     ) -> impl Iterator<Item = &PluginWorkspacePanelSnapshot> {
@@ -6511,8 +6612,27 @@ impl State {
             .flat_map(|plugin| &plugin.panels)
             .filter(|panel| {
                 panel.workspace_id == self.selected_workspace
-                    && panel.location == "explorer"
-                    && panel.agent_id.is_none()
+                    && panel.registers("explorer")
+                    && panel.launch.is_some()
+            })
+    }
+
+    /// What a plugin registered for one of the panels that is not an agent's. It is there while
+    /// the plugin runs, also when no tab shows the panel.
+    pub(crate) fn registered_panel(
+        &self,
+        plugin_id: &str,
+        panel_id: &str,
+    ) -> Option<&PluginWorkspacePanelSnapshot> {
+        self.plugin_runtime_snapshots
+            .iter()
+            .filter(|plugin| plugin.plugin_id == plugin_id)
+            .flat_map(|plugin| plugin.panels.iter())
+            .find(|panel| {
+                panel.panel_id == panel_id
+                    && ["workspace", "explorer"]
+                        .iter()
+                        .any(|at| panel.registers(at))
             })
     }
 
@@ -6521,6 +6641,7 @@ impl State {
         plugin_id: &str,
         panel_id: &str,
         agent_id: Option<&str>,
+        instance: &PanelInstance,
         location: &str,
     ) -> Option<&PluginWorkspacePanelSnapshot> {
         self.plugin_runtime_snapshots
@@ -6532,6 +6653,7 @@ impl State {
                     && panel.panel_id == panel_id
                     && panel.location == location
                     && panel.agent_id.as_deref() == agent_id
+                    && panel.instance == *instance
             })
     }
 
@@ -6560,12 +6682,19 @@ impl State {
             plugin_id,
             panel_id,
             agent_id,
+            instance,
         } = tab
         else {
             return None;
         };
-        self.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "workspace")
-            .filter(|panel| panel.modified)
+        self.plugin_panel(
+            plugin_id,
+            panel_id,
+            agent_id.as_deref(),
+            instance,
+            "workspace",
+        )
+        .filter(|panel| panel.modified)
     }
 
     pub(crate) fn plugin_agent_available(&self, agent_id: &str) -> bool {
@@ -6579,6 +6708,7 @@ impl State {
         plugin_id: &str,
         panel_id: &str,
         agent_id: Option<&str>,
+        instance: &PanelInstance,
     ) -> String {
         if !self.live_mode
             && plugin_id == MOCK_COUNTER_PLUGIN_ID
@@ -6589,7 +6719,11 @@ impl State {
         if self.plugin_approval(plugin_id) == Some(false) {
             return tr(self.settings.lang(), "このデバイスでブロックされています").to_owned();
         }
-        self.plugin_panel(plugin_id, panel_id, agent_id, "workspace")
+        self.plugin_panel(plugin_id, panel_id, agent_id, instance, "workspace")
+            .or_else(|| {
+                let registered = self.registered_panel(plugin_id, panel_id);
+                registered.filter(|_| agent_id.is_none())
+            })
             .map(PluginWorkspacePanelSnapshot::tab_title)
             .unwrap_or_else(|| crate::command_center::plugin_name(self, plugin_id).to_owned())
     }
@@ -9603,6 +9737,7 @@ pub(crate) fn open_draft_tab(state: &mut State, draft: Option<composer::DraftCon
 }
 
 /// Validate the action before navigating. Only an agent registration keeps the action's agent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_requested_panel(
     state: &mut State,
     plugin_id: &str,
@@ -9611,6 +9746,7 @@ pub(crate) fn open_requested_panel(
     agent_id: Option<&str>,
     agent_panel: bool,
     location: &str,
+    launch: PanelLaunch,
 ) {
     if host_id(state).is_some() && !state.plugin_allowed(plugin_id) {
         return;
@@ -9636,40 +9772,84 @@ pub(crate) fn open_requested_panel(
         return;
     }
     let target = workspace.id.clone();
-    let agent_id = agent_id.filter(|_| agent_panel).map(str::to_owned);
+    let opened = PluginPanelTarget {
+        panel_id: panel_id.to_owned(),
+        agent_id: agent_id.filter(|_| agent_panel).map(str::to_owned),
+        instance: PanelInstance {
+            key: launch.key,
+            copy: 0,
+        },
+    };
     state.page = Page::Workspace;
     state.sync_settings_screen();
     select_workspace(state, &target);
-    if location == "explorer" {
-        state.explorer_open = true;
-        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
-            plugin_id: plugin_id.into(),
-            panel_id: panel_id.into(),
-            agent_id,
-        });
-    } else {
-        open_targeted_panel_tab(state, plugin_id, panel_id, agent_id);
-    }
+    open_targeted_panel_tab(
+        state,
+        plugin_id,
+        opened,
+        launch.params,
+        location == "explorer",
+    );
 }
 
+/// Opens a panel that needs no params.
 pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id: &str) {
-    open_targeted_panel_tab(state, plugin_id, panel_id, None);
+    launch_plugin_panel(state, plugin_id, panel_id, false);
+}
+
+pub(crate) fn launch_plugin_panel(
+    state: &mut State,
+    plugin_id: &str,
+    panel_id: &str,
+    explorer: bool,
+) {
+    let registered = state.registered_panel(plugin_id, panel_id);
+    let launch = registered.and_then(|panel| panel.launch.clone());
+    let launch = launch.unwrap_or_default();
+    let target = PluginPanelTarget {
+        panel_id: panel_id.to_owned(),
+        agent_id: None,
+        instance: PanelInstance {
+            key: launch.key,
+            copy: 0,
+        },
+    };
+    open_targeted_panel_tab(state, plugin_id, target, launch.params, explorer);
 }
 
 fn open_targeted_panel_tab(
     state: &mut State,
     plugin_id: &str,
-    panel_id: &str,
-    agent_id: Option<String>,
+    mut target: PluginPanelTarget,
+    params: PanelParams,
+    explorer: bool,
 ) {
-    open_workspace_tab(
-        state,
-        WorkspaceTab::PluginPanel {
-            plugin_id: plugin_id.to_owned(),
-            panel_id: panel_id.to_owned(),
+    let workspace = state.selected_workspace.clone();
+    state.adopt_panel_tab(&workspace, plugin_id, &mut target);
+    state.note_panel_opening(&workspace, plugin_id, target.clone(), params);
+    let PluginPanelTarget {
+        panel_id,
+        agent_id,
+        instance,
+    } = target;
+    let plugin_id = plugin_id.to_owned();
+    if explorer {
+        state.explorer_open = true;
+        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
             agent_id,
-        },
-    );
+            instance,
+        });
+        return;
+    }
+    let tab = WorkspaceTab::PluginPanel {
+        plugin_id,
+        panel_id,
+        agent_id,
+        instance,
+    };
+    open_workspace_tab(state, tab);
     state.notify_plugin_workspace();
 }
 
@@ -9747,17 +9927,13 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     }
     state.publish_unsaved();
     state.sync_composer_owner();
-    if let WorkspaceTab::PluginPanel {
-        plugin_id,
-        panel_id,
-        agent_id,
-    } = tab
-    {
-        let target = PluginPanelTarget {
-            panel_id: panel_id.clone(),
-            agent_id: agent_id.clone(),
+    if let WorkspaceTab::PluginPanel { .. } = tab {
+        let panel = crate::explorer::ExplorerTab::of(&WorkspaceTabSlot::Other(tab.clone()));
+        let location = match pane_id {
+            EXPLORER_PANE => "explorer",
+            _ => "workspace",
         };
-        crate::plugin_view::forget_text_inputs(state, plugin_id, &target, "workspace");
+        state.panel_closed(&state.selected_workspace.clone(), &panel, location);
         state.notify_plugin_workspace();
     }
     if let WorkspaceTab::Browser { browser_id } = tab {

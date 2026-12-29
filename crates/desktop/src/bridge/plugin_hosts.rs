@@ -243,7 +243,8 @@ impl PluginHosts {
         let own = |id: &str| own_id(id, host);
         let mut command = command.clone();
         match &mut command {
-            Command::CompactChanged(_) => {}
+            // Plugins of any host may have read one while it was displayed.
+            Command::CompactChanged(_) | Command::LayoutsChanged => {}
             Command::NavigationChanged {
                 current_screen,
                 sidebar_view,
@@ -264,12 +265,18 @@ impl PluginHosts {
                 workspace_id,
                 workspace_name,
                 open_panels,
+                panel_tabs,
                 ..
             } => {
                 let panels = std::mem::take(open_panels).into_iter();
                 let panels = panels.filter(|(_, _, place)| displayed || place == "settings");
                 *open_panels = panels
                     .filter_map(|(plugin, target, place)| Some((own(&plugin)?, target, place)))
+                    .collect();
+                *panel_tabs = std::mem::take(panel_tabs)
+                    .into_iter()
+                    .filter(|_| displayed)
+                    .filter_map(|((plugin, target), tab)| Some(((own(&plugin)?, target), tab)))
                     .collect();
                 if !displayed {
                     let id = host.unwrap_or(&self.connector.manager_id);
@@ -390,6 +397,10 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             frame,
             text,
         },
+        BridgeEvent::PluginLayoutCall(mut call) => {
+            call.plugin_id = host_plugin_id(server_id, &call.plugin_id);
+            BridgeEvent::PluginLayoutCall(call)
+        }
         BridgeEvent::PluginComposerCall(mut call) => {
             call.plugin_id = host_plugin_id(server_id, &call.plugin_id);
             BridgeEvent::PluginComposerCall(call)
@@ -433,6 +444,7 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             agent_id,
             agent_panel,
             location,
+            launch,
         } => BridgeEvent::OpenPluginPanel {
             plugin_id: host_plugin_id(server_id, &plugin_id),
             panel_id,
@@ -440,6 +452,7 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             agent_id,
             agent_panel,
             location,
+            launch,
         },
         BridgeEvent::OpenPluginBrowser {
             plugin_id,

@@ -2710,6 +2710,7 @@ fn explorer_tab_strip_scrolls_horizontally_on_vertical_wheel() {
             plugin_id: "local-example".into(),
             panel_id: format!("extra-{i}"),
             agent_id: None,
+            instance: Default::default(),
         });
     }
     let mut rt = runtime(state);
@@ -4084,6 +4085,7 @@ fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_targ
             agent,
             true,
             "workspace",
+            Default::default(),
         );
     };
     let original = state.active_tab.clone();
@@ -4101,6 +4103,7 @@ fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_targ
         plugin_id: "local-example".into(),
         panel_id: "details".into(),
         agent_id: Some(agent.into()),
+        instance: Default::default(),
     };
     let a = tab("agent-claude");
     let b = tab("agent-review");
@@ -4178,6 +4181,7 @@ fn explorer_plugin_agent_chips_select_and_close_independently() {
             Some(id),
             true,
             "explorer",
+            Default::default(),
         );
     }
     let mut rt = runtime(state);
@@ -4232,6 +4236,7 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
                 agent_id: agent_id.map(str::to_owned),
                 agent_panel: false,
                 location: location.into(),
+                launch: Default::default(),
             })
             .unwrap();
         rt.update(|state, tx| {
@@ -5262,6 +5267,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
                     "local-example",
                     "links",
                     None,
+                    &Default::default(),
                     PluginPalette::new(crate::theme::theme(true)),
                     None,
                 )
@@ -6869,6 +6875,8 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
             plugin_id: "local-example".into(),
             panel_id: "runtime".into(),
             agent_id: None,
+            instance: Default::default(),
+            launch: Some(Default::default()),
             workspace_id: String::new(),
             title: "Runtime".into(),
             tree: None,

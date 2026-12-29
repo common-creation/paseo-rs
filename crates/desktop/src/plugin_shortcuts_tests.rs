@@ -68,6 +68,8 @@ fn mount(state: &mut State, instance_id: u64, scopes: &[&str], handlers: &[&str]
         plugin_id: PLUGIN.into(),
         panel_id: id.clone(),
         agent_id: None,
+        instance: Default::default(),
+        launch: Some(Default::default()),
         workspace_id: state.selected_workspace.clone(),
         title: id.clone(),
         modified: false,
@@ -162,6 +164,7 @@ fn a_key_runs_its_action_where_the_user_is() {
             plugin_id: PLUGIN.into(),
             panel_id: "item-3".into(),
             agent_id: None,
+            instance: Default::default(),
         });
     });
     press(&mut rt, 'u', true);

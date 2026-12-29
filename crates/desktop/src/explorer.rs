@@ -45,6 +45,7 @@ pub(crate) enum ExplorerTab {
         plugin_id: String,
         panel_id: String,
         agent_id: Option<String>,
+        instance: paseo_plugin_ui::PanelInstance,
     },
     /// A tab of the workspace that is in the Explorer's pane.
     Slot(WorkspaceTabSlot),
