@@ -23,6 +23,7 @@ fn runtime() -> (Runtime<State>, Receiver<BridgeCommand>) {
         background: true,
         projected: true,
         nesting: true,
+        archive: false,
         stop: true,
     });
     rx.try_iter().for_each(drop);
@@ -409,6 +410,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
             background: true,
             projected: true,
             nesting: true,
+            archive: false,
             stop: false,
         },
     );
@@ -424,6 +426,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
             background: false,
             projected: false,
             nesting: true,
+            archive: false,
             stop: true,
         },
     );
@@ -583,6 +586,7 @@ fn page(seq: u64, before: Option<AgentTimelineCursor>) -> TrackEvent {
     TrackEvent::Page {
         parent: PARENT.into(),
         child: "research".into(),
+        descriptor: None,
         before,
         epoch: "epoch".into(),
         first: Some(cursor(seq)),
@@ -791,6 +795,7 @@ fn reconnect_clears_the_child_and_refreshes_only_supported_tracks() {
         background: false,
         projected: true,
         nesting: true,
+        archive: false,
         stop: false,
     }))
     .unwrap();
@@ -886,6 +891,191 @@ fn a_finished_provider_child_leaves_the_list_without_a_request() {
     );
     receive(&mut rt, TrackEvent::Upsert(row));
     assert!(rt.find(CHILDREN).is_none());
+}
+
+fn archiving_runtime() -> (Runtime<State>, Receiver<BridgeCommand>) {
+    let (mut rt, rx) = runtime();
+    receive(
+        &mut rt,
+        TrackEvent::Features {
+            detach: true,
+            provider: true,
+            background: true,
+            projected: true,
+            nesting: true,
+            archive: true,
+            stop: true,
+        },
+    );
+    rx.try_iter().for_each(drop);
+    (rt, rx)
+}
+
+fn finished_child(id: &str) -> ProviderSubagentDescriptor {
+    let TrackEvent::Upsert(mut row) = provider() else {
+        unreachable!()
+    };
+    row.id = id.into();
+    row.status = paseo_protocol::ProviderSubagentStatus::Completed;
+    row
+}
+
+fn archive_requests(rx: &Receiver<BridgeCommand>) -> Vec<Vec<String>> {
+    rx.try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::Track(TrackCommand::Archive { parent, children }) => {
+                assert_eq!(parent, PARENT);
+                Some(children)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn archived(asked: &[&str], done: &[&str]) -> TrackEvent {
+    TrackEvent::Archived {
+        parent: PARENT.into(),
+        asked: asked.iter().map(|id| (*id).into()).collect(),
+        archived: done
+            .iter()
+            .map(|id| paseo_protocol::ArchivedProviderSubagent {
+                subagent_id: (*id).into(),
+                archived_at: "2026-12-12T13:00:00Z".into(),
+            })
+            .collect(),
+    }
+}
+
+fn listed(rt: &Runtime<State>) -> Vec<String> {
+    let rows = rt.state.track_rows().into_iter();
+    rows.map(|row| row.id).collect()
+}
+
+#[test]
+fn a_provider_child_is_archived_by_the_daemon_from_its_row() {
+    let (mut rt, rx) = archiving_runtime();
+    receive(&mut rt, provider());
+    rt.click(CHILDREN);
+    rt.frame(1.0 / 60.0);
+    // A running child has nothing to archive.
+    assert!(rt.find("provider-row-research").is_some());
+    assert!(rt.find("archive-research").is_none());
+    let row = finished_child("research");
+    receive(&mut rt, TrackEvent::Upsert(row.clone()));
+    receive(&mut rt, TrackEvent::Upsert(finished_child("other")));
+    rt.click("archive-research");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(archive_requests(&rx), [["research"]]);
+    assert_eq!(listed(&rt), ["other"]);
+
+    // A failure brings it back and says why.
+    let command = TrackCommand::Archive {
+        parent: PARENT.into(),
+        children: vec!["research".into()],
+    };
+    let failed = TrackEvent::Finished {
+        command,
+        error: Some("offline".into()),
+    };
+    receive(&mut rt, failed);
+    assert_eq!(listed(&rt).len(), 2);
+    rt.update(|state, _| {
+        let toast = crate::sidebar_archive::take_toast(state);
+        assert_eq!(toast.as_deref(), Some("offline"));
+    });
+
+    // Once archived, neither a late update nor a list read before it shows the child again.
+    rt.update(|state, _| state.archive_provider_child(PARENT, "research"));
+    receive(&mut rt, archived(&["research"], &["research"]));
+    receive(&mut rt, TrackEvent::Upsert(row.clone()));
+    let other = finished_child("other");
+    for rows in [vec![row.clone(), other.clone()], vec![other]] {
+        let parent = PARENT.into();
+        receive(&mut rt, TrackEvent::Providers { parent, rows });
+        assert_eq!(listed(&rt), ["other"]);
+    }
+    // Its tab still names it.
+    assert!(rt.state.provider_child(PARENT, "research").is_some());
+    // Running again does.
+    receive(&mut rt, provider());
+    assert_eq!(listed(&rt).len(), 2);
+}
+
+#[test]
+fn the_bulk_archive_waits_for_provider_children_and_counts_their_failures() {
+    let (mut rt, rx) = archiving_runtime();
+    rt.update(|state, _| child_of_parent(state, crate::state::AgentStatus::Idle));
+    for id in ["a", "b"] {
+        receive(&mut rt, TrackEvent::Upsert(finished_child(id)));
+    }
+    let progress = |rt: &Runtime<State>| {
+        let archive = rt.state.archive_finished()?;
+        Some((archive.completed(), archive.total, archive.failed))
+    };
+    rt.update(|state, _| state.archive_finished_children());
+    assert_eq!(archive_requests(&rx), [["a", "b"]]);
+    assert!(listed(&rt).is_empty());
+    assert_eq!(progress(&rt), Some((0, 3, 0)));
+    rt.update(|state, _| state.finish_child_archive("agent-review", None));
+    assert_eq!(progress(&rt), Some((1, 3, 0)));
+    let failed = TrackEvent::Finished {
+        command: TrackCommand::Archive {
+            parent: PARENT.into(),
+            children: vec!["a".into(), "b".into()],
+        },
+        error: Some("offline".into()),
+    };
+    receive(&mut rt, failed);
+    assert_eq!(progress(&rt), Some((2, 2, 2)));
+    assert_eq!(listed(&rt), ["a", "b"]);
+
+    // One that the daemon found running returns without counting as a failure.
+    rt.update(|state, _| state.archive_finished_children());
+    assert_eq!(archive_requests(&rx), [["a", "b"]]);
+    receive(&mut rt, archived(&["a", "b"], &["a"]));
+    assert_eq!(progress(&rt), None);
+    assert_eq!(listed(&rt), ["b"]);
+}
+
+#[test]
+fn the_page_of_an_archived_child_describes_its_tab() {
+    let (mut rt, _rx) = archiving_runtime();
+    let mut row = finished_child("research");
+    row.title = Some("Dig".into());
+    row.archived_at = Some("2026-12-12T13:00:00Z".into());
+    let TrackEvent::Page {
+        parent,
+        child,
+        before,
+        epoch,
+        first,
+        last,
+        has_older,
+        reset,
+        entries,
+        ..
+    } = page(1, None)
+    else {
+        unreachable!()
+    };
+    receive(
+        &mut rt,
+        TrackEvent::Page {
+            descriptor: Some(Box::new(row)),
+            parent,
+            child,
+            before,
+            epoch,
+            first,
+            last,
+            has_older,
+            reset,
+            entries,
+        },
+    );
+    let child = rt.state.provider_child(PARENT, "research").unwrap();
+    assert_eq!((child.title.as_str(), child.status), ("Dig", "completed"));
+    assert!(listed(&rt).is_empty());
 }
 
 #[test]

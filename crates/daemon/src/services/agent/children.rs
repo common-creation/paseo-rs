@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use paseo_core::database::{DaemonDatabase, DatabaseResult, open_daemon_database};
 use paseo_core::timeline::{
@@ -12,8 +12,8 @@ use paseo_protocol::{
     AgentTimelineSeqRange, AgentTimelineWindow, OptionalNullable, ProviderSubagentDescriptor,
     ProviderSubagentListResponsePayload, ProviderSubagentState, ProviderSubagentStatus,
     ProviderSubagentTimelineProjection, ProviderSubagentTimelineResponsePayload,
-    ProviderSubagentTimelineRow, ProviderSubagentUpdatePayload, RequiredNullable,
-    SessionOutboundMessage,
+    ProviderSubagentTimelineRow, ProviderSubagentUpdatePayload,
+    ProviderSubagentsArchiveRequestPayload, RequiredNullable, SessionOutboundMessage,
 };
 
 use super::iso8601_utc_now;
@@ -26,6 +26,8 @@ pub(super) type Children = std::sync::Arc<tokio::sync::Mutex<ChildStore>>;
 pub(super) struct ChildStore {
     parents: HashMap<String, HashMap<String, ProviderSubagentDescriptor>>,
     retired: HashMap<String, HashSet<String>>,
+    /// When children were archived, by parent and id, as the parent's record keeps it.
+    archived: HashMap<String, BTreeMap<String, String>>,
     /// The parents whose stored history was applied.
     read: HashSet<String>,
     // Use the same incremental projection and cursor rules as the main timeline,
@@ -46,6 +48,87 @@ impl ChildStore {
                 .values()
                 .any(|child| child.status == ProviderSubagentStatus::Running)
         })
+    }
+
+    pub(super) fn knows_archived(&self, parent: &str) -> bool {
+        self.archived.contains_key(parent)
+    }
+
+    /// Takes over what the parent's record says, unless that was done before.
+    pub(super) fn remember_archived(&mut self, parent: &str, archived: &BTreeMap<String, String>) {
+        self.archived
+            .entry(parent.to_owned())
+            .or_insert_with(|| archived.clone());
+    }
+
+    fn archived_at(&self, parent: &str, id: &str) -> Option<&String> {
+        self.archived.get(parent)?.get(id)
+    }
+
+    /// A child that runs again is not archived any more. Says whether it was.
+    pub(super) fn revive(&mut self, parent: &str, id: &str) -> bool {
+        self.archived
+            .get_mut(parent)
+            .is_some_and(|archived| archived.remove(id).is_some())
+    }
+
+    /// The finished children that a request names, oldest first, with when they were archived,
+    /// and the ids of those it names that still run.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn finished(
+        &self,
+        request: &ProviderSubagentsArchiveRequestPayload,
+    ) -> (Vec<(String, Option<String>)>, Vec<String>) {
+        let (mut finished, mut running) = (Vec::new(), Vec::new());
+        for child in self.sorted(&request.parent_agent_id) {
+            let named = request
+                .subagent_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&child.id));
+            let started = match &request.parent_subagent_id {
+                OptionalNullable::Missing => true,
+                OptionalNullable::Null => child.parent_subagent_id.is_none(),
+                OptionalNullable::Value(id) => child.parent_subagent_id.as_ref() == Some(id),
+            };
+            if !named || !started {
+                continue;
+            }
+            if child.status == ProviderSubagentStatus::Running {
+                running.push(child.id.clone());
+            } else {
+                finished.push((child.id.clone(), child.archived_at.clone()));
+            }
+        }
+        (finished, running)
+    }
+
+    pub(super) fn archive(
+        &mut self,
+        parent: &str,
+        ids: &[String],
+        at: &str,
+    ) -> Vec<SessionOutboundMessage> {
+        let archived = self.archived.entry(parent.to_owned()).or_default();
+        let children = self.parents.entry(parent.to_owned()).or_default();
+        let mut messages = Vec::new();
+        for id in ids {
+            let Some(child) = children.get_mut(id) else {
+                continue;
+            };
+            archived.insert(id.clone(), at.to_owned());
+            child.archived_at = Some(at.to_owned());
+            messages.push(update(ProviderSubagentUpdatePayload::Upsert {
+                subscription_id: None,
+                subagent: child.clone(),
+            }));
+        }
+        messages
+    }
+
+    fn sorted(&self, parent: &str) -> Vec<&ProviderSubagentDescriptor> {
+        let mut children: Vec<_> = self.parents.get(parent).into_iter().flatten().collect();
+        children.sort_by(|(_, a), (_, b)| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        children.into_iter().map(|(_, child)| child).collect()
     }
 
     pub(super) fn retire(
@@ -176,6 +259,10 @@ impl ChildStore {
         state: ProviderSubagentState,
         now: String,
     ) -> Vec<SessionOutboundMessage> {
+        // One that a history shows running first is archived again once it finishes there.
+        let archived_at = (state.status != ProviderSubagentStatus::Running)
+            .then(|| self.archived_at(parent, &state.id).cloned())
+            .flatten();
         let children = self.parents.entry(parent.to_owned()).or_default();
         let previous = children.get(&state.id);
         let known =
@@ -196,6 +283,7 @@ impl ChildStore {
             tool_call_id: known(state.tool_call_id, |d| &d.tool_call_id),
             cwd: known(state.cwd, |d| &d.cwd),
             subtitle: known(state.subtitle, |d| &d.subtitle),
+            archived_at,
         };
         children.insert(descriptor.id.clone(), descriptor.clone());
         vec![update(ProviderSubagentUpdatePayload::Upsert {
@@ -275,13 +363,16 @@ impl ChildStore {
         request_id: String,
         parent_agent_id: String,
         known: bool,
+        include_archived: bool,
     ) -> SessionOutboundMessage {
         let mut subagents = Vec::new();
         let error = if known {
-            if let Some(children) = self.parents.get(&parent_agent_id) {
-                subagents.extend(children.values().cloned());
-                subagents.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
-            }
+            let children = self.sorted(&parent_agent_id).into_iter();
+            subagents.extend(
+                children
+                    .filter(|child| include_archived || child.archived_at.is_none())
+                    .cloned(),
+            );
             RequiredNullable::null()
         } else {
             RequiredNullable::value(format!("Unknown agent '{parent_agent_id}'"))
@@ -333,6 +424,7 @@ impl ChildStore {
             },
             has_older: false,
             has_newer: false,
+            descriptor: OptionalNullable::Null,
             rows: Vec::new(),
             error: RequiredNullable::null(),
         };
@@ -404,6 +496,7 @@ impl ChildStore {
             .collect::<serde_json::Result<_>>()
             .map_err(|e| e.to_string())?;
         result.provider = RequiredNullable::value(descriptor.provider.clone());
+        result.descriptor = OptionalNullable::Value(descriptor.clone());
         result.epoch = page.epoch;
         result.projection = Some(ProviderSubagentTimelineProjection::Projected);
         result.window = AgentTimelineWindow {
@@ -587,6 +680,62 @@ mod tests {
     }
 
     #[test]
+    fn only_finished_children_are_archived_until_they_run_again() {
+        use ProviderSubagentStatus::{Completed, Failed, Running};
+        let state = |id: &str, parent: Option<&str>, status| ProviderSubagentState {
+            id: id.into(),
+            parent_subagent_id: parent.map(str::to_owned),
+            title: None,
+            description: None,
+            status,
+            tool_call_id: None,
+            subtitle: None,
+            cwd: None,
+        };
+        let mut children = ChildStore::default();
+        children.remember_archived("root", &BTreeMap::new());
+        for (id, parent, status) in [
+            ("a", None, Completed),
+            ("b", None, Running),
+            ("c", Some("a"), Failed),
+        ] {
+            children.upsert("root", "claude".into(), state(id, parent, status));
+        }
+        let request = |ids: Option<&[&str]>, parent| ProviderSubagentsArchiveRequestPayload {
+            request_id: "r".into(),
+            parent_agent_id: "root".into(),
+            subagent_ids: ids.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect()),
+            parent_subagent_id: parent,
+        };
+        let finished = |children: &ChildStore, ids, parent| {
+            let (finished, running) = children.finished(&request(ids, parent));
+            let ids: Vec<_> = finished.into_iter().map(|(id, _)| id).collect();
+            (ids.join(","), running.join(","))
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let any = || OptionalNullable::Missing;
+        assert_eq!(finished(&children, None, any()), pair("a,c", "b"));
+        assert_eq!(
+            finished(&children, None, OptionalNullable::Null),
+            pair("a", "b")
+        );
+        let of_a = OptionalNullable::Value("a".to_owned());
+        assert_eq!(finished(&children, None, of_a), pair("c", ""));
+        assert_eq!(finished(&children, Some(&["c", "x"]), any()), pair("c", ""));
+
+        assert_eq!(children.archive("root", &["a".into()], "then").len(), 1);
+        let at = |children: &ChildStore| children.parents["root"]["a"].archived_at.clone();
+        // A late word about a finished child changes nothing; running again does.
+        children.upsert("root", "claude".into(), state("a", None, Completed));
+        assert_eq!(at(&children).as_deref(), Some("then"));
+        assert!(children.revive("root", "a"));
+        children.upsert("root", "claude".into(), state("a", None, Running));
+        assert_eq!(at(&children), None);
+        children.upsert("root", "claude".into(), state("a", None, Completed));
+        assert_eq!(at(&children), None);
+    }
+
+    #[test]
     fn an_empty_text_removes_what_is_known_of_a_child() {
         let mut children = ChildStore::default();
         let mut told = |parent: Option<&str>, title: Option<&str>| {
@@ -655,7 +804,7 @@ mod tests {
             },
         );
         let SessionOutboundMessage::ProviderSubagentListResponse { payload } =
-            children.list("r".into(), "parent".into(), true)
+            children.list("r".into(), "parent".into(), true, false)
         else {
             panic!()
         };

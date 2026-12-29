@@ -4327,6 +4327,9 @@ pub struct ProviderSubagentDescriptor {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    /// When it was archived. An active one has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -4363,6 +4366,42 @@ pub struct ProviderSubagentListResponsePayload {
     pub request_id: String,
     pub parent_agent_id: String,
     pub subagents: Vec<ProviderSubagentDescriptor>,
+    pub error: RequiredNullable<String>,
+}
+
+/// `agent.provider_subagents.archive.request`: archives the finished ones, of all or of those
+/// that `subagent_ids` and `parent_subagent_id` name.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentsArchiveRequestPayload {
+    pub request_id: String,
+    pub parent_agent_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_ids: Option<Vec<String>>,
+    /// Null names those that the agent itself started.
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub parent_subagent_id: OptionalNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedProviderSubagent {
+    pub subagent_id: String,
+    pub archived_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSubagentsArchiveResponsePayload {
+    pub request_id: String,
+    pub parent_agent_id: String,
+    pub archived: Vec<ArchivedProviderSubagent>,
+    /// Those that still run.
+    pub skipped_ids: Vec<String>,
     pub error: RequiredNullable<String>,
 }
 
@@ -4423,6 +4462,9 @@ pub struct ProviderSubagentTimelineResponsePayload {
     pub window: AgentTimelineWindow,
     pub has_older: bool,
     pub has_newer: bool,
+    /// The list leaves archived ones out, so the page describes its subagent.
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub descriptor: OptionalNullable<ProviderSubagentDescriptor>,
     pub rows: Vec<ProviderSubagentTimelineRow>,
     pub error: RequiredNullable<String>,
 }

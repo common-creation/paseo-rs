@@ -538,6 +538,72 @@ async fn imports_child_once_and_rehydrates_it_after_restart_with_existing_root()
         assert_eq!(resumed["agentId"], *id, "{resumed}");
         check_imported_child(&mut f.client, id).await;
     }
+    archives_the_child_for_good(f, id).await;
+}
+
+/// The provider keeps the child, so the daemon has to remember that it was archived.
+async fn archives_the_child_for_good(mut f: Fixture, id: &Value) {
+    let list = |archived: bool| {
+        json!({"type":"agent.provider_subagents.list.request","parentAgentId":id,
+            "includeArchived":archived})
+    };
+    let listed = "agent.provider_subagents.list.response";
+    let updates = json!({"type":"session.events.set_subscription.request",
+        "events":["agent.provider_subagents.update"]});
+    let subscribed = "session.events.set_subscription.response";
+    f.client.request(updates.clone(), subscribed).await;
+    let archive = json!({"type":"agent.provider_subagents.archive.request","parentAgentId":id});
+    let answered = "agent.provider_subagents.archive.response";
+    let none = f
+        .client
+        .request(
+            json!({"type":"agent.provider_subagents.archive.request","parentAgentId":id,
+                "parentSubagentId":"other"}),
+            answered,
+        )
+        .await;
+    assert_eq!(none["archived"], json!([]), "{none}");
+    let reply = f.client.request(archive.clone(), answered).await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    assert_eq!(reply["skippedIds"], json!([]));
+    let archived = reply["archived"].clone();
+    assert_eq!(archived[0]["subagentId"], "toolu_task_1");
+    // This client never said that it knows archived children.
+    let update = f.client.event("agent.provider_subagents.update").await;
+    assert_eq!(update["kind"], "remove", "{update}");
+    assert_eq!(update["subagentId"], "toolu_task_1");
+    let unknown = json!({"type":"agent.provider_subagents.archive.request",
+        "parentAgentId":"missing"});
+    let unknown = f.client.request(unknown, answered).await;
+    assert_eq!(unknown["error"], "Unknown agent 'missing'");
+
+    for restart in [false, true] {
+        if restart {
+            f.daemon.shutdown().await.unwrap();
+            f.daemon = start(f.home.path()).await;
+            f.client = Client::connect(&f.daemon, None).await;
+            let resume = json!({"type":"resume_agent_request",
+                "handle":{"provider":"claude","sessionId":SESSION}});
+            f.client.request(resume, "status").await;
+        }
+        let active = f.client.request(list(false), listed).await;
+        assert_eq!(active["subagents"], json!([]), "restart {restart}");
+        let all = f.client.request(list(true), listed).await;
+        let child = &all["subagents"][0];
+        assert_eq!(child["archivedAt"], archived[0]["archivedAt"], "{all}");
+        let page = f
+            .client
+            .request(
+                json!({"type":"agent.provider_subagents.timeline.get.request",
+                    "parentAgentId":id,"subagentId":"toolu_task_1"}),
+                "agent.provider_subagents.timeline.get.response",
+            )
+            .await;
+        assert_eq!(page["descriptor"], *child);
+        assert_eq!(page["rows"].as_array().unwrap().len(), 2);
+        let again = f.client.request(archive.clone(), answered).await;
+        assert_eq!(again["archived"], archived);
+    }
     f.daemon.shutdown().await.unwrap();
 }
 

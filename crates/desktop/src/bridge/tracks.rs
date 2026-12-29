@@ -2,8 +2,8 @@
 //! responses reach the UI in wire order. Never call request() on that socket.
 use super::*;
 use paseo_protocol::{
-    AgentBackgroundWorkItem, ProviderSubagentDescriptor, ProviderSubagentTimelineResponsePayload,
-    ProviderSubagentUpdatePayload,
+    AgentBackgroundWorkItem, ArchivedProviderSubagent, ProviderSubagentDescriptor,
+    ProviderSubagentTimelineResponsePayload, ProviderSubagentUpdatePayload,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,11 @@ pub enum TrackCommand {
         child: String,
         before: Option<AgentTimelineCursor>,
     },
+    /// Archives finished provider children on the daemon.
+    Archive {
+        parent: String,
+        children: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +42,7 @@ pub enum TrackEvent {
         detach: bool,
         projected: bool,
         nesting: bool,
+        archive: bool,
     },
     Providers {
         parent: String,
@@ -55,9 +61,17 @@ pub enum TrackEvent {
         command: TrackCommand,
         error: Option<String>,
     },
+    /// The daemon answered an archive of the `asked` children: it leaves out what still runs.
+    Archived {
+        parent: String,
+        asked: Vec<String>,
+        archived: Vec<ArchivedProviderSubagent>,
+    },
     Page {
         parent: String,
         child: String,
+        /// Describes the child even when the list leaves it out, being archived.
+        descriptor: Option<Box<ProviderSubagentDescriptor>>,
         before: Option<AgentTimelineCursor>,
         epoch: String,
         first: Option<AgentTimelineCursor>,
@@ -97,6 +111,7 @@ pub(super) fn features(client: &DaemonClient) -> TrackEvent {
         stop: supports(client, "agentBackgroundWorkStop"),
         projected: supports(client, "projectedSubagentTimeline"),
         nesting: supports(client, "providerSubagentNesting"),
+        archive: supports(client, "providerSubagentArchive"),
     }
 }
 
@@ -159,6 +174,9 @@ impl Requests {
                     before.clone(),
                     Some(TIMELINE_HISTORY_LIMIT),
                 )
+            }
+            TrackCommand::Archive { parent, children } => {
+                paseo_client::archive_provider_subagents_request(&id, parent, children.clone())
             }
         };
         self.pending.insert(
@@ -231,6 +249,9 @@ impl Requests {
             M::AgentBackgroundWorkListResponse { payload } => (&payload.request_id, &payload.error),
             M::AgentBackgroundWorkStopResponse { payload } => (&payload.request_id, &payload.error),
             M::AgentDetachResponse { payload } => (&payload.request_id, &payload.error),
+            M::ProviderSubagentsArchiveResponse { payload } => {
+                (&payload.request_id, &payload.error)
+            }
             _ => return None,
         };
         let (command, _) = self.pending.remove(id)?;
@@ -273,6 +294,14 @@ impl Requests {
             ) if parent == &payload.agent_id && item == &payload.item_id => TrackEvent::Finished {
                 command,
                 error: None,
+            },
+            (
+                TrackCommand::Archive { parent, children },
+                M::ProviderSubagentsArchiveResponse { payload },
+            ) if parent == &payload.parent_agent_id => TrackEvent::Archived {
+                parent: parent.clone(),
+                asked: children.clone(),
+                archived: payload.archived.clone(),
             },
             (TrackCommand::Detach { child, .. }, M::AgentDetachResponse { payload })
                 if child == &payload.agent_id =>
@@ -344,6 +373,7 @@ fn page(
     TrackEvent::Page {
         parent: payload.parent_agent_id.clone(),
         child: payload.subagent_id.clone(),
+        descriptor: payload.descriptor.as_value().cloned().map(Box::new),
         epoch: payload.epoch.clone(),
         before,
         entries,
@@ -447,6 +477,14 @@ mod tests {
             item: "task".into(),
             token: "token".into(),
         });
+        let archive = requests.start(TrackCommand::Archive {
+            parent: "parent".into(),
+            children: vec!["child".into()],
+        });
+        assert!(
+            matches!(archive, SessionInboundMessage::ArchiveProviderSubagents(payload)
+            if payload.parent_agent_id == "parent" && payload.subagent_ids == Some(vec!["child".into()]))
+        );
         assert!(
             matches!(stop, SessionInboundMessage::StopBackgroundWork { agent_id, item_id, stop_token, .. }
             if agent_id == "parent" && item_id == "task" && stop_token == "token")

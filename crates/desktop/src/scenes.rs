@@ -181,6 +181,7 @@ fn composer_tracks_scene(state: &mut State) {
         background: true,
         projected: true,
         nesting: true,
+        archive: true,
         stop: true,
     });
     let parent = state.selected_agent.clone();

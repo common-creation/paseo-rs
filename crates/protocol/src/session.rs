@@ -975,6 +975,13 @@ pub struct HelloCapabilities {
         skip_serializing_if = "Option::is_none"
     )]
     pub background_agents: Option<bool>,
+    /// Takes updates of archived subagents. Others are told that such a subagent is gone.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_subagent_archive: Option<bool>,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",
@@ -1622,7 +1629,16 @@ pub enum SessionInboundMessage {
     ListProviderSubagents {
         request_id: String,
         parent_agent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        include_archived: Option<bool>,
     },
+    /// Needs the feature `providerSubagentArchive`.
+    #[serde(rename = "agent.provider_subagents.archive.request")]
+    ArchiveProviderSubagents(Box<ProviderSubagentsArchiveRequestPayload>),
     #[serde(rename = "agent.provider_subagents.timeline.get.request")]
     FetchProviderSubagentTimeline {
         request_id: String,
@@ -2538,6 +2554,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "agent.provider_subagents.list.response")]
     ProviderSubagentListResponse {
         payload: Box<ProviderSubagentListResponsePayload>,
+    },
+    #[serde(rename = "agent.provider_subagents.archive.response")]
+    ProviderSubagentsArchiveResponse {
+        payload: Box<ProviderSubagentsArchiveResponsePayload>,
     },
     #[serde(rename = "agent.provider_subagents.timeline.get.response")]
     ProviderSubagentTimelineResponse {
@@ -4125,6 +4145,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "projectedSubagentTimeline"
             | "wholeTurnTimeline"
             | "providerSubagentNesting"
+            | "providerSubagentArchive"
             | "workspacePinning"
             | WORKSPACE_MARK_UNREAD_FEATURE
             | "hubRelationship"
@@ -5831,6 +5852,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "resume_agent_request"
                         | "refresh_agent_request"
                         | "agent.provider_subagents.list.request"
+                        | "agent.provider_subagents.archive.request"
                         | "agent.provider_subagents.timeline.get.request"
                         | "agent.detach.request"
                         | "agent.background_work.list.request"
@@ -6144,6 +6166,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "set_agent_feature_response"
                     | "agent.config.apply.response"
                     | "agent.provider_subagents.list.response"
+                    | "agent.provider_subagents.archive.response"
                     | "agent.provider_subagents.timeline.get.response"
                     | "agent.background_work.list.response"
                     | "agent.background_work.stop.response"
@@ -6620,6 +6643,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ArchiveProviderSubagents(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
         | SessionInboundMessage::UnarchiveAgent { request_id, .. }

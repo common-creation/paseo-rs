@@ -630,6 +630,7 @@ impl SubscriptionRegistry {
 pub(crate) struct DeliveryCapabilities {
     pub(crate) plugin_binary_payloads: bool,
     pub(crate) background_agents: bool,
+    pub(crate) provider_subagent_archive: bool,
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
@@ -1794,6 +1795,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::RenameTerminal(_)
         | SessionInboundMessage::TerminalInput(_)
         | SessionInboundMessage::KillTerminal(_)
+        | SessionInboundMessage::ArchiveProviderSubagents(_)
         | SessionInboundMessage::CheckoutPrCreate(_)
         | SessionInboundMessage::CheckoutPrMerge(_)
         | SessionInboundMessage::CheckoutForgeSetAutoMerge(_)
@@ -1926,6 +1928,9 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
+        SessionInboundMessage::ArchiveProviderSubagents(_) => {
+            "agent.provider_subagents.archive.request"
+        }
         SessionInboundMessage::ListProviderSubagents { .. } => {
             "agent.provider_subagents.list.request"
         }
@@ -2231,6 +2236,7 @@ pub(crate) fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str
         SessionInboundMessage::ImportAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ArchiveProviderSubagents(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
         | SessionInboundMessage::UnarchiveAgent { request_id, .. }
@@ -4033,14 +4039,19 @@ fn request_handler(
         SessionInboundMessage::ListProviderSubagents {
             request_id,
             parent_agent_id,
+            include_archived,
         } => {
             ctx.send_session(
                 services
                     .agent
-                    .list_children(request_id, parent_agent_id)
+                    .list_children(request_id, parent_agent_id, include_archived == Some(true))
                     .await,
             )
             .await;
+        }
+        SessionInboundMessage::ArchiveProviderSubagents(payload) => {
+            ctx.send_session(services.agent.archive_children(*payload).await)
+                .await;
         }
         SessionInboundMessage::FetchProviderSubagentTimeline {
             request_id,
@@ -4416,6 +4427,7 @@ mod subscription_ownership_tests {
             SessionInboundMessage::ListProviderSubagents {
                 request_id: "list".into(),
                 parent_agent_id: "a".into(),
+                include_archived: None,
             },
             SessionInboundMessage::FetchProviderSubagentTimeline {
                 request_id: "timeline".into(),
