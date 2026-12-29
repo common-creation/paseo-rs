@@ -1621,6 +1621,14 @@ impl DaemonClient {
         server_feature(&self.server_info, WORKSPACE_ARCHIVE_WARNINGS_FEATURE)
     }
 
+    /// Whether the host lists its archived workspaces.
+    pub fn supports_workspace_archive_list(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::WORKSPACE_ARCHIVE_LIST_FEATURE,
+        )
+    }
+
     pub fn supports_workspace_archive_undo(&self) -> bool {
         server_feature(&self.server_info, WORKSPACE_ARCHIVE_UNDO_FEATURE)
     }

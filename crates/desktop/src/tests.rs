@@ -1548,6 +1548,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center",
             "command-center-plugins",
             "command-center-archived",
+            "archived-workspace",
             "import-session",
             "composer-attachments",
             "composer-workspace-file",
@@ -1663,6 +1664,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         }
         if name.starts_with("schedules-") {
             assert!(rt.find("schedules-pane").is_some());
+            continue;
+        }
+        if name == "archived-workspace" {
+            assert!(rt.find("workspace-recovery-action").is_some());
+            assert!(rt.find("workspace-tabs").is_none());
             continue;
         }
         if name.starts_with("new-workspace-form") || name == "host-chooser" {

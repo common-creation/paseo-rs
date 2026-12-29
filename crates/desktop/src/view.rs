@@ -26,7 +26,7 @@ mod schedules;
 pub(crate) mod session;
 pub(crate) mod settings;
 mod setup;
-mod sidebar;
+pub(crate) mod sidebar;
 pub(crate) mod terminal;
 mod theme_picker;
 mod tracks;
@@ -297,7 +297,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     state.chats.begin(chrome);
     let body = match state.page {
-        Page::Workspace | Page::Schedules | Page::PluginScreen(_) => {
+        Page::Workspace | Page::Schedules | Page::PluginScreen(_) | Page::ArchivedWorkspace => {
             let sidebar = state
                 .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
@@ -311,6 +311,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 let pane = if let Page::PluginScreen(route) = &state.page {
                     state.chats.place.set(crate::agent_chat::Place::Screen);
                     plugin_screen(state, route, t, chrome)
+                } else if state.page == Page::ArchivedWorkspace {
+                    crate::archived_workspace::pane(state, t, chrome)
                 } else {
                     schedules::schedules_pane(state, t, chrome)
                 };

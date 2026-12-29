@@ -162,6 +162,14 @@ pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry)
         state.retry_archived_timeline(&agent_id);
         return;
     }
+    if let Some(id) = row.workspace_id.as_ref()
+        && row.has_workspace_placement
+        && !state.workspaces.iter().any(|ws| ws.id == *id)
+    {
+        let archived_at = row.archive.as_ref().map(|archive| archive.at.clone());
+        crate::archived_workspace::open(state, id, Some(row.clone()), archived_at);
+        return;
+    }
     let workspace = state
         .workspaces
         .iter()

@@ -1333,6 +1333,9 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
     if state.open_menu.is_none() && state.file_find_key(event, tx) {
         return true;
     }
+    if crate::archived_workspace::key(state, event, tx) {
+        return true;
+    }
     let Some(binding) = BINDINGS
         .iter()
         .find(|b| !matches!(b.action, Fallback) && b.matches(state, event, tx))

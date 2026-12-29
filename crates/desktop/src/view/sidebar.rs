@@ -107,7 +107,7 @@ fn separator(t: &Theme) -> El {
 }
 
 /// The sidebar toggle next to the traffic lights (upstream `WindowSidebarMenuToggle`).
-pub(super) fn sidebar_toggle(state: &State, t: &Theme) -> El {
+pub(crate) fn sidebar_toggle(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let label = if state.sidebar_open {
         tr(lang, "サイドバーを閉じる")
@@ -1856,7 +1856,8 @@ fn workspace_row(
         && if selecting {
             archive::selected(state, &workspace.id)
         } else {
-            workspace.id == state.selected_workspace
+            // An archived workspace has no row of its own.
+            workspace.id == state.selected_workspace && state.page != Page::ArchivedWorkspace
         };
     let busy = current && archive::row_busy(state, workspace);
     let bucket = effective_status(workspace);
@@ -3274,7 +3275,7 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit, layer)
 }
 
-pub(super) fn connection_status(state: &State, t: &Theme) -> El {
+pub(crate) fn connection_status(state: &State, t: &Theme) -> El {
     host_button(state, t).on_press(sidebar_actions::manage_hosts)
 }
 

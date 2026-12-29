@@ -780,11 +780,6 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
             reveal_active_command(state, tx);
             return;
         }
-        // Without a session there is nothing to read, so restore it.
-        CommandResult::ArchivedWorkspace(ws) if ws.agent.is_none() => {
-            archived::unarchive(state, result);
-            return;
-        }
         _ => {}
     }
     close_command_center(state);
@@ -800,14 +795,14 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         CommandResult::Workspace { workspace_id, .. } => {
             sidebar_actions::open_workspace(state, workspace_id)
         }
-        CommandResult::ArchivedAgent(entry)
-        | CommandResult::ArchivedWorkspace(archived::ArchivedWorkspace {
-            agent: Some(entry),
-            ..
-        }) => crate::internal_link::open_archived(state, entry),
-        CommandResult::ShowArchived
-        | CommandResult::ShowArchivedAgents
-        | CommandResult::ArchivedWorkspace(_) => unreachable!(),
+        CommandResult::ArchivedAgent(entry) => crate::internal_link::open_archived(state, entry),
+        CommandResult::ArchivedWorkspace(ws) => crate::archived_workspace::open(
+            state,
+            &ws.id,
+            ws.agent.as_deref().cloned(),
+            Some(ws.at.clone()),
+        ),
+        CommandResult::ShowArchived | CommandResult::ShowArchivedAgents => unreachable!(),
         CommandResult::Action(action) => match &action.kind {
             ActionKind::Sublist(_) => unreachable!(),
             ActionKind::Plugin {

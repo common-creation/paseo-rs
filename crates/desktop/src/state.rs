@@ -349,6 +349,8 @@ pub enum Page {
     Workspace,
     Schedules,
     PluginScreen(PluginScreenRoute),
+    /// A workspace that is archived. `HistoryControls::archived_view` says which.
+    ArchivedWorkspace,
     Settings,
 }
 
@@ -1002,6 +1004,7 @@ pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
     pub archived_reads: BTreeMap<String, HistoryReply<crate::bridge::ArchivedTimelinePage>>,
     pub recovery: WorkspaceRecovery,
+    pub archived_view: Option<crate::archived_workspace::ArchivedView>,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
     pub archived_workspace: Option<String>,
@@ -6924,15 +6927,17 @@ impl State {
     /// them in use (upstream `isCommandCenterTarget`).
     pub(crate) fn focused_composer_key(&self) -> Option<ComposerDraftKey> {
         let chat = self.chat_composer_key();
-        let covered = matches!(self.page, Page::Schedules | Page::PluginScreen(_))
-            || self.remote_agent.is_none()
-                && match &self.active_tab {
-                    ActiveTab::Agent => false,
-                    ActiveTab::Other(tab) => !matches!(
-                        tab,
-                        WorkspaceTab::NewAgent { .. } | WorkspaceTab::NewWorkspace { .. }
-                    ),
-                };
+        let covered = matches!(
+            self.page,
+            Page::Schedules | Page::PluginScreen(_) | Page::ArchivedWorkspace
+        ) || self.remote_agent.is_none()
+            && match &self.active_tab {
+                ActiveTab::Agent => false,
+                ActiveTab::Other(tab) => !matches!(
+                    tab,
+                    WorkspaceTab::NewAgent { .. } | WorkspaceTab::NewWorkspace { .. }
+                ),
+            };
         chat.or_else(|| self.workspace_composer_key().filter(|_| !covered))
     }
 

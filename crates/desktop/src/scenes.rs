@@ -1865,6 +1865,18 @@ fn archived_workspaces() -> Vec<paseo_protocol::ArchivedWorkspacePayload> {
     .collect()
 }
 
+/// An archived workspace, opened without unarchiving it.
+fn archived_workspace(state: &mut State) {
+    default_scene(state);
+    crate::archived_workspace::scene(
+        state,
+        "ブックマーク同期の修正",
+        "fix/bookmarks",
+        "2026-12-13T10:24:00Z",
+        "2026-12-15T12:00:00Z",
+    );
+}
+
 fn sidebar_archived(state: &mut State) {
     default_scene(state);
     // Leave enough space for the entire group in the snapshot viewport.
@@ -2682,6 +2694,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("command-center-plugins", command_center_plugins),
     ("command-center-archived", command_center_archived),
+    ("archived-workspace", archived_workspace),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
     ("composer-workspace-file", |state| {

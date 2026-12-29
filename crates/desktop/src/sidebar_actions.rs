@@ -485,6 +485,7 @@ pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
         | crate::view::add_project::poll(state, tx)
         | state.poll_onboarding(tx)
         | poll_recovery(state)
+        | crate::archived_workspace::poll(state, tx)
         | crate::command_center::archived::poll_head(state)
         | poll_history_requests(state, tx)
 }
@@ -603,6 +604,8 @@ fn poll_recovery(state: &mut State) -> bool {
                 state.sidebar_archived.retain(|ws| ws.workspace_id != id);
                 request_sidebar_archives(state);
             }
+            Err(message)
+                if crate::archived_workspace::restore_failed(state, &id, tr(lang, &message)) => {}
             Err(message) if message == "ワークスペースを復元できませんでした" => {
                 crate::sidebar_archive::toast(
                     state,

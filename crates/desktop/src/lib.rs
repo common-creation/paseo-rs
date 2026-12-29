@@ -16,6 +16,7 @@ mod agent_profile_appearance;
 mod agent_usage;
 mod app_icon;
 mod archive_warnings;
+mod archived_workspace;
 mod autocomplete;
 pub mod bridge;
 mod bridge_composer;

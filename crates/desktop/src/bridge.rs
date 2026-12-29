@@ -188,6 +188,13 @@ pub type BridgeWaker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Debug)]
 pub struct ProjectReply<T>(Arc<Sender<T>>);
 
+/// How an archived workspace would come back, and when it was archived if the host says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceInspection {
+    pub state: paseo_protocol::WorkspaceRecoveryState,
+    pub archived_at: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoveProjectError {
     /// The host changed nothing, because these workspaces have something to lose.
@@ -856,6 +863,11 @@ pub enum BridgeCommand {
         query: Option<String>,
         include_background: Option<bool>,
         reply: ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+    },
+    /// Asks how an archived workspace would come back.
+    InspectWorkspaceRecovery {
+        workspace_id: String,
+        reply: ProjectReply<Result<WorkspaceInspection, String>>,
     },
     RecoverWorkspace {
         workspace_id: String,
@@ -1705,6 +1717,9 @@ impl std::fmt::Debug for BridgeCommand {
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::FetchArchivedTimeline { .. } => formatter.write_str("FetchArchivedTimeline"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
+            Self::InspectWorkspaceRecovery { .. } => {
+                formatter.write_str("InspectWorkspaceRecovery")
+            }
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
             Self::ListImportSessions { generation, .. } => formatter
                 .debug_struct("ListImportSessions")
@@ -5466,6 +5481,11 @@ pub(crate) enum ControlCommand {
         ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
         BridgeWaker,
     ),
+    InspectRecovery(
+        String,
+        ProjectReply<Result<WorkspaceInspection, String>>,
+        BridgeWaker,
+    ),
     RecoverWorkspace(String, ProjectReply<Result<(), String>>, BridgeWaker),
     ArchiveAgents(Vec<String>),
     RenameAgent(String, String),
@@ -7187,6 +7207,10 @@ fn drain_disconnected_commands(
                 waker();
             }
             Ok(BridgeCommand::ListArchivedWorkspaces { reply, .. }) => {
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
+                waker();
+            }
+            Ok(BridgeCommand::InspectWorkspaceRecovery { reply, .. }) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
@@ -10532,6 +10556,13 @@ async fn run_connected(
                                         waker();
                                     }
                                 }
+                                Ok(BridgeCommand::InspectWorkspaceRecovery { workspace_id, reply }) => {
+                                    if let Err(error) = control_commands.try_send(ControlCommand::InspectRecovery(workspace_id, reply, waker.clone()))
+                                        && let ControlCommand::InspectRecovery(_, reply, _) = error.into_inner() {
+                                        reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
+                                        waker();
+                                    }
+                                }
                                 Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
                                     if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
                                         && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
@@ -12648,6 +12679,11 @@ async fn control_loop(
             }
             ControlCommand::ListArchivedWorkspaces(query, include_background, reply, wake) => {
                 reply.send(recovery::list(lang, &mut client, query, include_background).await);
+                wake();
+                Vec::new()
+            }
+            ControlCommand::InspectRecovery(workspace_id, reply, wake) => {
+                reply.send(recovery::inspect(lang, &mut client, &workspace_id).await);
                 wake();
                 Vec::new()
             }

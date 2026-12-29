@@ -2853,8 +2853,9 @@ fn archive_replacement_retains_selection_and_enter_uses_rendered_agent() {
         matches!(&updated[1], CommandResult::ArchivedWorkspace(ws) if ws.agent.as_ref().unwrap().agent_id == "new")
     );
     command_center::choose_active_command(&mut state, &mut rune::Tx::default());
-    let tabs: Vec<_> = state.history_controls.archived_tabs.keys().collect();
-    assert_eq!(tabs, ["old"], "opens it read-only");
+    assert_eq!(state.page, Page::ArchivedWorkspace);
+    let agent = crate::archived_workspace::awaited_agent(&state);
+    assert_eq!(agent, Some("old"), "the one the row showed");
     assert!(state.history_controls.reopening.is_none());
 }
 
@@ -3600,16 +3601,16 @@ fn archived_tab_lists_agents_then_workspaces() {
         Some(5)
     );
 
-    // Reading a session does not restore its workspace.
+    // Opening an archived workspace does not restore it.
     commands.try_iter().for_each(drop);
     rt.click("command-center-archived-read");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.command_center.is_none());
-    assert!(rt.find("tab-archived-past").is_some());
+    assert!(rt.find("archived-workspace").is_some());
     let sent: Vec<_> = commands.try_iter().collect();
     assert!(sent.iter().any(|command| matches!(
         command,
-        BridgeCommand::FetchArchivedTimeline { agent_id, .. } if agent_id == "past"
+        BridgeCommand::InspectWorkspaceRecovery { workspace_id, .. } if workspace_id == "read"
     )));
     assert!(!sent.iter().any(|command| matches!(
         command,
