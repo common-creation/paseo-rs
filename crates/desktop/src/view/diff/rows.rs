@@ -107,6 +107,18 @@ impl Rows {
         self.layout
     }
 
+    /// The rows with the headers of the files.
+    pub(super) fn headers(&self) -> impl Iterator<Item = usize> {
+        let rows = self.rows.iter().enumerate();
+        let headers = rows.filter(|(_, row)| matches!(row.kind, Kind::File));
+        headers.map(|(index, _)| index)
+    }
+
+    /// Which of the files a row is of.
+    pub(super) fn file_index(&self, index: usize) -> usize {
+        self.rows[index].file
+    }
+
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }

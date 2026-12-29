@@ -12,6 +12,7 @@ use crate::{
 };
 use paseo_protocol::{CheckoutDiffMode, OptionalNullable};
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -125,7 +126,7 @@ pub(crate) struct DiffMenu {
 }
 
 /// One of the diffs of a workspace, and which of its tabs shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DiffDocument {
     Working(u32),
     Commit(String, u32),
@@ -174,6 +175,8 @@ pub(crate) struct Model {
     pub(crate) comparison_open: Option<ChangesSurface>,
     /// How each tab of the working diff shows it.
     diff_views: BTreeMap<u32, DiffView>,
+    /// How far the lines of each diff are scrolled.
+    pub(crate) sideways: RefCell<BTreeMap<DiffDocument, crate::sideways::Sideways>>,
     pub(crate) commits: crate::commits::Commits,
     pub(crate) changes: Option<Result<Arc<Vec<paseo_protocol::checkout::ParsedDiffFile>>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
@@ -212,6 +215,7 @@ impl Default for Model {
             comparison_open: None,
             pending_discard: None,
             diff_views: BTreeMap::new(),
+            sideways: Default::default(),
             commits: Default::default(),
             changes: None,
             expanded: BTreeSet::new(),
@@ -1014,6 +1018,7 @@ impl State {
             _ => return,
         };
         *model.view_mut(&document) = DiffView::default();
+        model.sideways.get_mut().remove(&document);
     }
 
     /// Folds a file of a tab of the working diff.

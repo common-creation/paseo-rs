@@ -2325,6 +2325,8 @@ static EN: &[(&str, &str)] = &[
     ("選択を外したスキルを削除しますか？", "Remove deselected skills?"),
     ("選択を終了", "Exit selection"),
     ("鍵のフィンガープリント", "Key fingerprint"),
+    ("長い行をスクロール", "Scroll long lines"),
+    ("長い行を折り返す", "Wrap long lines"),
     ("閉じたタブを開く", "Reopen closed tab"),
     ("閉じる", "Close"),
     ("開いているコピーは保持されています。", "The open copy is preserved."),

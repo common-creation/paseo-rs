@@ -15,7 +15,7 @@ use paseo_protocol::ReviewCommentSide;
 use paseo_protocol::checkout::{DiffLine, DiffLineType, ParsedDiffFile};
 use rune::{
     El, GrowthSpec, PointerButton, PointerEvent, PointerPress, ScrollSpec, SelectionChange, Span,
-    Tx, col, icon, row, spacer, text,
+    Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::{
     Kit, MenuItem, context_menu,
@@ -26,6 +26,7 @@ use super::ScrollBarExt;
 use super::explorer::{comparison_menu, discard_dialog, error_row, other_comparison_link};
 use super::icon_button;
 use super::review::{FileReview, feedback};
+use crate::sideways::FileScroll;
 use rows::{Rows, Shown};
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -40,6 +41,11 @@ pub(super) fn panel(state: &State, copy: u32, t: &Theme, kit: &Kit, layer: &mut 
         tr(lang, "空白を表示")
     } else {
         tr(lang, "空白を非表示")
+    };
+    let wrapping = if state.prefs.wraps_diffs() {
+        tr(lang, "長い行をスクロール")
+    } else {
+        tr(lang, "長い行を折り返す")
     };
     let toolbar = row()
         .w_full()
@@ -58,6 +64,10 @@ pub(super) fn panel(state: &State, copy: u32, t: &Theme, kit: &Kit, layer: &mut 
         .child(
             toolbar_button("changes-toggle-whitespace", whitespace, t)
                 .on_press(State::toggle_diff_whitespace),
+        )
+        .child(
+            toolbar_button("changes-toggle-wrap-lines", wrapping, t)
+                .on_press(|state: &mut State| state.prefs.toggle_diff_wrapping()),
         )
         .children(layout_button("changes-toggle-layout", state, t));
     discard_dialog(state, ChangesSurface::Diff(copy), t, kit, layer);
@@ -199,6 +209,9 @@ fn document(state: &State, of: &Document, t: &Theme, kit: &Kit, layer: &mut Vec<
         .with_scroll_bar(t);
     source_menu(state, of, document, kit, layer)
 }
+
+/// How high the scroll bar at the edge of a header is.
+const SIDEWAYS_BAR: f32 = 10.;
 
 /// The keys of the source of a line, by the side of a split diff it is on.
 const OLD_SOURCE: &str = "diff-source-old";
@@ -462,6 +475,16 @@ fn file_rows(
     let mut revision = DefaultHasher::new();
     Arc::as_ptr(files).hash(&mut revision);
     (layout == DiffLayout::Split).hash(&mut revision);
+    let wrap = state.prefs.wraps_diffs();
+    wrap.hash(&mut revision);
+    let scrolls = match state.explorer_model() {
+        Some(model) if !wrap => {
+            let mut sideways = model.sideways.borrow_mut();
+            sideways.entry(of.clone()).or_default().of(files)
+        }
+        _ => Vec::new(),
+    };
+    let headers: Vec<_> = rows.headers().collect();
     collapsed.hash(&mut revision);
     let (keys, source) = (rows.clone(), rows.clone());
     let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
@@ -475,8 +498,12 @@ fn file_rows(
             count,
             type_scale::code().line_height,
             move |_: &State, index| keys.key(index).into(),
-            move |state: &State, index| diff_row(state, &rows, index, &palette, &t, &kit),
+            move |state: &State, index| {
+                let scroll = scrolls.get(rows.file_index(index));
+                diff_row(state, &rows, index, scroll, &palette, &t, &kit)
+            },
         )
+        .virtual_sticky_headers(headers)
         .virtual_document_copy(revision.finish(), move |selected| {
             source.selected(selected.start(), selected.end(), side)
         })
@@ -486,6 +513,7 @@ fn diff_row(
     state: &State,
     rows: &Rows,
     index: usize,
+    scroll: Option<&FileScroll>,
     palette: &SyntaxTheme,
     t: &Theme,
     kit: &Kit,
@@ -518,10 +546,18 @@ fn diff_row(
             let view = view(state, of);
             let collapsed = view.is_some_and(|view| view.collapsed.contains(&file.path));
             let working = tab.map(|tab| (tab, collapsed, state.can_discard_changes()));
-            header(lang, rows.key(index), file, working, t)
+            let header = header(lang, rows.key(index), file, working, t);
+            let scroll = scroll.filter(|_| !collapsed && !file.hunks.is_empty());
+            header.children(scroll.map(|scroll| {
+                let key = sideways_key(rows.file_index(index));
+                sideways_bar(key, scroll, rows.layout(), t)
+            }))
         }
         Shown::Notice(notice) => message(tr(lang, notice), t),
-        Shown::Hunk(title) => hunk_header(of, title, rows.layout(), selected, t),
+        Shown::Hunk(title) => {
+            let header = hunk_header(of, title, rows.layout(), selected, scroll, t);
+            scrolls_file(header, rows.file_index(index), scroll)
+        }
         Shown::Unified(line, numbers) => {
             let [old, new] = numbers;
             let shown = match line.r#type {
@@ -533,9 +569,12 @@ fn diff_row(
                 DiffLineType::Remove => (Old, old),
                 _ => (New, new),
             };
-            let gutter = review.gutter(shown, type_scale::code().size * 7., side, number);
-            let source = source_text(line, t, palette).key(SOURCE);
+            let width = gutter_width(DiffLayout::Unified);
+            let gutter = review.gutter(shown, width, side, number);
+            let source = source_text(line, scroll, t, palette).key(SOURCE);
+            let source = source_cell(source, scroll);
             let cell = line_cell(line, gutter, source, t).w_full();
+            let cell = scrolls_file(cell, rows.file_index(index), scroll);
             col()
                 .w_full()
                 .child(line_menu(of, cell, Some(side), &line.content))
@@ -553,14 +592,90 @@ fn diff_row(
             });
             let cells = row()
                 .w_full()
-                .child(split_cell(of, left, Old, selected, old, &review, palette))
+                .child(split_cell(
+                    of,
+                    (left, old),
+                    Old,
+                    selected,
+                    &review,
+                    scroll,
+                    palette,
+                ))
                 .child(
-                    split_cell(of, right, New, selected, new, &review, palette)
+                    split_cell(of, (right, new), New, selected, &review, scroll, palette)
                         .border_sides([0., 0., 0., 1.], t.border),
                 );
+            let cells = scrolls_file(cells, rows.file_index(index), scroll);
             col().w_full().child(cells).children(commented)
         }
     }
+}
+
+/// How wide the line numbers in front of a line are.
+fn gutter_width(layout: DiffLayout) -> f32 {
+    type_scale::code().size
+        * match layout {
+            DiffLayout::Unified => 7.,
+            DiffLayout::Split => 3.5,
+        }
+}
+
+/// The key of what scrolls the lines of a file.
+fn sideways_key(file: usize) -> String {
+    format!("diff-sideways-{file}")
+}
+
+/// A wheel over the lines of a file scrolls all of them.
+fn scrolls_file(lines: El, file: usize, scroll: Option<&FileScroll>) -> El {
+    match scroll {
+        Some(_) => lines.wheel_scrolls(sideways_key(file)),
+        None => lines,
+    }
+}
+
+/// The source of a line, which moves inside its cell where it does not wrap.
+fn source_cell(source: El, scroll: Option<&FileScroll>) -> El {
+    let Some(scroll) = scroll else {
+        return source;
+    };
+    let source = source.live_offset(&scroll.moved);
+    row().w(0.).grow(1.).min_w(0.).clip_soft(0.).child(source)
+}
+
+/// Scrolls the lines of a file, from the edge of its header: that stays while any of them shows.
+fn sideways_bar(key: String, scroll: &FileScroll, layout: DiffLayout, t: &Theme) -> El {
+    let moved = scroll.moved.clone();
+    let (scrolled, left) = (key.clone(), -moved.get()[0]);
+    let bar = row()
+        .key(key)
+        .w(0.)
+        .grow(1.)
+        .min_w(0.)
+        .h(SIDEWAYS_BAR)
+        .scroll_x()
+        .on_mount(move |_: &mut State, tx| tx.scroll_to_x(scrolled.clone(), left))
+        .on_scroll_offset(move |at| {
+            moved.set([-at.offset[0], 0.]);
+        })
+        .child(el().w(scroll.width).h(1.))
+        .with_scroll_bar_x(t);
+    // It is as wide as the source of a line, see `line_cell`.
+    let source = row()
+        .key("lines")
+        .w(0.)
+        .grow(1.)
+        .min_w(0.)
+        .px(8.)
+        .gap(8.)
+        .child(el().w(gutter_width(layout)))
+        .child(el().w(type_scale::code().size))
+        .child(bar);
+    let other = (layout == DiffLayout::Split).then(|| el().key("other").w(0.).grow(1.));
+    row()
+        .pin(Some(0.), None, Some(0.), Some(0.))
+        .h(SIDEWAYS_BAR)
+        .child(source)
+        .children(other)
 }
 
 fn message(label: &str, t: &Theme) -> El {
@@ -677,40 +792,48 @@ fn hunk_header(
     title: String,
     layout: DiffLayout,
     selected: Option<ReviewCommentSide>,
+    scroll: Option<&FileScroll>,
     t: &Theme,
 ) -> El {
     let header = text(title.clone())
         .font(type_scale::code())
-        .w_full()
-        .px(12.)
-        .py(3.)
-        .fill(t.surface2)
+        .grow(1.)
         .color(t.foreground_muted)
-        .truncate()
         .selectable(true);
+    let header = match scroll {
+        Some(_) => header,
+        None => header.min_w(0.).truncate(),
+    };
     // A split diff has it on the old side only, as upstream.
     let header = match layout {
         DiffLayout::Unified => header.key(SOURCE),
         DiffLayout::Split => side_source(header, ReviewCommentSide::Old, selected, t),
     };
+    let header = row()
+        .w_full()
+        .px(12.)
+        .py(3.)
+        .fill(t.surface2)
+        .child(source_cell(header, scroll));
     col().w_full().child(line_menu(of, header, None, &title))
 }
 
 fn split_cell(
     of: &Document,
-    line: Option<&DiffLine>,
+    (line, number): (Option<&DiffLine>, u64),
     side: ReviewCommentSide,
     selected: Option<ReviewCommentSide>,
-    number: u64,
     review: &FileReview<'_>,
+    scroll: Option<&FileScroll>,
     palette: &SyntaxTheme,
 ) -> El {
     let cell = match line {
         Some(line) => {
-            let width = type_scale::code().size * 3.5;
+            let width = gutter_width(DiffLayout::Split);
             let gutter = review.gutter(format!("{number:>5}"), width, side, number);
-            let source = source_text(line, review.t, palette);
+            let source = source_text(line, scroll, review.t, palette);
             let source = side_source(source, side, selected, review.t);
+            let source = source_cell(source, scroll);
             line_menu(
                 of,
                 line_cell(line, gutter, source, review.t),
@@ -742,21 +865,28 @@ fn side_source(
     }
 }
 
-fn source_text(line: &DiffLine, t: &Theme, palette: &SyntaxTheme) -> El {
+fn source_text(
+    line: &DiffLine,
+    scroll: Option<&FileScroll>,
+    t: &Theme,
+    palette: &SyntaxTheme,
+) -> El {
     // An empty text cannot be selected.
     let source = if line.content.is_empty() {
         text(" ").uncopied(0..1)
     } else {
         text(line.content.clone())
     };
-    source
+    let source = source
         .font(type_scale::code())
         .grow(1.)
-        .min_w(0.)
         .color(t.foreground)
         .spans(line_spans(line, palette, t.dark))
-        .wrap()
-        .selectable(true)
+        .selectable(true);
+    match scroll {
+        Some(_) => source,
+        None => source.min_w(0.).wrap(),
+    }
 }
 
 fn line_cell(line: &DiffLine, gutter: El, source: El, t: &Theme) -> El {

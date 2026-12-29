@@ -103,6 +103,7 @@ mod sidebar_layout_tests;
 pub mod sidebar_model;
 mod sidebar_project_menu;
 mod sidebar_rows;
+mod sideways;
 pub mod state;
 mod tab_menu;
 mod terminal;

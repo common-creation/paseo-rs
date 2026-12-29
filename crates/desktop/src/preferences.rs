@@ -31,6 +31,12 @@ struct ChangesPreferences {
         skip_serializing_if = "std::ops::Not::not"
     )]
     hide_whitespace: bool,
+    #[serde(
+        default,
+        rename = "wrapLines",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    wrap_lines: bool,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -105,6 +111,17 @@ impl PreferenceStore {
     pub(crate) fn toggle_whitespace(&mut self) {
         let mut changes = self.changes_preferences();
         changes.hide_whitespace = !changes.hide_whitespace;
+        self.set(CHANGES_KEY, json!(changes));
+    }
+
+    /// Whether the long lines of a diff wrap, instead of scrolling sideways.
+    pub(crate) fn wraps_diffs(&self) -> bool {
+        self.changes_preferences().wrap_lines
+    }
+
+    pub(crate) fn toggle_diff_wrapping(&mut self) {
+        let mut changes = self.changes_preferences();
+        changes.wrap_lines = !changes.wrap_lines;
         self.set(CHANGES_KEY, json!(changes));
     }
 
@@ -1423,6 +1440,9 @@ mod tests {
         );
         prefs.toggle_whitespace();
         assert!(!prefs.hides_whitespace());
+        assert!(prefs.wraps_diffs());
+        prefs.toggle_diff_wrapping();
+        assert!(!prefs.wraps_diffs());
     }
 
     #[test]

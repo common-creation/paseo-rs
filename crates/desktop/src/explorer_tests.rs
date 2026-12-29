@@ -1711,3 +1711,106 @@ fn a_long_diff_shows_the_file_that_was_opened_and_copies_what_is_off_the_screen(
     assert_eq!(copied.lines().count(), 1002);
     assert!(copied.ends_with("line 498\nline 499"));
 }
+
+#[test]
+fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
+    let mut state = State::default();
+    crate::scenes::working_diff_scene(&mut state);
+    state.set_explorer_open(false);
+    let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {
+        unreachable!()
+    };
+    let files = std::sync::Arc::make_mut(files);
+    let mut first = files
+        .iter()
+        .find(|file| file.path == "src/main.rs")
+        .unwrap()
+        .clone();
+    first.hunks.truncate(1);
+    first.hunks[0].lines = (0..100)
+        .map(|n| paseo_protocol::checkout::DiffLine {
+            content: format!("line {n} {}", "long ".repeat(40)),
+            tokens: None,
+            r#type: paseo_protocol::checkout::DiffLineType::Context,
+        })
+        .collect();
+    let mut last = first.clone();
+    last.path = "src/last.rs".into();
+    *files = vec![first, last];
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let mut now = 0.;
+    let mut settle = |rt: &mut rune::Runtime<State>| {
+        for _ in 0..4 {
+            now += 0.5;
+            rt.frame(now);
+        }
+    };
+    settle(&mut rt);
+    let rects = |rt: &rune::Runtime<State>, key: &str| -> Vec<[f32; 4]> {
+        let found = rt.elements().into_iter();
+        let found = found.filter(|found| found.key.as_deref() == Some(key));
+        let found = found.map(|found| found.rect);
+        // What is off the screen is not kept up to date.
+        found
+            .filter(|[_, y, _, h]| *y + h > 0. && *y < 800.)
+            .collect()
+    };
+    const FIRST: &str = "working-diff-header-src/main.rs";
+    const LAST: &str = "working-diff-header-src/last.rs";
+    let top = rects(&rt, FIRST)[0][1];
+    let before = rects(&rt, "diff-source");
+    // After the header of the hunk.
+    let row = before[3];
+    let one_line = row[3];
+    // Sideways, all the lines of the file move, with the header of the hunk, and nothing else does.
+    let (x, y) = (row[0] + 100., row[1] + row[3] / 2.);
+    rt.pointer_move(x, y);
+    rt.wheel_xy(x, y, -120., 0.);
+    settle(&mut rt);
+    let moved = rects(&rt, "diff-source");
+    assert_eq!(moved.len(), before.len());
+    for (moved, before) in moved.iter().zip(&before) {
+        assert!(
+            (moved[0] - (before[0] - 120.)).abs() < 0.5,
+            "{moved:?} {before:?}"
+        );
+        assert_eq!(moved[1], before[1]);
+    }
+    assert_eq!(rects(&rt, FIRST)[0][1], top);
+    // Down, the lines go under the header.
+    rt.wheel_xy(x, y, 0., -600.);
+    settle(&mut rt);
+    assert_eq!(rects(&rt, FIRST)[0][1], top);
+    assert!(rects(&rt, "diff-source")[0][0] < row[0] - 100.);
+    // The next file has its own header there, and its own lines.
+    rt.wheel_xy(x, y, 0., -(100. * one_line + 100.));
+    settle(&mut rt);
+    assert_eq!(rects(&rt, LAST)[0][1], top);
+    assert_eq!(rects(&rt, "diff-source").last().unwrap()[0], row[0]);
+    rt.wheel_xy(x, y, 0., 20_000.);
+    settle(&mut rt);
+    assert!((rects(&rt, "diff-source")[0][0] - moved[0][0]).abs() < 0.5);
+
+    // Both sides of a split diff move together.
+    rt.update(|s, _| s.prefs.toggle_diff_layout());
+    settle(&mut rt);
+    let sides = |rt: &rune::Runtime<State>| {
+        ["diff-source-old", "diff-source-new"].map(|key| rects(rt, key)[0][0])
+    };
+    let [old, new] = sides(&rt);
+    rt.wheel_xy(x, y, -50., 0.);
+    settle(&mut rt);
+    let [old_moved, new_moved] = sides(&rt);
+    assert!((old - old_moved - 50.).abs() < 0.5 && (new - new_moved - 50.).abs() < 0.5);
+    rt.update(|s, _| s.prefs.toggle_diff_layout());
+    settle(&mut rt);
+
+    // Wrapped, there is nothing to scroll.
+    rt.click("changes-toggle-wrap-lines");
+    settle(&mut rt);
+    assert!(rt.state.prefs.wraps_diffs());
+    let wrapped = rects(&rt, "diff-source")[1];
+    assert_eq!(wrapped[0], row[0]);
+    assert!(wrapped[3] > one_line * 1.5);
+    assert!(rt.find("diff-sideways-0").is_none());
+}

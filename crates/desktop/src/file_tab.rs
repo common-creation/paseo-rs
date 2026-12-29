@@ -191,6 +191,25 @@ impl FileViewport {
     }
 }
 
+/// How many columns a line takes without wrapping.
+pub(crate) fn columns(line: &str) -> usize {
+    use unicode_width::UnicodeWidthStr;
+
+    let tabs = line.bytes().filter(|byte| *byte == b'\t').count();
+    let width = if line.is_ascii() {
+        line.len()
+    } else {
+        line.width()
+    };
+    width + 3 * tabs
+}
+
+/// How wide that many columns of code are, or a little more.
+pub(crate) fn columns_width(columns: usize) -> f32 {
+    // Another font may draw some of it wider.
+    (columns as f32 * 1.02 + 2.) * crate::view::terminal::cell_size().0
+}
+
 /// Names one of the tabs of a file. A path has no NUL.
 pub(crate) fn file_id(path: &str, copy: u32) -> String {
     match copy {
@@ -428,25 +447,12 @@ impl Model {
 
     /// How wide the source is without wrapping, or a little more.
     pub(crate) fn width(&self) -> f32 {
-        use unicode_width::UnicodeWidthStr;
-
         let mut longest = self.longest.borrow_mut();
         if longest.0 != self.edit.text {
-            let cells = |line: &str| {
-                let tabs = line.bytes().filter(|byte| *byte == b'\t').count();
-                let width = if line.is_ascii() {
-                    line.len()
-                } else {
-                    line.width()
-                };
-                width + 3 * tabs
-            };
-            let cells = self.edit.text.lines().map(cells).max();
-            *longest = (self.edit.text.clone(), cells.unwrap_or_default());
+            let longest_line = self.edit.text.lines().map(columns).max();
+            *longest = (self.edit.text.clone(), longest_line.unwrap_or_default());
         }
-        // Another font may draw some of it wider.
-        let cells = longest.1 as f32 * 1.02 + 2.;
-        cells * crate::view::terminal::cell_size().0 + 2. * EDITOR_PADDING
+        columns_width(longest.1) + 2. * EDITOR_PADDING
     }
 
     /// The part of the text that is painted in colour.
