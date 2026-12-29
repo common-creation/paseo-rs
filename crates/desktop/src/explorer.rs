@@ -902,6 +902,13 @@ impl State {
         chosen
     }
 
+    /// Names what the working diff compares, each of which is scrolled on its own.
+    pub(crate) fn diff_scope(&self) -> String {
+        let base = self.diff_base_ref().unwrap_or_default();
+        let whitespace = self.prefs.hides_whitespace();
+        format!("{:?}:{base}:{whitespace}", self.diff_comparison())
+    }
+
     /// The checkout's base branch, as its diff and review name it (upstream `useWorkingDiff`).
     pub(crate) fn diff_base_ref(&self) -> Option<&str> {
         let git = self.selected_workspace()?.git.as_ref()?;

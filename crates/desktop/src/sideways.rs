@@ -22,14 +22,22 @@ pub(crate) struct Sideways {
     widths: Rc<[[f32; 2]]>,
     /// How wide the diff is shown.
     pub(crate) viewport: f32,
-    /// By path, how far the source is moved. The lines follow it without being drawn anew.
-    moved: BTreeMap<String, Live<[f32; 2]>>,
+    /// What is compared, and by that how far the files are scrolled.
+    scope: String,
+    scopes: BTreeMap<String, Moved>,
 }
+
+/// By path, how far the source is moved. The lines follow it without being drawn anew. So does the
+/// thumb of the scroll bar.
+type Moved = BTreeMap<String, [Live<[f32; 2]>; 2]>;
 
 /// The scroll of one file.
 #[derive(Clone, Debug)]
 pub(crate) struct FileScroll {
+    /// The key of what scrolls it.
+    pub(crate) key: String,
     pub(crate) moved: Live<[f32; 2]>,
+    pub(crate) thumb: Live<[f32; 2]>,
     /// How wide its lines and the headers of its hunks are.
     pub(crate) lines: f32,
     pub(crate) hunks: f32,
@@ -37,10 +45,16 @@ pub(crate) struct FileScroll {
 }
 
 impl Sideways {
-    /// The scroll of each of the files. Those that are gone lose theirs.
-    pub(crate) fn of(&mut self, files: &Arc<Vec<ParsedDiffFile>>) -> Vec<FileScroll> {
+    /// The scroll of each of the files. Those that are gone lose theirs. Another `scope` has its
+    /// own.
+    pub(crate) fn of(
+        &mut self,
+        scope: String,
+        files: &Arc<Vec<ParsedDiffFile>>,
+    ) -> Vec<FileScroll> {
         let cell = crate::view::terminal::cell_size();
-        if !Arc::ptr_eq(&self.files, files) || self.cell != cell {
+        let same = Arc::ptr_eq(&self.files, files);
+        if !same || self.cell != cell {
             let widths = files.iter().map(|file| {
                 let hunks: Vec<_> = file.hunks.iter().map(hunk_header).collect();
                 let lines = file.hunks.iter().flat_map(|hunk| &hunk.lines);
@@ -50,23 +64,33 @@ impl Sideways {
             });
             self.widths = widths.collect();
             self.cell = cell;
-            let mut kept = std::mem::take(&mut self.moved);
-            let moved = files.iter().map(|file| {
-                let moved = kept.remove(&file.path);
-                let moved = moved.unwrap_or_else(|| Live::new([0.; 2]));
-                (file.path.clone(), moved)
-            });
-            self.moved = moved.collect();
             self.files = files.clone();
         }
-        let files = files.iter().zip(&*self.widths);
-        let scrolls = files.map(|(file, [lines, hunks])| FileScroll {
-            moved: self.moved[&file.path].clone(),
-            lines: *lines,
-            hunks: *hunks,
-            viewport: self.viewport,
+        let kept = self.scopes.entry(scope.clone()).or_default();
+        if !same || self.scope != scope {
+            let mut previous = std::mem::take(kept);
+            let moved = files.iter().map(|file| {
+                let moved = previous.remove(&file.path);
+                let moved = moved.unwrap_or_else(|| [(); 2].map(|()| Live::new([0.; 2])));
+                (file.path.clone(), moved)
+            });
+            *kept = moved.collect();
+        }
+        let files = files.iter().zip(&*self.widths).enumerate();
+        let scrolls = files.map(|(index, (file, [lines, hunks]))| {
+            let [moved, thumb] = kept[&file.path].clone();
+            FileScroll {
+                key: format!("diff-sideways-{scope}-{index}"),
+                moved,
+                thumb,
+                lines: *lines,
+                hunks: *hunks,
+                viewport: self.viewport,
+            }
         });
-        scrolls.collect()
+        let scrolls = scrolls.collect();
+        self.scope = scope;
+        scrolls
     }
 }
 
@@ -91,6 +115,39 @@ fn width<'a>(lines: impl Iterator<Item = &'a str>) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_comes_back_starts_at_the_left() {
+        let file = |path: &str| ParsedDiffFile {
+            path: path.into(),
+            old_path: None,
+            is_new: false,
+            is_deleted: false,
+            additions: 0.,
+            deletions: 0.,
+            hunks: Vec::new(),
+            status: None,
+        };
+        let both = Arc::new(vec![file("a"), file("b")]);
+        let mut sideways = Sideways::default();
+        let all = || "all".to_owned();
+        for scroll in sideways.of(all(), &both) {
+            scroll.moved.set([-40., 0.]);
+        }
+        let left = |sideways: &mut Sideways, files: &Arc<Vec<_>>| {
+            let scrolls = sideways.of(all(), files).into_iter();
+            scrolls
+                .map(|scroll| scroll.moved.get()[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(&mut sideways, &Arc::new(vec![file("b")])), [-40.]);
+        assert_eq!(left(&mut sideways, &both), [0., -40.]);
+        // Another comparison has its own.
+        let scrolls = sideways.of("base".into(), &both);
+        assert_eq!(scrolls[1].moved.get()[0], 0.);
+        assert_ne!(scrolls[1].key, sideways.of(all(), &both)[1].key);
+        assert_eq!(left(&mut sideways, &both), [0., -40.]);
+    }
 
     #[test]
     fn the_widest_line_is_found_among_tabs_and_wide_characters() {

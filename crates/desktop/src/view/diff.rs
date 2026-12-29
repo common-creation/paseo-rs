@@ -14,8 +14,8 @@ use crate::{
 use paseo_protocol::ReviewCommentSide;
 use paseo_protocol::checkout::{DiffLine, DiffLineType, ParsedDiffFile};
 use rune::{
-    El, GrowthSpec, PointerButton, PointerEvent, PointerPress, ScrollSpec, SelectionChange, Span,
-    Tx, col, el, icon, row, spacer, text,
+    El, GrowthSpec, Phase, PointerButton, PointerEvent, PointerPress, ScrollSpec, SelectionChange,
+    Span, Tx, col, el, icon, row, spacer, text,
 };
 use rune_kit::{
     Kit, MenuItem, context_menu,
@@ -214,7 +214,7 @@ fn document(state: &State, of: &Document, t: &Theme, kit: &Kit, layer: &mut Vec<
     source_menu(state, of, document, kit, layer)
 }
 
-/// How high the scroll bar at the edge of a header is.
+/// How high the scroll bar at the end of a file is.
 const SIDEWAYS_BAR: f32 = 10.;
 
 /// The keys of the source of a line, by the side of a split diff it is on.
@@ -481,13 +481,16 @@ fn file_rows(
     (layout == DiffLayout::Split).hash(&mut revision);
     let wrap = state.prefs.wraps_diffs();
     wrap.hash(&mut revision);
-    let scrolls = match state.explorer_model() {
-        Some(model) if !wrap => {
-            let mut sideways = model.sideways.borrow_mut();
-            sideways.entry(of.clone()).or_default().of(files)
-        }
-        _ => Vec::new(),
-    };
+    let scrolls = state.explorer_model().map(|model| {
+        let mut sideways = model.sideways.borrow_mut();
+        let scope = match of {
+            Document::Working(_) => state.diff_scope(),
+            Document::Commit(..) => String::new(),
+        };
+        sideways.entry(of.clone()).or_default().of(scope, files)
+    });
+    // Also while they wrap, files that are gone lose how far they were scrolled.
+    let scrolls = scrolls.filter(|_| !wrap).unwrap_or_default();
     let headers: Vec<_> = rows.headers().collect();
     collapsed.hash(&mut revision);
     let (keys, source) = (rows.clone(), rows.clone());
@@ -545,6 +548,9 @@ fn diff_row(
         t,
         kit,
     };
+    let bar = scroll
+        .filter(|_| rows.ends_file(index))
+        .and_then(|scroll| sideways_bar(rows.file_index(index), scroll, rows.layout(), kit));
     match shown {
         Shown::File => {
             let view = view(state, of);
@@ -552,15 +558,12 @@ fn diff_row(
             let working = tab.map(|tab| (tab, collapsed, state.can_discard_changes()));
             let header = header(lang, rows.key(index), file, working, t);
             let scroll = scroll.filter(|_| !collapsed && !file.hunks.is_empty());
-            header.children(scroll.map(|scroll| {
-                let key = sideways_key(rows.file_index(index));
-                sideways_bar(key, scroll, rows.layout(), t)
-            }))
+            header.children(scroll.map(|scroll| sideways_viewport(scroll, rows.layout())))
         }
         Shown::Notice(notice) => message(tr(lang, notice), t),
         Shown::Hunk(title) => {
             let header = hunk_header(of, title, rows.layout(), selected, scroll, t);
-            scrolls_file(header, rows.file_index(index), scroll)
+            scrolls_file(header, scroll)
         }
         Shown::Unified(line, numbers) => {
             let [old, new] = numbers;
@@ -578,11 +581,12 @@ fn diff_row(
             let source = source_text(line, scroll, t, palette).key(SOURCE);
             let source = source_cell(source, scroll);
             let cell = line_cell(line, gutter, source, t).w_full();
-            let cell = scrolls_file(cell, rows.file_index(index), scroll);
+            let cell = scrolls_file(cell, scroll);
             col()
                 .w_full()
                 .child(line_menu(of, cell, Some(side), &line.content))
                 .children(review.thread(side, number))
+                .children(bar)
         }
         Shown::Split([left, right], [old, new]) => {
             let threads = [
@@ -609,8 +613,12 @@ fn diff_row(
                     split_cell(of, (right, new), New, selected, &review, scroll, palette)
                         .border_sides([0., 0., 0., 1.], t.border),
                 );
-            let cells = scrolls_file(cells, rows.file_index(index), scroll);
-            col().w_full().child(cells).children(commented)
+            let cells = scrolls_file(cells, scroll);
+            col()
+                .w_full()
+                .child(cells)
+                .children(commented)
+                .children(bar)
         }
     }
 }
@@ -637,15 +645,10 @@ fn sideways_width(scroll: &FileScroll, layout: DiffLayout) -> f32 {
     scroll.viewport + line.max(hunk).max(0.)
 }
 
-/// The key of what scrolls the lines of a file.
-fn sideways_key(file: usize) -> String {
-    format!("diff-sideways-{file}")
-}
-
 /// A wheel over the lines of a file scrolls all of them.
-fn scrolls_file(lines: El, file: usize, scroll: Option<&FileScroll>) -> El {
+fn scrolls_file(lines: El, scroll: Option<&FileScroll>) -> El {
     match scroll {
-        Some(_) => lines.wheel_scrolls(sideways_key(file)),
+        Some(scroll) => lines.wheel_scrolls(scroll.key.clone()),
         None => lines,
     }
 }
@@ -659,21 +662,65 @@ fn source_cell(source: El, scroll: Option<&FileScroll>) -> El {
     row().w(0.).grow(1.).min_w(0.).clip_soft(0.).child(source)
 }
 
-/// Scrolls the lines of a file, from the edge of its header: that stays while any of them shows.
-fn sideways_bar(key: String, scroll: &FileScroll, layout: DiffLayout, t: &Theme) -> El {
-    let moved = scroll.moved.clone();
-    let (scrolled, left) = (key.clone(), -moved.get()[0]);
+/// Scrolls the lines of a file, from its header: that stays while any of them shows.
+fn sideways_viewport(scroll: &FileScroll, layout: DiffLayout) -> El {
+    let (moved, thumb) = (scroll.moved.clone(), scroll.thumb.clone());
+    let (scrolled, left) = (scroll.key.clone(), -moved.get()[0]);
     row()
-        .key(key)
+        .key(scroll.key.clone())
         .pin(Some(0.), None, Some(0.), Some(0.))
-        .h(SIDEWAYS_BAR)
+        .h(1.)
         .scroll_x()
         .on_mount(move |_: &mut State, tx| tx.scroll_to_x(scrolled.clone(), left))
         .on_scroll_offset(move |at| {
-            moved.set([-at.offset[0], 0.]);
+            let ([left, _], [max, _], [width, _]) = (at.offset, at.max, at.viewport);
+            moved.set([-left, 0.]);
+            let room = width - thumb_width(width, width + max);
+            thumb.set([left / max.max(1.) * room, 0.]);
         })
         .child(el().w(sideways_width(scroll, layout)).h(1.))
-        .with_scroll_bar_x(t)
+}
+
+/// How wide the thumb of the scroll bar of a file is.
+fn thumb_width(viewport: f32, content: f32) -> f32 {
+    (viewport * viewport / content.max(1.)).clamp(24_f32.min(viewport), viewport)
+}
+
+/// The scroll bar below the last line of a file, if its lines do not fit. It always shows, so it
+/// covers none of them.
+fn sideways_bar(file: usize, scroll: &FileScroll, layout: DiffLayout, kit: &Kit) -> Option<El> {
+    let (viewport, content) = (scroll.viewport, sideways_width(scroll, layout));
+    // Before the first layout, what fits is not known.
+    if viewport <= 0. || content - viewport < 1. {
+        return None;
+    }
+    let width = thumb_width(viewport, content);
+    let (key, at) = (scroll.key.clone(), scroll.thumb.clone());
+    let thumb = el()
+        .w(width)
+        .h(6.)
+        .radius(3.)
+        .fill(kit.c.border_base)
+        .live_offset(&scroll.thumb);
+    let bar = row()
+        .key(format!("diff-sideways-bar-{file}"))
+        .w_full()
+        .h(SIDEWAYS_BAR)
+        .center_y()
+        .wheel_scrolls(key.clone())
+        .on_drag(move |_: &mut State, drag, tx| {
+            if drag.phase == Phase::Down {
+                let grabbed = drag.x - at.get()[0];
+                // A press beside the thumb brings it there.
+                let on_thumb = (0. ..=width).contains(&grabbed);
+                drag.data = if on_thumb { grabbed } else { width / 2. };
+            }
+            let part = (drag.x - drag.data) / (viewport - width).max(1.);
+            tx.scroll_to_x(key.clone(), part.clamp(0., 1.) * (content - viewport));
+            tx.live_only();
+        })
+        .child(thumb);
+    Some(bar)
 }
 
 fn message(label: &str, t: &Theme) -> El {

@@ -1806,6 +1806,44 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
     settle(&mut rt);
     assert!((rects(&rt, "diff-source")[0][0] - moved[0][0]).abs() < 0.5);
 
+    // The scroll bar is below the last line, and is dragged.
+    const BAR: &str = "diff-sideways-bar-0";
+    assert!(rects(&rt, BAR).is_empty());
+    rt.update(|_, tx| tx.scroll_center(LAST));
+    settle(&mut rt);
+    let bar = rects(&rt, BAR)[0];
+    assert_eq!(bar[1] + bar[3], rects(&rt, LAST)[0][1]);
+    let last_line = |rt: &rune::Runtime<State>| {
+        let lines = rects(rt, "diff-source").into_iter();
+        let mut lines = lines.filter(|line| line[1] < bar[1]);
+        lines.next_back().unwrap()
+    };
+    let [start, y_last, _, h_last] = last_line(&rt);
+    assert!(y_last + h_last <= bar[1]);
+    let (from, to) = (bar[0] + 200., bar[1] + 5.);
+    rt.pointer_move(from, to);
+    rt.pointer_down(from, to);
+    settle(&mut rt);
+    assert!(
+        (last_line(&rt)[0] - start).abs() < 0.5,
+        "grabbed, not moved"
+    );
+    rt.pointer_move(from + 50., to);
+    settle(&mut rt);
+    assert!(last_line(&rt)[0] < start - 50.);
+    rt.pointer_move(from + 5_000., to);
+    settle(&mut rt);
+    let end = last_line(&rt);
+    assert!((end[0] + end[2] - 1272.).abs() < 1., "{end:?}");
+    rt.pointer_move(from, to);
+    settle(&mut rt);
+    rt.pointer_up(from, to);
+    settle(&mut rt);
+    assert!((last_line(&rt)[0] - start).abs() < 0.5);
+    rt.pointer_move(x, y);
+    rt.wheel_xy(x, y, 0., 20_000.);
+    settle(&mut rt);
+
     // Both sides of a split diff move together.
     rt.update(|s, _| s.prefs.toggle_diff_layout());
     settle(&mut rt);
@@ -1827,7 +1865,9 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
     let wrapped = rects(&rt, "diff-source");
     assert_eq!([wrapped[0][0], wrapped[1][0]], [before[0][0], row[0]]);
     assert!(wrapped[0][3] > one_line * 1.5 && wrapped[1][3] > one_line * 1.5);
-    assert!(rt.find("diff-sideways-0").is_none());
+    let elements = rt.elements();
+    let mut keys = elements.iter().filter_map(|found| found.key.as_deref());
+    assert!(!keys.any(|key| key.starts_with("diff-sideways-")));
     // Also where there is no space in it.
     rt.update(|state, _| {
         let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {

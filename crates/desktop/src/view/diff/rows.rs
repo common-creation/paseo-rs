@@ -119,6 +119,12 @@ impl Rows {
         self.rows[index].file
     }
 
+    /// Whether a row is the last of its file.
+    pub(super) fn ends_file(&self, index: usize) -> bool {
+        let next = self.rows.get(index + 1);
+        next.is_none_or(|next| next.file != self.rows[index].file)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
