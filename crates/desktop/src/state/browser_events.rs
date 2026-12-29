@@ -189,7 +189,7 @@ impl State {
             self.workspace_tabs
                 .entry(workspace)
                 .or_default()
-                .focused_mut()
+                .main_mut()
                 .slots
                 .push(WorkspaceTabSlot::Other(tab));
             self.layout.dirty = true;

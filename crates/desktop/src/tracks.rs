@@ -1005,9 +1005,7 @@ impl State {
 
     /// The provider children whose tabs show.
     pub(crate) fn visible_children(&self) -> impl Iterator<Item = &ChildTimeline> {
-        self.selected_workspace_layout()
-            .into_iter()
-            .flat_map(|layout| layout.panes())
+        self.viewed_panes()
             .filter_map(|(pane, _)| child_key(pane.selected.as_ref()?))
             .filter_map(|key| self.tracks.children.get(&key))
     }
@@ -1025,9 +1023,7 @@ impl State {
             return;
         }
         let shown: Vec<_> = self
-            .selected_workspace_layout()
-            .into_iter()
-            .flat_map(|layout| layout.panes())
+            .viewed_panes()
             .filter_map(|(pane, _)| child_key(pane.selected.as_ref()?))
             .filter(|key| !self.tracks.children.contains_key(key))
             .collect();

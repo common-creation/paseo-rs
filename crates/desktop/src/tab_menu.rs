@@ -1,16 +1,17 @@
 //! Tab actions keep identities across reordering and directory updates.
 use crate::closed_tabs::ClosedTab;
+use crate::explorer::ExplorerTab;
 use crate::explorer_tabs::Closes;
 use crate::i18n::{Lang, tr, trf};
 use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
-    ActiveTab, AgentSession, ComposerDraftKey, State, WorkspaceTab, WorkspaceTabSlot as Slot,
-    remove_workspace_tab, select_agent, select_workspace_tab,
+    ActiveTab, AgentSession, ComposerDraftKey, EXPLORER_PANE, State, WorkspaceTab,
+    WorkspaceTabSlot as Slot, remove_workspace_tab, select_agent, select_workspace_tab,
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
 use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
-use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
+use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput, context_menu};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -22,10 +23,17 @@ enum RenameTarget {
     Terminal(String),
 }
 
+/// The tabs that close: of the focused pane, or of the Explorer, where its own views can be
+/// among them.
+enum Closing {
+    Pane(Vec<Slot>),
+    Explorer(Vec<Slot>, Vec<ExplorerTab>),
+}
+
 #[derive(Default)]
 pub(crate) struct TabActions {
     menu: Option<(String, Slot, PointerPress)>,
-    confirm: Option<(String, Vec<Slot>, CloseWarning)>,
+    confirm: Option<(String, Closing, CloseWarning)>,
     rename: Option<(String, RenameTarget)>,
     input: TextEdit,
 }
@@ -198,7 +206,18 @@ struct CloseWarning {
 
 /// `together` is the question to ask before closing tabs at once.
 fn close_warning(s: &State, tabs: &[Slot], together: Option<&'static str>) -> Option<CloseWarning> {
+    close_warning_with(s, tabs, &[], together)
+}
+
+/// The same with `views` of the Explorer closing too.
+fn close_warning_with(
+    s: &State,
+    tabs: &[Slot],
+    views: &[ExplorerTab],
+    together: Option<&'static str>,
+) -> Option<CloseWarning> {
     let lang = s.settings.lang();
+    let panels = s.modified_explorer_tabs(views);
     let dirty_files: Vec<_> = tabs
         .iter()
         .filter_map(|tab| match tab {
@@ -208,6 +227,7 @@ fn close_warning(s: &State, tabs: &[Slot], together: Option<&'static str>) -> Op
             Slot::Other(tab) => Some(s.modified_plugin_panel(tab)?.title.as_str()),
             _ => None,
         })
+        .chain(panels.map(|panel| panel.title.as_str()))
         .collect();
     let modified = tabs
         .iter()
@@ -247,7 +267,7 @@ fn close_warning(s: &State, tabs: &[Slot], together: Option<&'static str>) -> Op
         .to_owned()
     };
     if let Some(title) = together {
-        let others = tabs.len() - agents;
+        let others = tabs.len() + views.len() - agents;
         let mut message = match (agents, others) {
             (0, _) => trf(lang, "{0}件のタブを閉じます。", &[&others.to_string()]),
             (_, 0) => trf(
@@ -386,11 +406,48 @@ fn request_close_with_warning(
         return false;
     }
     if let Some(warning) = warning {
-        s.tab_actions.confirm = Some((s.selected_workspace.clone(), tabs, warning));
+        let workspace = s.selected_workspace.clone();
+        s.tab_actions.confirm = Some((workspace, Closing::Pane(tabs), warning));
     } else {
         commit_close(s, tabs);
     }
     true
+}
+
+/// Closes tabs of the Explorer, among them `slots` of its pane.
+pub(crate) fn request_explorer_close(
+    s: &mut State,
+    slots: Vec<Slot>,
+    mut views: Vec<ExplorerTab>,
+    together: Option<&'static str>,
+) {
+    if s.tab_actions.confirm.is_some() {
+        return;
+    }
+    views.retain(|tab| !matches!(tab, ExplorerTab::Slot(_)));
+    match close_warning_with(s, &slots, &views, together) {
+        Some(warning) => {
+            let workspace = s.selected_workspace.clone();
+            let closing = Closing::Explorer(slots, views);
+            s.tab_actions.confirm = Some((workspace, closing, warning));
+        }
+        None => commit_explorer_close(s, slots, views),
+    }
+}
+
+fn commit_explorer_close(s: &mut State, slots: Vec<Slot>, mut views: Vec<ExplorerTab>) {
+    views.extend(slots.iter().cloned().map(ExplorerTab::Slot));
+    s.close_explorer_tabs_with(&views, |s| {
+        let focused = s.focused_pane_id();
+        s.remember_workspace_tab();
+        s.focus_pane(EXPLORER_PANE);
+        commit_close(s, slots);
+        if let Some(focused) = focused
+            && focused != EXPLORER_PANE
+        {
+            s.focus_pane(focused);
+        }
+    });
 }
 
 pub(crate) fn archive_agent_tab(s: &mut State, id: &str) -> bool {
@@ -589,6 +646,7 @@ pub(crate) fn reloaded(s: &mut State, request_id: &str, result: Result<bool, &st
 
 pub(crate) fn dismiss(s: &mut State) {
     s.tab_actions.menu = None;
+    s.explorer_tab_actions.menu = None;
 }
 
 pub(crate) fn open(s: &mut State, slot: Slot, point: PointerPress) {
@@ -795,10 +853,15 @@ fn confirmation_dialog(
                 move |s, tx| {
                     if quit {
                         confirm_quit(s, tx);
-                    } else if let Some((ws, tabs, _)) = s.tab_actions.confirm.take()
+                    } else if let Some((ws, closing, _)) = s.tab_actions.confirm.take()
                         && ws == s.selected_workspace
                     {
-                        commit_close(s, tabs);
+                        match closing {
+                            Closing::Pane(tabs) => commit_close(s, tabs),
+                            Closing::Explorer(slots, views) => {
+                                commit_explorer_close(s, slots, views);
+                            }
+                        }
                     }
                 },
             )),
@@ -857,6 +920,101 @@ pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     }
 }
 
+/// What the menu of a tab offers for what it shows.
+pub(crate) fn slot_items(
+    s: &State,
+    mut menu: Menu,
+    ws: &str,
+    slot: &Slot,
+    menu_key: &dyn Fn(&str) -> String,
+    t: &Theme,
+) -> Menu {
+    let lang = s.settings.lang();
+    if let Slot::Agent(id) = slot {
+        for (key, label) in [
+            ("resume", tr(lang, "再開コマンドをコピー")),
+            ("id", tr(lang, "エージェントIDをコピー")),
+            ("rename", tr(lang, "名前を変更")),
+        ] {
+            let id = id.clone();
+            let ws = ws.to_owned();
+            menu = menu.item(MenuItem::new(label).key(menu_key(key)).on_select_tx(
+                move |s: &mut State, tx| {
+                    dismiss(s);
+                    if ws != s.selected_workspace {
+                        return;
+                    }
+                    let Some(a) = agent(s, &id) else { return };
+                    match key {
+                        "id" => {
+                            tx.copy(id.clone());
+                            toast(s, tr(lang, "エージェントIDをコピーしました"));
+                        }
+                        "resume" => {
+                            let provider = a.provider.clone();
+                            let session = a.provider_session_id.clone();
+                            request_resume_command(s, tx, provider, session);
+                        }
+                        _ => {
+                            let mut input = TextEdit::new(&a.title);
+                            input.set_selection(0, a.title.len());
+                            s.tab_actions.input = input;
+                            s.tab_actions.rename =
+                                Some((ws.clone(), RenameTarget::Agent(id.clone())));
+                        }
+                    }
+                },
+            ));
+        }
+        menu = menu.separator();
+    } else if let Slot::Other(WorkspaceTab::Terminal { terminal_id }) = slot {
+        let terminal_id = terminal_id.clone();
+        let ws = ws.to_owned();
+        menu = menu
+            .item(
+                MenuItem::new(tr(lang, "名前を変更"))
+                    .key(menu_key("rename"))
+                    .on_select(move |s: &mut State| {
+                        dismiss(s);
+                        if ws != s.selected_workspace {
+                            return;
+                        }
+                        let current = s.terminals.title(&terminal_id).unwrap_or_default();
+                        let mut input = TextEdit::new(&current);
+                        input.set_selection(0, current.len());
+                        s.tab_actions.input = input;
+                        s.tab_actions.rename =
+                            Some((ws.clone(), RenameTarget::Terminal(terminal_id.clone())));
+                    }),
+            )
+            .separator();
+    }
+    if let Slot::Other(WorkspaceTab::File { path }) = slot
+        && let key = menu_key("open-with")
+        && let Some(item) = crate::file_panels::open_with(s, path, &key, t)
+    {
+        menu = menu.item(item).separator();
+    }
+    menu
+}
+
+/// Starts the agent of a tab again.
+pub(crate) fn reload_item(s: &State, slot: &Slot, key: String) -> Option<MenuItem> {
+    let Slot::Agent(id) = slot else {
+        return None;
+    };
+    let id = id.clone();
+    Some(
+        MenuItem::new(tr(s.settings.lang(), "エージェントを再読み込み"))
+            .key(key)
+            .icon(&crate::icons::ROTATE_CW)
+            .on_select(move |s: &mut State| {
+                dismiss(s);
+                reload_agent(s, &id);
+            }),
+    )
+}
+
 pub(crate) fn wrap(
     s: &State,
     rail: El,
@@ -876,73 +1034,8 @@ pub(crate) fn wrap(
     let mut menu = context_menu(pane_key(pane, "tab-menu"), rail, target.map(|v| v.2))
         .label(tr(lang, "タブアクション"));
     if let Some((ws, slot, _)) = target {
-        if let Slot::Agent(id) = slot {
-            for (key, label) in [
-                ("resume", tr(lang, "再開コマンドをコピー")),
-                ("id", tr(lang, "エージェントIDをコピー")),
-                ("rename", tr(lang, "名前を変更")),
-            ] {
-                let id = id.clone();
-                let ws = ws.clone();
-                menu = menu.item(
-                    MenuItem::new(label)
-                        .key(pane_key(pane, &format!("tab-menu-{key}")))
-                        .on_select_tx(move |s: &mut State, tx| {
-                            s.tab_actions.menu = None;
-                            if ws != s.selected_workspace {
-                                return;
-                            }
-                            let Some(a) = agent(s, &id) else { return };
-                            match key {
-                                "id" => {
-                                    tx.copy(id.clone());
-                                    toast(s, tr(lang, "エージェントIDをコピーしました"));
-                                }
-                                "resume" => {
-                                    let provider = a.provider.clone();
-                                    let session = a.provider_session_id.clone();
-                                    request_resume_command(s, tx, provider, session);
-                                }
-                                _ => {
-                                    let mut input = TextEdit::new(&a.title);
-                                    input.set_selection(0, a.title.len());
-                                    s.tab_actions.input = input;
-                                    s.tab_actions.rename =
-                                        Some((ws.clone(), RenameTarget::Agent(id.clone())));
-                                }
-                            }
-                        }),
-                );
-            }
-            menu = menu.separator();
-        } else if let Slot::Other(WorkspaceTab::Terminal { terminal_id }) = slot {
-            let terminal_id = terminal_id.clone();
-            let ws = ws.clone();
-            menu = menu
-                .item(
-                    MenuItem::new(tr(lang, "名前を変更"))
-                        .key(pane_key(pane, "tab-menu-rename"))
-                        .on_select(move |s: &mut State| {
-                            s.tab_actions.menu = None;
-                            if ws != s.selected_workspace {
-                                return;
-                            }
-                            let current = s.terminals.title(&terminal_id).unwrap_or_default();
-                            let mut input = TextEdit::new(&current);
-                            input.set_selection(0, current.len());
-                            s.tab_actions.input = input;
-                            s.tab_actions.rename =
-                                Some((ws.clone(), RenameTarget::Terminal(terminal_id.clone())));
-                        }),
-                )
-                .separator();
-        }
-        if let Slot::Other(WorkspaceTab::File { path }) = slot
-            && let key = pane_key(pane, "tab-menu-open-with")
-            && let Some(item) = crate::file_panels::open_with(s, path, &key, t)
-        {
-            menu = menu.item(item).separator();
-        }
+        let menu_key = |name: &str| pane_key(pane, &format!("tab-menu-{name}"));
+        menu = slot_items(s, menu, ws, slot, &menu_key, t);
         if let Some(id) = pane
             && s.can_maximize_pane()
         {
@@ -983,17 +1076,8 @@ pub(crate) fn wrap(
             ("close", tr(lang, "閉じる"), Closes::Itself),
         ] {
             if matches!(scope, Closes::Itself) {
-                if let Slot::Agent(id) = slot {
-                    let id = id.clone();
-                    menu = menu.item(
-                        MenuItem::new(tr(lang, "エージェントを再読み込み"))
-                            .key(pane_key(pane, "tab-menu-reload"))
-                            .icon(&crate::icons::ROTATE_CW)
-                            .on_select(move |s: &mut State| {
-                                s.tab_actions.menu = None;
-                                reload_agent(s, &id);
-                            }),
-                    );
+                if let Some(item) = reload_item(s, slot, menu_key("reload")) {
+                    menu = menu.item(item);
                 }
                 menu = menu.separator();
             }
@@ -1021,6 +1105,14 @@ pub(crate) fn wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tabs of the focused pane that close once confirmed.
+    fn confirming(s: &mut State) -> (Vec<Slot>, CloseWarning) {
+        match s.tab_actions.confirm.take().unwrap() {
+            (_, Closing::Pane(tabs), warning) => (tabs, warning),
+            _ => panic!("tabs of the Explorer"),
+        }
+    }
 
     #[test]
     fn explorer_f12_quit_counts_all_windows_but_project_close_is_local() {
@@ -1188,7 +1280,7 @@ mod tests {
             let tabs = targets(&original, &anchor, scope);
 
             assert!(request_close(&mut s, tabs.clone()));
-            let (_, _, warning) = s.tab_actions.confirm.take().unwrap();
+            let (_, warning) = confirming(&mut s);
             assert_eq!(warning.action, "保存せずに閉じる");
             assert!(warning.message.contains("2 件のファイル"));
             assert!(warning.message.contains("one.txt"));
@@ -1200,7 +1292,7 @@ mod tests {
             assert!(s.file_tab("two.txt").unwrap().dirty());
 
             assert!(request_close(&mut s, tabs));
-            let (_, confirmed, _) = s.tab_actions.confirm.take().unwrap();
+            let (confirmed, _) = confirming(&mut s);
             commit_close(&mut s, confirmed);
             assert_eq!(s.selected_workspace_tabs(), &[anchor]);
             assert!(s.files.is_empty());
@@ -1216,7 +1308,7 @@ mod tests {
         let key = s.selected_composer_key().unwrap();
         s.set_composer_text(&key, "unsent".into());
         assert!(s.close_active_tab());
-        let (_, tabs, warning) = s.tab_actions.confirm.take().unwrap();
+        let (tabs, warning) = confirming(&mut s);
         assert_eq!(warning.action, "保存せずに閉じる");
         assert_eq!(s.composer_text(&key), "unsent");
         assert!(s.selected_workspace_tabs().contains(&tabs[0]));
@@ -1246,7 +1338,7 @@ mod tests {
         let key = s.selected_composer_key().unwrap();
         assert!(s.composer_is_empty(&key));
         assert!(s.close_active_tab());
-        let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
+        let (tabs, _) = confirming(&mut s);
         s.compose.creating.insert(
             key,
             Creation {
@@ -1282,7 +1374,7 @@ mod tests {
                 s.replace_live_workspaces(rows);
                 assert_eq!(s.selected_workspace_tabs(), [Slot::Agent("created".into())]);
             }
-            let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
+            let (tabs, _) = confirming(&mut s);
             commit_close(&mut s, tabs);
             assert!(!s.can_maximize_pane());
             assert_eq!(archived(&mut s, &rx), [["created"]]);
@@ -1323,7 +1415,7 @@ mod tests {
         s.live_mode = true;
         s.bridge_commands = Some(tx);
         assert!(s.close_pane());
-        let (_, tabs, warning) = s.tab_actions.confirm.take().unwrap();
+        let (tabs, warning) = confirming(&mut s);
         assert_eq!(
             warning.message,
             "1件のエージェントをアーカイブし、1件のタブを閉じます。"
@@ -1374,7 +1466,7 @@ mod tests {
         s.bridge_commands = Some(tx);
         assert!(s.close_pane());
         let (_, tabs, warning) = s.tab_actions.confirm.as_ref().unwrap();
-        assert_eq!(tabs, &original);
+        assert!(matches!(tabs, Closing::Pane(tabs) if *tabs == original));
         assert_eq!(warning.title, "ペインを閉じますか？");
         assert_eq!(warning.action, "閉じる");
         assert_eq!(
@@ -1386,7 +1478,7 @@ mod tests {
         assert_eq!(s.composer.text, "work");
         assert!(rx.try_recv().is_err());
         assert!(s.close_pane());
-        let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
+        let (tabs, _) = confirming(&mut s);
         commit_close(&mut s, tabs);
         assert_eq!(archived(&mut s, &rx), [["agent-claude"]]);
         assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
@@ -1429,7 +1521,7 @@ mod tests {
         );
         s.workspaces[0].agents[0].turn_open = true;
         assert!(request_close(&mut s, tabs.clone()));
-        let (_, confirmed, warning) = s.tab_actions.confirm.take().unwrap();
+        let (confirmed, warning) = confirming(&mut s);
         assert_eq!(confirmed, tabs);
         assert!(warning.message.contains("停止"));
         assert!(warning.message.contains("1 個のタブ"));

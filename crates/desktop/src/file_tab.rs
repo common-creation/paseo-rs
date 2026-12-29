@@ -792,6 +792,9 @@ impl State {
         let open = self
             .selected_workspace_layout()
             .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(&tab)));
+        if !open {
+            self.leave_explorer();
+        }
         self.focus_file_pane(path, source);
         let preview = self
             .selected_workspace_layout()
@@ -1307,7 +1310,7 @@ impl State {
     /// The editor key of the workspace's focused pane, matching the view's keying.
     pub(crate) fn file_editor_key(&self) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
-            (matches!(layout.root, super::SplitNode::Group { .. })
+            (layout.is_split()
                 && !(self.explorer_open && self.explorer_sheet().is_some()))
             .then_some(layout.focused_pane_id)
         });

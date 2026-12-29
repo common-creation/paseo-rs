@@ -11,7 +11,10 @@ use std::rc::Rc;
 use crate::agent_chat::Place;
 use crate::browser_element::{self, Annotation, ElementPick};
 use crate::composer;
-use rune::{Color, El, Icon, Key, KeyEvent, PointerPress, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Color, El, Icon, Key, KeyEvent, PointerEvent, PointerPress, Tx, col, el, icon, row, spacer,
+    text,
+};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, TextArea, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
@@ -20,14 +23,16 @@ use super::{
     session, with_tab_wheel_scroll,
 };
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
+use crate::explorer::ExplorerTab;
+use crate::explorer_tabs::{DraggedTab, DropAt};
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::import_session::{self, ImportSessionSource};
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
 use crate::state::{
-    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, Pane, ShellMenu, SplitDirection,
-    SplitNode, State, Workspace, WorkspaceTab, WorkspaceTabSlot, open_new_agent_tab,
-    open_plugin_panel_tab, select_agent, select_workspace_tab, set_open_menu,
+    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, EXPLORER_PANE, Pane, PaneDirection,
+    ShellMenu, SplitDirection, SplitNode, State, Workspace, WorkspaceTab, WorkspaceTabSlot,
+    open_new_agent_tab, open_plugin_panel_tab, select_agent, select_workspace_tab, set_open_menu,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -48,7 +53,7 @@ pub(super) fn main_pane(
         .fill(t.surface0);
     let split = state
         .selected_workspace_layout()
-        .filter(|l| matches!(l.root, SplitNode::Group { .. }));
+        .filter(|layout| layout.is_split());
     let show_tabs = split.is_some()
         || state.selected_workspace().is_some()
             && !matches!(
@@ -109,7 +114,7 @@ pub(super) fn main_pane(
                 .grow(1.)
                 .min_h(0.)
                 .w_full()
-                .child(super::explorer::panel(state, t, kit, layer, None).inert())
+                .child(super::explorer::panel(state, t, kit, chrome, layer, None).inert())
                 .child(
                     col()
                         .key("explorer-sheet")
@@ -131,12 +136,12 @@ pub(super) fn main_pane(
         workspace,
     };
     let content = if let Some(layout) = split {
-        if let Some(leaf) = state.maximized_pane() {
-            view.node(leaf, layout.focused_pane_id, layer)
-                .w_full()
-                .grow(1.)
-        } else {
-            view.node(&layout.root, layout.focused_pane_id, layer)
+        // One pane, maximized or the only one beside the Explorer's, fills the workspace.
+        let root = state.maximized_pane().unwrap_or(&layout.root);
+        let node = view.node(root, layout.focused_pane_id, layer);
+        match root {
+            SplitNode::Pane(_) => node.w_full().grow(1.),
+            SplitNode::Group { .. } => node,
         }
     } else {
         // Preserve the original hierarchy, including the full-width rail above the explorer.
@@ -151,7 +156,12 @@ pub(super) fn main_pane(
         state.chats.place.set(Place::Tab(None));
         let content = view.content(None, true, layer);
         state.chats.place.set(Place::Aside);
-        content
+        let id = state.focused_pane_id();
+        if show_tabs && let Some(id) = id {
+            pane_drop_target(state, content, id, t)
+        } else {
+            content
+        }
     };
     if show_tabs && state.explorer_open {
         let available = (!overlay).then(|| {
@@ -177,7 +187,9 @@ pub(super) fn main_pane(
                         .h_full()
                         .child(content),
                 )
-                .child(super::explorer::panel(state, t, kit, layer, available)),
+                .child(super::explorer::panel(
+                    state, t, kit, chrome, layer, available,
+                )),
         );
     }
     pane.child(content)
@@ -203,38 +215,20 @@ impl WorkspaceView<'_> {
                     .min_h(0.)
                     .clip_rounded(0.);
                 if !focused {
-                    // Rune's passive observer runs before child controls, including right-clicks.
-                    // An inactive composer toolbar focuses its pane on the button's click instead,
-                    // so the pressed control keeps its key across the focus swap until release.
-                    leaf = leaf.on_any_press(move |s: &mut State, _, p, _| {
-                        if !(0.0..p.w).contains(&p.x) || !(0.0..p.h).contains(&p.y) {
-                            return;
-                        }
-                        if s.compose.pane_toolbar_press.take() == Some(id) {
-                            return;
-                        }
-                        s.focus_pane(id);
-                    });
-                    // Tab into this pane's composer from outside focuses the pane too. Focus
-                    // rescued within the pane (a decided button handing focus on) stays put.
-                    if let Some(owner) = pane_composer_owner(&self.workspace.id, pane) {
-                        let input_key = self.state.composer_input_key(&owner);
-                        leaf = leaf.on_focus_within_change(move |state: &mut State, within, tx| {
-                            if within && tx.focus_within(&input_key) {
-                                state.focus_composer_owner(&owner);
-                            }
-                        });
-                    }
+                    leaf = self.focused_by_use(leaf, pane);
                 }
                 leaf.push_child(self.tab_rail(Some(pane), focused, layer));
-                if focused && let Some(banner) = error_banner(self.state, self.t) {
+                let main = self.state.selected_workspace_layout();
+                if main.is_some_and(|layout| layout.main_pane_id() == id)
+                    && let Some(banner) = error_banner(self.state, self.t)
+                {
                     leaf.push_child(banner);
                 }
                 let place = &self.state.chats.place;
                 place.set(Place::Tab(Some(id)));
                 let content = self.content(Some(pane), focused, layer);
                 place.set(Place::Aside);
-                leaf.child(content)
+                leaf.child(pane_drop_target(self.state, content, id, self.t))
             }
             SplitNode::Group {
                 id,
@@ -273,6 +267,34 @@ impl WorkspaceView<'_> {
                 group
             }
         }
+    }
+
+    /// Focuses a pane that is not when the user presses in it or moves into its composer.
+    fn focused_by_use(&self, leaf: El, pane: &Pane) -> El {
+        let id = pane.id;
+        // Rune's passive observer runs before child controls, including right-clicks.
+        // An inactive composer toolbar focuses its pane on the button's click instead,
+        // so the pressed control keeps its key across the focus swap until release.
+        let leaf = leaf.on_any_press(move |s: &mut State, _, p, _| {
+            if !(0.0..p.w).contains(&p.x) || !(0.0..p.h).contains(&p.y) {
+                return;
+            }
+            if s.compose.pane_toolbar_press.take() == Some(id) {
+                return;
+            }
+            s.focus_pane(id);
+        });
+        // Tab into this pane's composer from outside focuses the pane too. Focus
+        // rescued within the pane (a decided button handing focus on) stays put.
+        let Some(owner) = pane_composer_owner(&self.workspace.id, pane) else {
+            return leaf;
+        };
+        let input_key = self.state.composer_input_key(&owner);
+        leaf.on_focus_within_change(move |state: &mut State, within, tx| {
+            if within && tx.focus_within(&input_key) {
+                state.focus_composer_owner(&owner);
+            }
+        })
     }
 
     fn content(&self, pane: Option<&Pane>, focused: bool, layer: &mut Vec<El>) -> El {
@@ -463,6 +485,189 @@ impl WorkspaceView<'_> {
             ),
         }
     }
+}
+
+/// What the Explorer shows of the workspace's own tabs.
+pub(super) fn explorer_content(
+    state: &State,
+    t: &Theme,
+    kit: &Kit,
+    chrome: Chrome,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let view = WorkspaceView {
+        state,
+        t,
+        kit,
+        chrome,
+        workspace: state.selected_workspace()?,
+    };
+    let layout = state.selected_workspace_layout()?;
+    let focused = layout.focused_pane_id == EXPLORER_PANE;
+    let place = &state.chats.place;
+    place.set(Place::Tab(Some(EXPLORER_PANE)));
+    let content = view.content(Some(&layout.explorer), focused, layer);
+    place.set(Place::Aside);
+    let body = col()
+        .key("explorer-pane")
+        .w_full()
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .child(content);
+    Some(if focused {
+        body
+    } else {
+        view.focused_by_use(body, &layout.explorer)
+    })
+}
+
+/// The chip in the Explorer's strip of one of the workspace's own tabs.
+pub(super) fn explorer_chip(
+    state: &State,
+    slot: &WorkspaceTabSlot,
+    active: bool,
+    t: &Theme,
+) -> Option<El> {
+    let workspace = state.selected_workspace()?;
+    let id = Some(EXPLORER_PANE);
+    match slot {
+        WorkspaceTabSlot::Agent(agent) => {
+            let agent = workspace.agents.iter().find(|a| a.id == *agent)?;
+            let lang = state.settings.lang();
+            Some(agent_tab(lang, workspace, agent, active, true, t, id))
+        }
+        WorkspaceTabSlot::PendingAgent(_) => Some(pending_tab(state, slot, active, true, t, id)),
+        WorkspaceTabSlot::Other(tab) => Some(other_tab(state, tab, active, true, t, id)),
+    }
+}
+
+/// Lets tabs drop on what a pane shows: in its middle into the pane, else into a new one at that
+/// side (upstream `split-drop-zone`). The Explorer does not split.
+pub(super) fn pane_drop_target(state: &State, content: El, id: u64, t: &Theme) -> El {
+    let mut body = col()
+        .key(pane_key(Some(id), "drop-target"))
+        .w_full()
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .child(content);
+    let drop = state.tab_drag.as_ref().and_then(Option::as_ref);
+    if let Some((pane, at @ (DropAt::Pane | DropAt::Side(_)))) = drop
+        && *pane == id
+    {
+        let half = |side| matches!(at, DropAt::Side(shown) if *shown == side);
+        use PaneDirection::{Down, Left, Right, Up};
+        let gap = if *at == DropAt::Pane { 8. } else { 0. };
+        let edge = |opposite| (!half(opposite)).then_some(gap);
+        let mut mark = el()
+            .key("split-drop-preview")
+            .pin(edge(Right), edge(Down), edge(Left), edge(Up))
+            .radius(6.)
+            .fill(t.accent.alpha(0.6))
+            .inert();
+        if half(Left) || half(Right) {
+            mark = mark.w_frac(0.5);
+        } else if half(Up) || half(Down) {
+            mark = mark.h_frac(0.5);
+        }
+        body.push_child(mark);
+    }
+    let at = move |p: PointerEvent| {
+        if id == EXPLORER_PANE {
+            return DropAt::Pane;
+        }
+        drop_side(p.w, p.h, p.x, p.y).map_or(DropAt::Pane, DropAt::Side)
+    };
+    tab_target(body, id, at)
+}
+
+/// Upstream `resolveSplitDropPosition`; `None` is the middle.
+fn drop_side(w: f32, h: f32, x: f32, y: f32) -> Option<PaneDirection> {
+    use PaneDirection::{Down, Left, Right, Up};
+    let middle = |at: f32, size: f32| (size * 0.3..=size * 0.7).contains(&at);
+    if middle(x, w) && middle(y, h) {
+        return None;
+    }
+    let edges = [
+        (Left, x, w),
+        (Right, w - x, w),
+        (Up, y, h),
+        (Down, h - y, h),
+    ];
+    let near = edges.iter().find(|(_, at, size)| *at <= size * 0.15);
+    near.or_else(|| edges.iter().min_by(|a, b| a.1.total_cmp(&b.1)))
+        .map(|(side, ..)| *side)
+}
+
+fn tab_target(target: El, id: u64, at: impl Fn(PointerEvent) -> DropAt + Clone + 'static) -> El {
+    let drop = at.clone();
+    target
+        .accepts_payload(move |s: &State, payload| {
+            payload
+                .downcast_ref::<DraggedTab>()
+                .is_some_and(|dragged| s.accepts_tab(dragged, id))
+        })
+        .on_payload_hover(move |s: &mut State, hover, _| {
+            s.tab_drag = Some(hover.point().map(|point| (id, at(point))));
+        })
+        .on_payload_drop_as(move |s: &mut State, dragged: &DraggedTab, point, _| {
+            s.drop_tab(dragged, id, drop(point));
+        })
+}
+
+/// Lets a tab chip be dragged, and others drop before or after it.
+pub(super) fn draggable_tab(
+    state: &State,
+    mut chip: El,
+    pane: u64,
+    tabs: &[ExplorerTab],
+    index: usize,
+    indicator: &str,
+    t: &Theme,
+) -> El {
+    let tab = tabs[index].clone();
+    let next = tabs.get(index + 1).cloned();
+    if let Some(Some((shown, DropAt::Strip(before)))) = &state.tab_drag
+        && *shown == pane
+    {
+        let here = before.as_ref() == Some(&tab);
+        if here || (before.is_none() && next.is_none()) {
+            chip.push_child(
+                el().key(indicator)
+                    .pin(
+                        here.then_some(-1.),
+                        Some(0.),
+                        (!here).then_some(-1.),
+                        Some(0.),
+                    )
+                    .w(2.)
+                    .fill(t.accent),
+            );
+        }
+    }
+    let dragged = DraggedTab {
+        workspace: state.selected_workspace.clone(),
+        pane,
+        tab: tab.clone(),
+    };
+    let chip = chip
+        .drag_payload(dragged)
+        .on_payload_drag_start(|s: &mut State, _, _| s.tab_drag = Some(None))
+        .on_payload_drag_end(|s: &mut State, _, _| s.tab_drag = None);
+    tab_target(chip, pane, move |point| {
+        let after = point.x >= point.w / 2.;
+        DropAt::Strip(if after {
+            next.clone()
+        } else {
+            Some(tab.clone())
+        })
+    })
+}
+
+/// Lets tabs drop on what is left of a strip, after the last one.
+pub(super) fn strip_end_target(rail: El, pane: u64) -> El {
+    tab_target(rail, pane, |_| DropAt::Strip(None))
 }
 
 const DIVIDER: f32 = 5.0;
@@ -2128,7 +2333,14 @@ impl WorkspaceView<'_> {
             .map(|agent| (&agent.id, agent))
             .collect();
         let pending = state.compose.pending_selection.as_ref().map(|(_, id)| id);
-        for slot in slots {
+        let drag_pane = pane_id.or_else(|| state.focused_pane_id());
+        let dragged: Vec<_> = slots.iter().map(ExplorerTab::of).collect();
+        let indicator = pane_key(pane_id, "tab-drop-indicator");
+        let draggable = |chip: El, index: usize| match drag_pane {
+            Some(pane) => draggable_tab(state, chip, pane, &dragged, index, &indicator, t),
+            None => chip,
+        };
+        for (index, slot) in slots.iter().enumerate() {
             let selected_here = selected == Some(slot);
             match slot {
                 WorkspaceTabSlot::Agent(id) => {
@@ -2140,33 +2352,18 @@ impl WorkspaceView<'_> {
                         } else {
                             selected_here
                         };
-                        tabs.push_child(agent_tab(
-                            lang, workspace, agent, active, focused, t, pane_id,
-                        ));
+                        let chip = agent_tab(lang, workspace, agent, active, focused, t, pane_id);
+                        tabs.push_child(draggable(chip, index));
                     }
                 }
                 WorkspaceTabSlot::PendingAgent(id) => {
-                    tabs.push_child(
-                        tab_chip(
-                            lang,
-                            pane_key(pane_id, &format!("tab-{id}")),
-                            tr(lang, CREATING_AGENT).to_owned(),
-                            ChipParts {
-                                glyph: TabGlyph::Static(&icons::SQUARE_PEN),
-                                status: AgentStatus::Streaming,
-                                idle: IdleMark::None,
-                                close: None,
-                            },
-                            if focused {
-                                pending == Some(id)
-                            } else {
-                                selected_here
-                            },
-                            focused,
-                            t,
-                        )
-                        .focusable(false),
-                    );
+                    let active = if focused {
+                        pending == Some(id)
+                    } else {
+                        selected_here
+                    };
+                    let chip = pending_tab(state, slot, active, focused, t, pane_id);
+                    tabs.push_child(draggable(chip, index));
                 }
                 WorkspaceTabSlot::Other(tab) => {
                     let active = if focused {
@@ -2174,11 +2371,11 @@ impl WorkspaceView<'_> {
                     } else {
                         selected_here
                     };
-                    tabs.push_child(other_tab(state, tab, active, focused, t, pane_id));
+                    let chip = other_tab(state, tab, active, focused, t, pane_id);
+                    tabs.push_child(draggable(chip, index));
                 }
             }
         }
-        let tabs = reorderable_strip(state, tabs, t, slots, pane_id);
         let tabs = crate::tab_menu::wrap(state, tabs, t, kit, layer, pane_id, focused);
         let scroll_key = pane_key(pane_id, "workspace-tab-scroll");
         let mut rail = row()
@@ -2221,134 +2418,14 @@ impl WorkspaceView<'_> {
         if focused && state.focus_mode() {
             rail.push_child(exit_focus(t, lang));
         }
-        rail
-    }
-}
-
-type OnDrag<T> = Box<dyn Fn(&mut State, T)>;
-type OnMenu = Rc<dyn Fn(&mut State, PointerPress)>;
-
-/// How the tabs of a strip are dragged to another place.
-pub(super) struct StripDrag<T> {
-    /// The keys of the strip and of the mark where the tab drops.
-    pub(super) strip: String,
-    pub(super) indicator: String,
-    /// The tabs and the keys of their chips.
-    pub(super) tabs: Vec<(T, String)>,
-    /// The dragged tab and the one whose place it takes.
-    pub(super) dragged: Option<(T, T)>,
-    pub(super) start: OnDrag<T>,
-    pub(super) over: OnDrag<T>,
-    /// Told whether the tab was dropped, not cancelled.
-    pub(super) end: OnDrag<bool>,
-}
-
-fn reorderable_strip(
-    state: &State,
-    strip: El,
-    t: &Theme,
-    slots: &[WorkspaceTabSlot],
-    id: Option<u64>,
-) -> El {
-    let key = |slot: &WorkspaceTabSlot| {
-        let key = match slot {
-            WorkspaceTabSlot::Agent(id) | WorkspaceTabSlot::PendingAgent(id) => {
-                format!("tab-{id}")
-            }
-            WorkspaceTabSlot::Other(tab) => tab.key(),
-        };
-        pane_key(id, &key)
-    };
-    let workspace = state.selected_workspace.clone();
-    let dragged = state.tab_drag.as_ref();
-    StripDrag {
-        strip: pane_key(id, "workspace-tab-strip"),
-        indicator: pane_key(id, "tab-drop-indicator"),
-        tabs: slots.iter().map(|slot| (slot.clone(), key(slot))).collect(),
-        dragged: dragged
-            .filter(|(ws, pane, ..)| *pane == id && *ws == workspace)
-            .map(|(_, _, source, target)| (source.clone(), target.clone())),
-        start: Box::new(move |s, slot: WorkspaceTabSlot| {
-            s.tab_drag = Some((workspace.clone(), id, slot.clone(), slot));
-        }),
-        over: Box::new(move |s, slot| {
-            if let Some((_, pane, _, target)) = &mut s.tab_drag
-                && *pane == id
-            {
-                *target = slot;
-            }
-        }),
-        end: Box::new(move |s, dropped| {
-            let Some((ws, pane, source, target)) = s.tab_drag.take() else {
-                return;
-            };
-            let tabs = s.selected_workspace_tabs();
-            if dropped
-                && ws == s.selected_workspace
-                && pane == id
-                && let Some(from) = tabs.iter().position(|slot| slot == &source)
-                && let Some(to) = tabs.iter().position(|slot| slot == &target)
-            {
-                s.move_workspace_tab(&ws, from, to);
-            }
-        }),
-    }
-    .apply(strip, t)
-}
-
-impl<T: Clone + PartialEq + 'static> StripDrag<T> {
-    // Layout reads and Drag coordinates are both relative to the unscrolled strip once
-    // its origin is removed. Keep identities across updates, resolving indices only at drop.
-    pub(super) fn apply(self, mut strip: El, t: &Theme) -> El {
-        let origin = rune::memo::layout(&self.strip).map_or(0.0, |r| r[0]);
-        let tabs: Vec<_> = self
-            .tabs
-            .into_iter()
-            .filter_map(|(tab, key)| {
-                let [x, _, w, _] = rune::memo::layout(&key)?;
-                Some((tab, x - origin, w))
-            })
-            .collect();
-        if let Some((source, target)) = &self.dragged
-            && source != target
-            && let Some(from) = tabs.iter().position(|tab| &tab.0 == source)
-            && let Some(to) = tabs.iter().position(|tab| &tab.0 == target)
-        {
-            let (_, x, w) = tabs[to];
-            let edge = if to > from { x + w - 2.0 } else { x };
-            strip.push_child(
-                el().key(self.indicator)
-                    .absolute(edge, 4.0)
-                    .size(2.0, metrics::TAB_HEIGHT)
-                    .fill(t.accent),
-            );
+        match drag_pane {
+            Some(pane) => strip_end_target(rail, pane),
+            None => rail,
         }
-        let (start, over, end) = (self.start, self.over, self.end);
-        strip
-            .claims_drag_axis(true)
-            .on_drag(move |s: &mut State, drag, _| {
-                let tab_at = |x: f32| {
-                    tabs.iter()
-                        .find(|(_, left, w)| x < left + w + 2.0)
-                        .or_else(|| tabs.last())
-                        .map(|(tab, ..)| tab.clone())
-                };
-                match drag.phase {
-                    rune::Phase::Down => {
-                        if let Some(tab) = tab_at(drag.start_x) {
-                            start(s, tab);
-                        }
-                    }
-                    rune::Phase::Move => {
-                        if let Some(tab) = tab_at(drag.x) {
-                            over(s, tab);
-                        }
-                    }
-                    rune::Phase::Up => end(s, !drag.cancelled()),
-                }
-            })
     }
 }
+
+type OnMenu = Rc<dyn Fn(&mut State, PointerPress)>;
 
 /// What an idle tab still tells.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2490,13 +2567,32 @@ pub(super) struct ChipClose {
 }
 
 impl ChipClose {
-    fn slot(slot: WorkspaceTabSlot, label: String) -> Self {
+    fn slot(slot: WorkspaceTabSlot, label: String, pane: Option<u64>) -> Self {
+        if pane == Some(EXPLORER_PANE) {
+            return Self::explorer(ExplorerTab::Slot(slot), Some(label));
+        }
         let target = slot.clone();
         Self {
             label: Some(label),
             menu: Rc::new(move |s, point| crate::tab_menu::open(s, target.clone(), point)),
             close: Rc::new(move |s| {
                 crate::tab_menu::close(s, slot.clone());
+            }),
+        }
+    }
+
+    /// That of a tab in the Explorer.
+    pub(super) fn explorer(tab: ExplorerTab, label: Option<String>) -> Self {
+        let target = tab.clone();
+        Self {
+            label,
+            menu: Rc::new(move |s: &mut State, point| {
+                s.open_menu = None;
+                let workspace = s.selected_workspace.clone();
+                s.explorer_tab_actions.menu = Some((workspace, target.clone(), point));
+            }),
+            close: Rc::new(move |s: &mut State| {
+                s.request_explorer_tabs_close(vec![tab.clone()], None);
             }),
         }
     }
@@ -2648,6 +2744,7 @@ fn agent_tab(
             close: Some(ChipClose::slot(
                 WorkspaceTabSlot::Agent(agent.id.clone()),
                 trf(lang, "{0}を閉じる", &[&agent.title]),
+                id,
             )),
         },
         active,
@@ -2655,7 +2752,42 @@ fn agent_tab(
         t,
     )
     .help(help)
-    .on_press(move |state: &mut State| select_agent(state, &workspace_id, &agent_id))
+    .on_press(move |state: &mut State| {
+        if id == Some(EXPLORER_PANE) {
+            let slot = WorkspaceTabSlot::Agent(agent_id.clone());
+            state.select_explorer_tab(ExplorerTab::Slot(slot));
+        } else {
+            select_agent(state, &workspace_id, &agent_id);
+        }
+    })
+}
+
+/// The tab of an agent that is not listed yet.
+fn pending_tab(
+    state: &State,
+    slot: &WorkspaceTabSlot,
+    active: bool,
+    focused: bool,
+    t: &Theme,
+    id: Option<u64>,
+) -> El {
+    let lang = state.settings.lang();
+    let agent = slot.agent_id().unwrap_or_default();
+    tab_chip(
+        lang,
+        pane_key(id, &format!("tab-{agent}")),
+        tr(lang, CREATING_AGENT).to_owned(),
+        ChipParts {
+            glyph: TabGlyph::Static(&icons::SQUARE_PEN),
+            status: AgentStatus::Streaming,
+            idle: IdleMark::None,
+            close: None,
+        },
+        active,
+        focused,
+        t,
+    )
+    .focusable(false)
 }
 
 /// Upstream ja `panels.draft.newAgent` and `panels.draft.creatingAgent`.
@@ -2810,6 +2942,7 @@ fn other_tab(
             close: Some(ChipClose::slot(
                 WorkspaceTabSlot::Other(tab.clone()),
                 trf(lang, "{0}を閉じる", &[&title]),
+                id,
             )),
         },
         active,
@@ -2817,7 +2950,14 @@ fn other_tab(
         t,
     )
     .help(help.unwrap_or(title))
-    .on_press(move |state: &mut State| select_workspace_tab(state, &select))
+    .on_press(move |state: &mut State| {
+        if id == Some(EXPLORER_PANE) {
+            let slot = WorkspaceTabSlot::Other(select.clone());
+            state.select_explorer_tab(ExplorerTab::Slot(slot));
+        } else {
+            select_workspace_tab(state, &select);
+        }
+    })
 }
 
 /// The "+" button after the last tab and its new-tab menu (upstream `workspace-tabs/launcher`): a

@@ -1,6 +1,9 @@
 //! Workspace explorer and its native Files tab.
-use super::workspace::{ChipClose, ChipParts, IdleMark, StripDrag, TabGlyph, tab_chip};
-use super::{ScrollBarExt, action_button, icon_button, with_tab_wheel_scroll};
+use super::workspace::{
+    ChipClose, ChipParts, IdleMark, TabGlyph, draggable_tab, explorer_chip, explorer_content,
+    pane_drop_target, strip_end_target, tab_chip,
+};
+use super::{Chrome, ScrollBarExt, action_button, icon_button, with_tab_wheel_scroll};
 use crate::explorer::Action;
 use crate::i18n::{Lang, tr, trf};
 use crate::{
@@ -13,13 +16,12 @@ use crate::{
     icons,
     plugin_view::PluginPalette,
     preferences::OpenSource,
-    state::{AgentStatus, ShellMenu, set_open_menu},
+    state::{AgentStatus, EXPLORER_PANE, ShellMenu, set_open_menu},
     theme::{Theme, metrics, type_scale},
 };
 use paseo_protocol::CheckoutDiffMode;
 use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput, context_menu};
-use std::rc::Rc;
 
 /// Asks before a tab with unsaved changes closes.
 /// Asks before tabs close, `together` or because of the unsaved changes of the `modified` ones.
@@ -87,7 +89,7 @@ fn tab_key(tab: &ExplorerTab) -> String {
         ExplorerTab::Files => "explorer-tab-files".into(),
         ExplorerTab::Changes => "explorer-tab-changes".into(),
         ExplorerTab::PullRequest => "explorer-tab-pull-request".into(),
-        ExplorerTab::Launcher => "explorer-tab-launcher".into(),
+        ExplorerTab::Launcher | ExplorerTab::Slot(_) => "explorer-tab-launcher".into(),
         ExplorerTab::Plugin {
             plugin_id,
             panel_id,
@@ -134,7 +136,9 @@ fn tab_face<'a>(s: &'a State, tab: &ExplorerTab, t: &Theme) -> (String, TabGlyph
                 TabGlyph::Plugin(s, panel.and_then(|panel| panel.icon.as_ref())),
             )
         }
-        ExplorerTab::Launcher => (String::new(), TabGlyph::Static(&icons::PLUS)),
+        ExplorerTab::Launcher | ExplorerTab::Slot(_) => {
+            (String::new(), TabGlyph::Static(&icons::PLUS))
+        }
     }
 }
 
@@ -143,22 +147,23 @@ fn tab_rail(s: &State, current: &ExplorerTab, t: &Theme, kit: &Kit, layer: &mut 
     let lang = s.settings.lang();
     let tabs = s.explorer_tabs();
     let mut strip = row().key("explorer-tab-strip").h_full().gap(4.).center_y();
-    for tab in &tabs {
+    let draggable = |chip: El, index: usize| {
+        let indicator = "explorer-tab-drop-indicator";
+        draggable_tab(s, chip, EXPLORER_PANE, &tabs, index, indicator, t)
+    };
+    for (index, tab) in tabs.iter().enumerate() {
+        if let ExplorerTab::Slot(slot) = tab {
+            if let Some(chip) = explorer_chip(s, slot, tab == current, t) {
+                strip.push_child(draggable(chip, index));
+            }
+            continue;
+        }
         let (title, glyph) = tab_face(s, tab, t);
         // Upstream shows none on these two. Their menu and a middle click close them.
         let fixed = matches!(tab, ExplorerTab::Files | ExplorerTab::Changes);
-        let (target, closed, selected) = (tab.clone(), tab.clone(), tab.clone());
-        let close = ChipClose {
-            label: (!fixed).then(|| trf(lang, "{0}を閉じる", &[&title])),
-            menu: Rc::new(move |s: &mut State, point| {
-                s.open_menu = None;
-                let workspace = s.selected_workspace.clone();
-                s.explorer_tab_actions.menu = Some((workspace, target.clone(), point));
-            }),
-            close: Rc::new(move |s: &mut State| {
-                s.request_explorer_tabs_close(vec![closed.clone()], None);
-            }),
-        };
+        let selected = tab.clone();
+        let label = (!fixed).then(|| trf(lang, "{0}を閉じる", &[&title]));
+        let close = ChipClose::explorer(tab.clone(), label);
         let parts = ChipParts {
             glyph,
             status: AgentStatus::Idle,
@@ -169,38 +174,9 @@ fn tab_rail(s: &State, current: &ExplorerTab, t: &Theme, kit: &Kit, layer: &mut 
         if *tab == ExplorerTab::PullRequest {
             chip = chip.label(tr(lang, "プルリクエストの詳細"));
         }
-        strip.push_child(
-            chip.on_press(move |s: &mut State| s.select_explorer_tab(selected.clone())),
-        );
+        let chip = chip.on_press(move |s: &mut State| s.select_explorer_tab(selected.clone()));
+        strip.push_child(draggable(chip, index));
     }
-    let workspace = s.selected_workspace.clone();
-    let dragged = s.explorer_tab_actions.drag.as_ref();
-    let strip = StripDrag {
-        strip: "explorer-tab-strip".into(),
-        indicator: "explorer-tab-drop-indicator".into(),
-        tabs: tabs.iter().map(|tab| (tab.clone(), tab_key(tab))).collect(),
-        dragged: dragged
-            .filter(|(ws, ..)| *ws == workspace)
-            .map(|(_, source, target)| (source.clone(), target.clone())),
-        start: Box::new(move |s, tab: ExplorerTab| {
-            s.explorer_tab_actions.drag = Some((workspace.clone(), tab.clone(), tab));
-        }),
-        over: Box::new(|s, tab| {
-            if let Some((_, _, target)) = &mut s.explorer_tab_actions.drag {
-                *target = tab;
-            }
-        }),
-        end: Box::new(|s, dropped| {
-            if let Some((ws, source, target)) = s.explorer_tab_actions.drag.take()
-                && dropped
-                && ws == s.selected_workspace
-                && source != target
-            {
-                s.move_explorer_tab(&source, &target);
-            }
-        }),
-    }
-    .apply(strip, t);
     let scroll = row()
         .key("explorer-tab-scroll")
         .h_full()
@@ -209,8 +185,8 @@ fn tab_rail(s: &State, current: &ExplorerTab, t: &Theme, kit: &Kit, layer: &mut 
         .center_y()
         .scroll_x()
         .scroll_edge_fade(16.)
-        .child(tab_menu(s, strip, kit, layer));
-    row()
+        .child(tab_menu(s, strip, t, kit, layer));
+    let rail = row()
         .key("explorer-tabs")
         .role("tablist")
         .label("Explorer tabs")
@@ -225,17 +201,26 @@ fn tab_rail(s: &State, current: &ExplorerTab, t: &Theme, kit: &Kit, layer: &mut 
             s,
             t,
         ))
-        .child(new_tab_menu(s, t, kit, layer))
+        .child(new_tab_menu(s, t, kit, layer));
+    strip_end_target(rail, EXPLORER_PANE)
 }
 
-fn tab_menu(s: &State, strip: El, kit: &Kit, layer: &mut Vec<El>) -> El {
+fn tab_menu(s: &State, strip: El, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = s.settings.lang();
     let open = s.explorer_tab_actions.menu.as_ref();
     let target =
         open.filter(|(ws, tab, _)| *ws == s.selected_workspace && s.explorer_tabs().contains(tab));
     let mut menu = context_menu("explorer-tab-menu", strip, target.map(|target| target.2))
         .label(tr(lang, "タブアクション"));
-    if let Some((_, tab, _)) = target {
+    if let Some((ws, tab, _)) = target {
+        let slot = match tab {
+            ExplorerTab::Slot(slot) => Some(slot),
+            _ => None,
+        };
+        let menu_key = |name: &str| format!("explorer-tab-menu-{name}");
+        if let Some(slot) = slot {
+            menu = crate::tab_menu::slot_items(s, menu, ws, slot, &menu_key, t);
+        }
         for (key, label, closes) in [
             ("left", tr(lang, "左のタブを閉じる"), Closes::Left),
             ("right", tr(lang, "右のタブを閉じる"), Closes::Right),
@@ -243,6 +228,10 @@ fn tab_menu(s: &State, strip: El, kit: &Kit, layer: &mut Vec<El>) -> El {
             ("close", tr(lang, "閉じる"), Closes::Itself),
         ] {
             if closes == Closes::Itself {
+                let reload = |slot| crate::tab_menu::reload_item(s, slot, menu_key("reload"));
+                if let Some(item) = slot.and_then(reload) {
+                    menu = menu.item(item);
+                }
                 menu = menu.separator();
             }
             let tab = tab.clone();
@@ -345,6 +334,7 @@ pub(super) fn panel(
     s: &State,
     t: &Theme,
     kit: &Kit,
+    chrome: Chrome,
     layer: &mut Vec<El>,
     available: Option<f32>,
 ) -> El {
@@ -366,6 +356,15 @@ pub(super) fn panel(
     }
     let current = s.explorer_tab();
     let mut body = col().grow(1.).min_h(0.).w_full();
+    if s.focused_pane_id() == Some(EXPLORER_PANE) {
+        // The focused pane has the dialogs of the tabs.
+        crate::tab_menu::dialogs(s, t, kit, layer);
+    }
+    if matches!(current, ExplorerTab::Slot(_))
+        && let Some(content) = explorer_content(s, t, kit, chrome, layer)
+    {
+        body = body.child(content);
+    }
     if current == ExplorerTab::PullRequest
         && let Some(pull_request) = s.selected_pull_request()
     {
@@ -536,7 +535,7 @@ pub(super) fn panel(
             .min_w(0.)
             .h_full()
             .child(tab_rail(s, &current, t, kit, layer))
-            .child(body),
+            .child(pane_drop_target(s, body, EXPLORER_PANE, t)),
     )
 }
 

@@ -2527,6 +2527,21 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
+    ("explorer-agent", |s| {
+        explorer_files(s);
+        let dragged = crate::explorer_tabs::DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: s.focused_pane_id().unwrap_or_default(),
+            tab: crate::explorer::ExplorerTab::Slot(crate::state::WorkspaceTabSlot::Agent(
+                "agent-claude".into(),
+            )),
+        };
+        s.drop_tab(
+            &dragged,
+            crate::state::EXPLORER_PANE,
+            crate::explorer_tabs::DropAt::Pane,
+        );
+    }),
     ("explorer-pull-request", pull_request_scene),
     ("workspace-card", workspace_card_scene),
     ("explorer-changes", |s| {

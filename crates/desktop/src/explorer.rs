@@ -46,6 +46,8 @@ pub(crate) enum ExplorerTab {
         panel_id: String,
         agent_id: Option<String>,
     },
+    /// A tab of the workspace that is in the Explorer's pane.
+    Slot(WorkspaceTabSlot),
     /// Shows while no tab is open.
     Launcher,
 }
@@ -542,6 +544,13 @@ impl State {
             self.explorer_model_mut().sheet = None;
         }
         self.explorer_open = !self.explorer_open;
+        if !self.explorer_open {
+            // What is hidden has no use for the keys, in no workspace.
+            self.leave_explorer();
+            for layout in self.workspace_tabs.values_mut() {
+                layout.focus(layout.main_pane_id());
+            }
+        }
         self.ensure_explorer_root();
         self.notify_plugin_workspace();
     }
@@ -902,13 +911,11 @@ impl State {
         let needed = self.page == Page::Workspace
             && self.is_connected()
             && ((self.explorer_open && self.explorer_tab() == ExplorerTab::Changes)
-                || self.selected_workspace_layout().is_some_and(|layout| {
-                    layout.panes().any(|(pane, _)| {
-                        matches!(
-                            pane.selected,
-                            Some(WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff))
-                        )
-                    })
+                || self.viewed_panes().any(|(pane, _)| {
+                    matches!(
+                        pane.selected,
+                        Some(WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff))
+                    )
                 }));
         for (id, model) in &mut self.explorers {
             if !needed || *id != self.selected_workspace {

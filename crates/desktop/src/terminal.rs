@@ -1754,17 +1754,13 @@ fn shown(state: &State) -> Vec<String> {
     if let ActiveTab::Other(WorkspaceTab::Terminal { terminal_id }) = &state.active_tab {
         shown.push(terminal_id.clone());
     }
-    if let Some(layout) = state.workspace_tabs.get(&state.selected_workspace) {
-        for (pane, _) in layout.panes() {
-            if pane.id == layout.focused_pane_id {
-                continue;
-            }
-            if let Some(WorkspaceTabSlot::Other(WorkspaceTab::Terminal { terminal_id })) =
+    for (pane, focused) in state.viewed_panes() {
+        if !focused
+            && let Some(WorkspaceTabSlot::Other(WorkspaceTab::Terminal { terminal_id })) =
                 &pane.selected
-                && !shown.contains(terminal_id)
-            {
-                shown.push(terminal_id.clone());
-            }
+            && !shown.contains(terminal_id)
+        {
+            shown.push(terminal_id.clone());
         }
     }
     shown
@@ -2366,7 +2362,7 @@ fn reconcile(state: &mut State, workspace_id: &str) {
         .workspace_tabs
         .entry(workspace_id.to_owned())
         .or_default();
-    let pane = layout.focused_mut();
+    let pane = layout.main_mut();
     for terminal_id in missing {
         pane.slots
             .push(WorkspaceTabSlot::Other(WorkspaceTab::Terminal {

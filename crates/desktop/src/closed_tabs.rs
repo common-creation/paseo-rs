@@ -375,8 +375,8 @@ fn restore(state: &mut State, workspace: &str, entry: Entry, next: bool) {
     }
     let tabs = &mut state.workspace_tabs;
     let layout = tabs.entry(workspace.to_owned()).or_default();
-    if !shown && layout.root.pane(entry.pane).is_some() {
-        layout.focused_pane_id = entry.pane;
+    if !shown && layout.pane(entry.pane).is_some() {
+        layout.focus(entry.pane);
     }
     let original = layout.focused_pane_id == entry.pane;
     let slots = &mut layout.focused_mut().slots;

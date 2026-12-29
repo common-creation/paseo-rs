@@ -1,15 +1,30 @@
 //! The Explorer's tabs. They open, close and reorder like a workspace's own (upstream
-//! `explorer-sidebar/dock`), but stay in the Explorer.
+//! `explorer-sidebar/dock`), and tabs can be dragged between the two.
 use crate::bridge::BridgeCommand;
 use crate::closed_tabs::{self, ClosedTab};
 use crate::explorer::ExplorerTab;
-use crate::state::{PluginPanelTarget, State};
+use crate::state::{
+    EXPLORER_PANE, PaneDirection, PluginPanelTarget, State, WorkspaceTab, WorkspaceTabSlot as Slot,
+};
 
 /// What a workspace's Explorer has open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExplorerTabs {
     pub(crate) tabs: Vec<ExplorerTab>,
     pub(crate) selected: Option<ExplorerTab>,
+    /// Those that showed before, the latest last.
+    pub(crate) history: Vec<ExplorerTab>,
+}
+
+impl ExplorerTabs {
+    fn show(&mut self, tab: Option<ExplorerTab>) {
+        if self.selected != tab
+            && let Some(previous) = std::mem::replace(&mut self.selected, tab)
+        {
+            self.history.retain(|shown| *shown != previous);
+            self.history.push(previous);
+        }
+    }
 }
 
 impl Default for ExplorerTabs {
@@ -17,16 +32,15 @@ impl Default for ExplorerTabs {
         Self {
             tabs: vec![ExplorerTab::Files, ExplorerTab::Changes],
             selected: Some(ExplorerTab::Files),
+            history: Vec::new(),
         }
     }
 }
 
-/// The menu and the drag of the Explorer's tabs, and what a close asks about.
+/// The menu of the Explorer's tabs, and what a close asks about.
 #[derive(Default)]
 pub(crate) struct ExplorerTabActions {
     pub(crate) menu: Option<(String, ExplorerTab, rune::PointerPress)>,
-    /// Workspace, source and drop target.
-    pub(crate) drag: Option<(String, ExplorerTab, ExplorerTab)>,
     /// The tabs to ask about before they close, their workspace, and the question when they
     /// close together. A single one is asked about when it has unsaved changes.
     pub(crate) discard: Option<(String, Vec<ExplorerTab>, Option<&'static str>)>,
@@ -53,24 +67,148 @@ impl Closes {
     }
 }
 
+/// A tab on its way to another place, and the pane it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DraggedTab {
+    pub(crate) workspace: String,
+    pub(crate) pane: u64,
+    pub(crate) tab: ExplorerTab,
+}
+
+/// Where in a pane a tab drops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DropAt {
+    /// In front of a tab of its strip, or after the last one.
+    Strip(Option<ExplorerTab>),
+    /// On its content.
+    Pane,
+    /// In a new pane at one side of it.
+    Side(PaneDirection),
+}
+
+impl ExplorerTab {
+    /// The tab of a pane, as the Explorer has it.
+    pub(crate) fn of(slot: &Slot) -> Self {
+        match slot {
+            Slot::Other(WorkspaceTab::PullRequest) => Self::PullRequest,
+            Slot::Other(WorkspaceTab::PluginPanel {
+                plugin_id,
+                panel_id,
+                agent_id,
+            }) => Self::Plugin {
+                plugin_id: plugin_id.clone(),
+                panel_id: panel_id.clone(),
+                agent_id: agent_id.clone(),
+            },
+            slot => Self::Slot(slot.clone()),
+        }
+    }
+
+    /// What it is in a pane beside the Explorer, if it can be there.
+    fn slot(&self) -> Option<Slot> {
+        match self {
+            Self::Files | Self::Changes | Self::Launcher => None,
+            Self::PullRequest => Some(Slot::Other(WorkspaceTab::PullRequest)),
+            Self::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id,
+            } => Some(Slot::Other(WorkspaceTab::PluginPanel {
+                plugin_id: plugin_id.clone(),
+                panel_id: panel_id.clone(),
+                agent_id: agent_id.clone(),
+            })),
+            Self::Slot(slot) => Some(slot.clone()),
+        }
+    }
+}
+
 impl State {
     fn explorer_strip_mut(&mut self) -> &mut ExplorerTabs {
         self.mark_layout_dirty();
-        self.explorer_strips
+        let tabs = self.explorer_order(&self.selected_workspace);
+        let strip = self
+            .explorer_strips
             .entry(self.selected_workspace.clone())
-            .or_default()
+            .or_default();
+        strip.tabs = tabs;
+        strip
+    }
+
+    /// The tabs of a workspace's Explorer, also those that do not show. The pane has the
+    /// workspace's own ones, and may have replaced some since the strip placed them.
+    pub(crate) fn explorer_order(&self, workspace: &str) -> Vec<ExplorerTab> {
+        let strip = self.explorer_strips.get(workspace);
+        let mut tabs = strip.cloned().unwrap_or_default().tabs;
+        let layout = self.workspace_tabs.get(workspace);
+        let slots = layout.map_or(&[][..], |layout| layout.explorer.slots.as_slice());
+        let placed = |tab: &&mut ExplorerTab| matches!(tab, ExplorerTab::Slot(_));
+        if tabs.iter_mut().filter(placed).count() == slots.len() {
+            for (tab, slot) in tabs.iter_mut().filter(placed).zip(slots) {
+                *tab = ExplorerTab::Slot(slot.clone());
+            }
+            return tabs;
+        }
+        tabs.retain(|tab| !matches!(tab, ExplorerTab::Slot(slot) if !slots.contains(slot)));
+        for (index, slot) in slots.iter().enumerate() {
+            let tab = ExplorerTab::Slot(slot.clone());
+            if tabs.contains(&tab) {
+                continue;
+            }
+            let before = index.checked_sub(1).map(|index| &slots[index]);
+            let after = tabs
+                .iter()
+                .position(|tab| matches!(tab, ExplorerTab::Slot(slot) if Some(slot) == before));
+            tabs.insert(after.map_or(tabs.len(), |after| after + 1), tab);
+        }
+        tabs
+    }
+
+    /// The tab that a workspace's Explorer is to show, which may not be one of its tabs now.
+    pub(crate) fn explorer_selected(&self, workspace: &str) -> Option<ExplorerTab> {
+        let layout = self.workspace_tabs.get(workspace);
+        let focused = layout.is_some_and(|layout| layout.focused_pane_id == EXPLORER_PANE);
+        let slot = || {
+            let active = (focused && workspace == self.selected_workspace)
+                .then(|| self.active_slot())
+                .flatten();
+            let slot = active.or_else(|| layout?.explorer.selected.clone())?;
+            Some(ExplorerTab::Slot(slot))
+        };
+        if focused {
+            return slot();
+        }
+        let strip = self.explorer_strips.get(workspace);
+        match strip.map_or_else(|| ExplorerTabs::default().selected, |s| s.selected.clone()) {
+            Some(ExplorerTab::Slot(_)) => slot(),
+            selected => selected,
+        }
+    }
+
+    /// Whether the Explorer shows one of the workspace's own tabs.
+    pub(crate) fn explorer_shows_slot(&self) -> bool {
+        self.explorer_open && matches!(self.explorer_tab(), ExplorerTab::Slot(_))
+    }
+
+    /// Shows the tab of the Explorer's pane that is selected there.
+    pub(crate) fn show_explorer_slot(&mut self) {
+        self.explorer_open = true;
+        let selected = self
+            .selected_workspace_layout()
+            .and_then(|layout| layout.explorer.selected.clone());
+        if let Some(slot) = selected {
+            self.explorer_strip_mut()
+                .show(Some(ExplorerTab::Slot(slot)));
+        }
     }
 
     /// The tabs that the Explorer of the selected workspace shows. One of a plugin that is gone,
     /// or of a pull request that is not found, keeps its place for when it is back.
     pub(crate) fn explorer_tabs(&self) -> Vec<ExplorerTab> {
-        let tabs = match self.explorer_strips.get(&self.selected_workspace) {
-            Some(strip) => strip.tabs.clone(),
-            None => ExplorerTabs::default().tabs,
-        };
+        let tabs = self.explorer_order(&self.selected_workspace);
         let shown = |tab: &ExplorerTab| match tab {
             ExplorerTab::Launcher => false,
-            ExplorerTab::Files | ExplorerTab::Changes => true,
+            ExplorerTab::Files | ExplorerTab::Changes | ExplorerTab::Slot(_) => true,
             ExplorerTab::PullRequest => {
                 self.selected_pull_request().is_some() && !self.pull_request_in_main()
             }
@@ -100,11 +238,7 @@ impl State {
 
     pub(crate) fn explorer_tab(&self) -> ExplorerTab {
         let tabs = self.explorer_tabs();
-        let selected = match self.explorer_strips.get(&self.selected_workspace) {
-            Some(strip) => strip.selected.clone(),
-            None => ExplorerTabs::default().selected,
-        };
-        selected
+        self.explorer_selected(&self.selected_workspace)
             .filter(|tab| tabs.contains(tab))
             .or_else(|| tabs.into_iter().next())
             .unwrap_or(ExplorerTab::Launcher)
@@ -144,12 +278,38 @@ impl State {
 
     pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {
         self.explorer_model_mut().menu = None;
+        if let ExplorerTab::Slot(slot) = tab {
+            self.select_explorer_slot(slot);
+            return;
+        }
+        self.leave_explorer();
         let strip = self.explorer_strip_mut();
         if !strip.tabs.contains(&tab) {
             strip.tabs.push(tab.clone());
         }
-        strip.selected = Some(tab);
+        strip.show(Some(tab));
         self.ensure_explorer_root();
+        self.notify_plugin_workspace();
+    }
+
+    /// Shows a tab of the Explorer's pane. The keys stay where they are, as upstream leaves them.
+    fn select_explorer_slot(&mut self, slot: Slot) {
+        let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) else {
+            return;
+        };
+        if layout.focused_pane_id == EXPLORER_PANE {
+            self.select_slot(Some(slot));
+        } else if layout.explorer.slots.contains(&slot) {
+            layout.explorer.select(Some(slot));
+        }
+        self.show_explorer_slot();
+        self.explorer_pane_changed();
+    }
+
+    /// Follows what the Explorer shows now.
+    fn explorer_pane_changed(&mut self) {
+        self.ensure_explorer_root();
+        self.notify_selected_agent();
         self.notify_plugin_workspace();
     }
 
@@ -183,13 +343,244 @@ impl State {
         self.select_explorer_tab(tab);
     }
 
-    /// Moves a tab to the place of another.
-    pub(crate) fn move_explorer_tab(&mut self, tab: &ExplorerTab, target: &ExplorerTab) {
+    /// Whether a pane has a place for a tab that comes from another one (upstream
+    /// `panelTargetSupportsHost`).
+    fn tab_fits(&self, tab: &ExplorerTab, pane: u64) -> bool {
+        let explorer = pane == EXPLORER_PANE;
+        match tab {
+            ExplorerTab::Launcher => false,
+            ExplorerTab::Files | ExplorerTab::Changes => explorer,
+            ExplorerTab::PullRequest => true,
+            // One whose plugin is gone tells nothing, and can be anywhere.
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id: Some(agent),
+            } => {
+                let place = if explorer { "explorer" } else { "workspace" };
+                ["workspace", "explorer"]
+                    .into_iter()
+                    .find_map(|at| self.plugin_panel(plugin_id, panel_id, Some(agent), at))
+                    .is_none_or(|panel| panel.locations.iter().any(|at| at == place))
+            }
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id: None,
+            } if explorer => self
+                .explorer_plugin_panels()
+                .any(|panel| panel.plugin_id == *plugin_id && panel.panel_id == *panel_id),
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id: None,
+            } => self
+                .available_plugin_panels()
+                .iter()
+                .any(|panel| panel.plugin_id == *plugin_id && panel.panel_id == *panel_id),
+            ExplorerTab::Slot(slot) => match slot {
+                Slot::PendingAgent(_) => false,
+                Slot::Other(
+                    WorkspaceTab::Browser { .. }
+                    | WorkspaceTab::Setup
+                    | WorkspaceTab::NewWorkspace { .. },
+                ) => !explorer,
+                _ => true,
+            },
+        }
+    }
+
+    pub(crate) fn accepts_tab(&self, dragged: &DraggedTab, pane: u64) -> bool {
+        dragged.workspace == self.selected_workspace
+            && (dragged.pane == pane || self.tab_fits(&dragged.tab, pane))
+    }
+
+    /// Puts a tab where the user dropped it.
+    pub(crate) fn drop_tab(&mut self, dragged: &DraggedTab, pane: u64, at: DropAt) {
+        self.tab_drag = None;
+        if !self.accepts_tab(dragged, pane) {
+            return;
+        }
+        let DraggedTab {
+            pane: source, tab, ..
+        } = dragged;
+        let before = match at {
+            DropAt::Strip(before) => before,
+            // It is there already.
+            DropAt::Pane if *source == pane => return,
+            DropAt::Side(side) if pane != EXPLORER_PANE => {
+                self.drop_at_side(*source, tab, pane, side);
+                return;
+            }
+            DropAt::Pane | DropAt::Side(_) => None,
+        };
+        if *source == pane {
+            if before.as_ref() != Some(tab) {
+                self.reorder_tab(tab, pane, before.as_ref());
+            }
+        } else if pane == EXPLORER_PANE {
+            self.move_to_explorer(*source, tab, before.as_ref());
+        } else {
+            self.move_to_pane(*source, tab, pane, before.as_ref());
+        }
+    }
+
+    fn drop_at_side(&mut self, source: u64, tab: &ExplorerTab, pane: u64, side: PaneDirection) {
+        let layout = self.selected_workspace_layout();
+        // The pane would only lose its one tab to its own half.
+        let alone = source == pane
+            && layout
+                .and_then(|layout| layout.pane(pane))
+                .is_none_or(|pane| pane.slots.len() < 2);
+        if tab.slot().is_none() || alone {
+            return;
+        }
+        self.remember_workspace_tab();
+        if let Some(new) = self.split_beside(pane, side) {
+            self.move_to_pane(source, tab, new, None);
+        }
+    }
+
+    fn reorder_tab(&mut self, tab: &ExplorerTab, pane: u64, before: Option<&ExplorerTab>) {
+        if pane != EXPLORER_PANE {
+            let (Some(slot), before) = (tab.slot(), before.and_then(ExplorerTab::slot)) else {
+                return;
+            };
+            self.mark_layout_dirty();
+            if let Some(pane) = self
+                .workspace_tabs
+                .get_mut(&self.selected_workspace)
+                .and_then(|layout| layout.pane_mut(pane))
+                && let Some(from) = pane.slots.iter().position(|open| *open == slot)
+            {
+                pane.slots.remove(from);
+                let to = pane
+                    .slots
+                    .iter()
+                    .position(|open| Some(open) == before.as_ref());
+                pane.slots.insert(to.unwrap_or(pane.slots.len()), slot);
+            }
+            return;
+        }
+        self.place_explorer_tab(tab, before);
+    }
+
+    /// Puts a tab in the Explorer's strip, `before` another one or at the end.
+    fn place_explorer_tab(&mut self, tab: &ExplorerTab, before: Option<&ExplorerTab>) {
         let strip = self.explorer_strip_mut();
-        let place = |tab: &ExplorerTab| strip.tabs.iter().position(|open| open == tab);
-        if let (Some(from), Some(to)) = (place(tab), place(target)) {
-            let moved = strip.tabs.remove(from);
-            strip.tabs.insert(to, moved);
+        strip.tabs.retain(|open| open != tab);
+        let to = strip.tabs.iter().position(|open| Some(open) == before);
+        let to = to.unwrap_or(strip.tabs.len());
+        strip.tabs.insert(to, tab.clone());
+        let slots: Vec<_> = strip
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                ExplorerTab::Slot(slot) => Some(slot.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) {
+            layout.explorer.slots = slots;
+        }
+    }
+
+    /// Takes a tab from its pane into the Explorer. The keys stay beside it.
+    fn move_to_explorer(&mut self, source: u64, tab: &ExplorerTab, before: Option<&ExplorerTab>) {
+        let Some(slot) = tab.slot() else {
+            return;
+        };
+        self.remember_workspace_tab();
+        let workspace = self.selected_workspace.clone();
+        let Some(pane) = self
+            .workspace_tabs
+            .get_mut(&workspace)
+            .and_then(|layout| layout.pane_mut(source))
+        else {
+            return;
+        };
+        let Some(index) = pane.slots.iter().position(|open| *open == slot) else {
+            return;
+        };
+        pane.detach(index);
+        if pane.slots.is_empty() {
+            // The pane stays, and offers a new agent.
+            let id = self.next_draft_id;
+            self.next_draft_id += 1;
+            let draft = Slot::Other(WorkspaceTab::NewAgent { id });
+            pane.slots.push(draft.clone());
+            pane.select(Some(draft));
+        }
+        if let Slot::Other(WorkspaceTab::PluginPanel {
+            plugin_id,
+            panel_id,
+            agent_id,
+        }) = &slot
+        {
+            let target = PluginPanelTarget {
+                panel_id: panel_id.clone(),
+                agent_id: agent_id.clone(),
+            };
+            crate::plugin_view::forget_text_inputs(self, plugin_id, &target, "workspace");
+        }
+        self.place_explorer_tab(tab, before);
+        if let ExplorerTab::Slot(slot) = tab
+            && let Some(layout) = self.workspace_tabs.get_mut(&workspace)
+        {
+            layout.explorer.select(Some(slot.clone()));
+        }
+        self.explorer_strip_mut().show(Some(tab.clone()));
+        self.pane_changed();
+        self.ensure_explorer_root();
+    }
+
+    /// Takes a tab from another pane or the Explorer to a pane, and focuses it there.
+    fn move_to_pane(
+        &mut self,
+        source: u64,
+        tab: &ExplorerTab,
+        pane: u64,
+        before: Option<&ExplorerTab>,
+    ) {
+        let Some(slot) = tab.slot() else {
+            return;
+        };
+        self.remember_workspace_tab();
+        let before = before.and_then(ExplorerTab::slot);
+        // The Explorer goes back to what it showed last.
+        let next = (source == EXPLORER_PANE && self.explorer_tab() == *tab).then(|| {
+            let mut left = self.explorer_tabs();
+            let index = left.iter().position(|open| open == tab).unwrap_or(0);
+            left.retain(|open| open != tab);
+            let strip = self.explorer_strips.get(&self.selected_workspace);
+            let mut shown = strip
+                .into_iter()
+                .flat_map(|strip| strip.history.iter().rev());
+            shown
+                .find(|shown| left.contains(shown))
+                .or_else(|| left.get(index).or(left.last()))
+                .cloned()
+        });
+        if source == EXPLORER_PANE && !matches!(tab, ExplorerTab::Slot(_)) {
+            // It has no slot in the Explorer's pane until it leaves.
+            self.explorer_strip_mut().tabs.retain(|open| open != tab);
+            self.explorer_panel_closed(tab);
+            if let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) {
+                layout.explorer.slots.push(slot.clone());
+            }
+        }
+        let index = self
+            .selected_workspace_layout()
+            .and_then(|layout| layout.pane(source))
+            .and_then(|pane| pane.slots.iter().position(|open| *open == slot));
+        if let Some(index) = index {
+            self.move_slot(source, index, pane, before.as_ref());
+            match next.flatten() {
+                Some(ExplorerTab::Slot(slot)) => self.select_explorer_slot(slot),
+                Some(next) => self.explorer_strip_mut().show(Some(next)),
+                None => {}
+            }
+            self.explorer_pane_changed();
         }
     }
 
@@ -237,7 +628,16 @@ impl State {
         tabs: Vec<ExplorerTab>,
         together: Option<&'static str>,
     ) {
-        if together.is_some() || self.modified_explorer_tabs(&tabs).next().is_some() {
+        let slots: Vec<_> = tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                ExplorerTab::Slot(slot) => Some(slot.clone()),
+                _ => None,
+            })
+            .collect();
+        if !slots.is_empty() {
+            crate::tab_menu::request_explorer_close(self, slots, tabs, together);
+        } else if together.is_some() || self.modified_explorer_tabs(&tabs).next().is_some() {
             self.explorer_tab_actions.discard =
                 Some((self.selected_workspace.clone(), tabs, together));
         } else {
@@ -254,49 +654,90 @@ impl State {
         }
     }
 
-    /// Closing the last tab closes the Explorer too.
-    fn close_explorer_tabs(&mut self, closed: &[ExplorerTab]) {
+    /// Closing the last tab closes the Explorer too. `close_slots` closes those of the pane.
+    pub(crate) fn close_explorer_tabs_with(
+        &mut self,
+        closed: &[ExplorerTab],
+        close_slots: impl FnOnce(&mut Self),
+    ) {
         let selected = self.explorer_tab();
         let order = self.explorer_tabs();
+        // The pane's tabs are remembered with it.
         let remembered = |tabs: &[ExplorerTab]| -> Vec<_> {
-            tabs.iter().cloned().map(ClosedTab::Explorer).collect()
+            tabs.iter()
+                .filter(|tab| !matches!(tab, ExplorerTab::Slot(_)))
+                .cloned()
+                .map(ClosedTab::Explorer)
+                .collect()
         };
-        closed_tabs::remember(self, 0, &remembered(&order), &remembered(closed), &[]);
+        let views = remembered(closed);
+        if !views.is_empty() {
+            closed_tabs::remember(self, 0, &remembered(&order), &views, &[]);
+        }
+        // The tab that the one it shows was opened from comes before its neighbours.
+        let parent = self
+            .tab_parents
+            .iter()
+            .find(|(workspace, tab, _)| {
+                *workspace == self.selected_workspace && ExplorerTab::of(tab) == selected
+            })
+            .map(|(_, _, parent)| ExplorerTab::of(parent))
+            .filter(|parent| order.contains(parent));
+        close_slots(self);
+        // One that could not close is still there.
+        let left = self.explorer_order(&self.selected_workspace);
+        let gone = |tab: &ExplorerTab| {
+            closed.contains(tab) && !(matches!(tab, ExplorerTab::Slot(_)) && left.contains(tab))
+        };
         let next = order.iter().position(|tab| *tab == selected).and_then(|i| {
-            let mut near = order[i..].iter().chain(order[..i].iter().rev());
-            near.find(|tab| !closed.contains(tab)).cloned()
+            let near = order[i..].iter().chain(order[..i].iter().rev());
+            let kept = (!gone(&selected)).then_some(&selected);
+            let mut next = kept.into_iter().chain(&parent).chain(near);
+            next.find(|tab| !gone(tab)).cloned()
         });
-        let strip = self.explorer_strip_mut();
-        strip.tabs.retain(|tab| !closed.contains(tab));
-        strip.selected = next.clone();
+        self.explorer_strip_mut().tabs.retain(|tab| !gone(tab));
         for tab in closed {
-            let ExplorerTab::Plugin {
-                plugin_id,
-                panel_id,
-                agent_id,
-            } = tab
-            else {
-                continue;
-            };
-            let target = PluginPanelTarget {
-                panel_id: panel_id.clone(),
-                agent_id: agent_id.clone(),
-            };
-            crate::plugin_view::forget_text_inputs(self, plugin_id, &target, "explorer");
-            if let Some(commands) = &self.bridge_commands {
-                let tab =
-                    crate::plugin_panel::panel_tab(&target, "explorer", &self.selected_workspace);
-                let _ = commands.send(BridgeCommand::PluginPanelTabClosed {
-                    plugin_id: plugin_id.clone(),
-                    tab,
-                });
+            self.explorer_panel_closed(tab);
+        }
+        match &next {
+            Some(ExplorerTab::Slot(slot)) => self.select_explorer_slot(slot.clone()),
+            _ => {
+                self.leave_explorer();
+                self.explorer_strip_mut().show(next.clone());
             }
         }
         if next.is_none() && self.explorer_open {
             self.toggle_explorer();
         } else {
-            self.ensure_explorer_root();
-            self.notify_plugin_workspace();
+            self.explorer_pane_changed();
+        }
+    }
+
+    fn close_explorer_tabs(&mut self, closed: &[ExplorerTab]) {
+        self.close_explorer_tabs_with(closed, |_| {});
+    }
+
+    /// Lets go of what a plugin panel had in the Explorer.
+    fn explorer_panel_closed(&mut self, tab: &ExplorerTab) {
+        let ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
+            agent_id,
+        } = tab
+        else {
+            return;
+        };
+        let target = PluginPanelTarget {
+            panel_id: panel_id.clone(),
+            agent_id: agent_id.clone(),
+        };
+        crate::plugin_view::forget_text_inputs(self, plugin_id, &target, "explorer");
+        if let Some(commands) = &self.bridge_commands {
+            let tab = crate::plugin_panel::panel_tab(&target, "explorer", &self.selected_workspace);
+            let _ = commands.send(BridgeCommand::PluginPanelTabClosed {
+                plugin_id: plugin_id.clone(),
+                tab,
+            });
         }
     }
 
@@ -350,7 +791,8 @@ mod tests {
         assert_eq!(rt.state.explorer_tabs(), [Files, Changes]);
         assert!(rt.find("explorer-tab-files-close").is_none());
         let (x, y) = center(&rt, "explorer-tab-files");
-        let (to, _) = center(&rt, "explorer-tab-changes");
+        // The later half of a tab is behind it.
+        let to = center(&rt, "explorer-tab-changes").0 + 1.;
         rt.pointer_down(x, y);
         rt.pointer_move(to, y);
         rt.frame(0.1);
@@ -409,5 +851,231 @@ mod tests {
         assert_eq!(rt.state.explorer_tabs(), [Files, Changes]);
         // The tab of the changes is open again already.
         assert!(!closed_tabs::reopen(&mut rt.state));
+    }
+
+    fn drag(rt: &mut Runtime<State>, key: &str, to: (f32, f32)) {
+        let (x, y) = center(rt, key);
+        rt.pointer_down(x, y);
+        rt.pointer_move(to.0, to.1);
+        rt.frame(0.1);
+        rt.pointer_up(to.0, to.1);
+        for _ in 0..20 {
+            rt.frame(1. / 60.);
+        }
+    }
+
+    fn agent(id: &str) -> Slot {
+        Slot::Agent(id.into())
+    }
+
+    #[test]
+    fn an_agent_moves_into_the_explorer_and_back() {
+        let mut rt = runtime(State::default());
+        rt.state.select_explorer_tab(Changes);
+        rt.frame(0.1);
+        let into = center(
+            &rt,
+            &crate::view::pane_key(Some(EXPLORER_PANE), "drop-target"),
+        );
+        drag(&mut rt, "tab-agent-review", into);
+        let review = ExplorerTab::Slot(agent("agent-review"));
+        assert_eq!(rt.state.explorer_tabs(), [Files, Changes, review.clone()]);
+        assert_eq!(rt.state.explorer_tab(), review);
+        assert_eq!(rt.state.selected_workspace_tabs(), [agent("agent-claude")]);
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert!(rt.find("explorer-pane").is_some());
+        // The one pane beside it still fills the workspace.
+        let bottom = |[_, y, _, h]: [f32; 4]| y + h;
+        let beside = rt.presented("pane-0").unwrap().0;
+        assert_eq!(bottom(beside), 800.);
+
+        // A press in it moves the keys there, and one beside it takes them back.
+        rt.click("explorer-pane");
+        rt.frame(0.1);
+        assert_eq!(rt.state.focused_pane_id(), Some(EXPLORER_PANE));
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        // The tabs beside it are the ones that ⌘T and ⌘W are about.
+        let mods = rune::Mods {
+            cmd: true,
+            ..Default::default()
+        };
+        rt.on_key = crate::spec().on_key;
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('t'),
+            mods,
+        });
+        rt.frame(0.1);
+        assert!(rt.find("pane-0-new-tab-agent").is_some());
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        crate::state::set_open_menu(&mut rt.state, None);
+        rt.frame(1.);
+        rt.click("explorer-pane");
+        rt.frame(0.1);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        rt.click("pane-0-composer-box");
+        rt.frame(0.1);
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert_eq!(rt.state.explorer_tab(), review);
+
+        let main = rt.state.selected_workspace_layout().unwrap().main_pane_id();
+        let dragged = DraggedTab {
+            workspace: rt.state.selected_workspace.clone(),
+            pane: EXPLORER_PANE,
+            tab: review,
+        };
+        let before = ExplorerTab::of(&agent("agent-claude"));
+        rt.state
+            .drop_tab(&dragged, main, DropAt::Strip(Some(before)));
+        assert_eq!(rt.state.explorer_tabs(), [Files, Changes]);
+        // What it showed before.
+        assert_eq!(rt.state.explorer_tab(), Changes);
+        assert_eq!(
+            rt.state.selected_workspace_tabs(),
+            [agent("agent-review"), agent("agent-claude")]
+        );
+        assert_eq!(rt.state.selected_agent, "agent-review");
+    }
+
+    #[test]
+    fn the_close_key_leaves_the_agent_of_the_explorer_alone() {
+        let mut s = State::default();
+        crate::state::open_new_agent_tab(&mut s);
+        let draft = s.active_slot().unwrap();
+        let dragged = DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: s.focused_pane_id().unwrap(),
+            tab: ExplorerTab::Slot(agent("agent-review")),
+        };
+        s.drop_tab(&dragged, EXPLORER_PANE, DropAt::Pane);
+        let mut rt = runtime(s);
+        rt.click("explorer-pane");
+        rt.frame(0.1);
+        assert_eq!(rt.state.focused_pane_id(), Some(EXPLORER_PANE));
+        rt.on_key = crate::spec().on_key;
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('w'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.explorer_tab(), dragged.tab);
+        assert!(!rt.state.selected_workspace_tabs().contains(&draft));
+        assert_eq!(rt.state.selected_workspace_tabs(), [agent("agent-claude")]);
+    }
+
+    #[test]
+    fn closing_a_tab_shows_the_one_it_was_opened_from() {
+        let mut s = State::default();
+        s.explorer_open = true;
+        let parent = agent("agent-review");
+        let ws = s.selected_workspace.clone();
+        crate::state::open_new_agent_tab(&mut s);
+        let draft = s.active_slot().unwrap();
+        s.remember_parent_tab(&ws, Some(parent.clone()));
+        for slot in [&parent, &draft] {
+            let dragged = DraggedTab {
+                workspace: ws.clone(),
+                pane: s.focused_pane_id().unwrap(),
+                tab: ExplorerTab::Slot(slot.clone()),
+            };
+            s.drop_tab(&dragged, EXPLORER_PANE, DropAt::Strip(Some(Files)));
+        }
+        let (parent, draft) = (ExplorerTab::Slot(parent), ExplorerTab::Slot(draft));
+        s.reorder_tab(&parent, EXPLORER_PANE, None);
+        assert_eq!(
+            s.explorer_tabs(),
+            [draft.clone(), Files, Changes, parent.clone()]
+        );
+        assert_eq!(s.explorer_tab(), draft);
+        s.request_explorer_tabs_close(vec![draft], None);
+        assert_eq!(s.explorer_tab(), parent);
+    }
+
+    #[test]
+    fn the_last_tab_of_a_pane_leaves_a_new_one_behind() {
+        let mut s = State::default();
+        let main = s.focused_pane_id().unwrap();
+        for id in ["agent-claude", "agent-review"] {
+            let dragged = DraggedTab {
+                workspace: s.selected_workspace.clone(),
+                pane: main,
+                tab: ExplorerTab::Slot(agent(id)),
+            };
+            s.drop_tab(&dragged, EXPLORER_PANE, DropAt::Pane);
+        }
+        assert!(matches!(
+            s.selected_workspace_tabs(),
+            [Slot::Other(WorkspaceTab::NewAgent { .. })]
+        ));
+        let slots = &s.selected_workspace_layout().unwrap().explorer.slots;
+        assert_eq!(*slots, [agent("agent-claude"), agent("agent-review")]);
+    }
+
+    #[test]
+    fn tabs_stay_out_of_where_they_cannot_be() {
+        let mut s = State::default();
+        crate::state::open_workspace_tab(&mut s, WorkspaceTab::Setup);
+        let main = s.focused_pane_id().unwrap();
+        let setup = DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: main,
+            tab: ExplorerTab::Slot(Slot::Other(WorkspaceTab::Setup)),
+        };
+        assert!(!s.accepts_tab(&setup, EXPLORER_PANE));
+        assert!(s.accepts_tab(&setup, main));
+        let files = DraggedTab {
+            pane: EXPLORER_PANE,
+            tab: Files,
+            ..setup.clone()
+        };
+        assert!(!s.accepts_tab(&files, main));
+        assert!(s.accepts_tab(&files, EXPLORER_PANE));
+        // One of another workspace.
+        let other = DraggedTab {
+            workspace: "other".into(),
+            tab: ExplorerTab::Slot(agent("agent-claude")),
+            ..setup
+        };
+        assert!(!s.accepts_tab(&other, main));
+    }
+
+    #[test]
+    fn a_tab_dropped_at_a_side_gets_its_own_pane() {
+        let mut rt = runtime(State::default());
+        let ([x, y, w, h], _) = rt.presented("pane-0-drop-target").unwrap();
+        let (from_x, from_y) = center(&rt, "tab-agent-review");
+        rt.pointer_down(from_x, from_y);
+        rt.pointer_move(x + 20., y + h / 2.);
+        rt.frame(0.1);
+        rt.frame(0.1);
+        let ([px, _, pw, _], _) = rt.presented("split-drop-preview").unwrap();
+        assert!((px - x).abs() < 1. && (pw - w / 2.).abs() < 1.);
+        rt.pointer_up(x + 20., y + h / 2.);
+        rt.frame(0.1);
+        assert!(rt.find("split-drop-preview").is_none());
+        let layout = rt.state.selected_workspace_layout().unwrap();
+        let panes: Vec<_> = layout.panes().map(|(pane, _)| pane.slots.clone()).collect();
+        assert_eq!(panes, [[agent("agent-review")], [agent("agent-claude")]]);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+    }
+
+    #[test]
+    fn closing_an_agent_in_the_explorer_archives_it() {
+        let mut s = State::default();
+        s.explorer_open = true;
+        let dragged = DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: s.focused_pane_id().unwrap(),
+            tab: ExplorerTab::Slot(agent("agent-review")),
+        };
+        s.drop_tab(&dragged, EXPLORER_PANE, DropAt::Strip(Some(Files)));
+        assert_eq!(s.explorer_tabs(), [dragged.tab.clone(), Files, Changes]);
+        s.request_explorer_tabs_close(vec![dragged.tab], None);
+        assert_eq!(s.explorer_tabs(), [Files, Changes]);
+        assert_eq!(s.explorer_tab(), Files);
+        assert_eq!(s.selected_agent, "agent-claude");
+        assert_eq!(s.selected_workspace_tabs(), [agent("agent-claude")]);
     }
 }

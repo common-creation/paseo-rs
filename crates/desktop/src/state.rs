@@ -2673,7 +2673,8 @@ pub struct State {
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
     /// Workspace, pane (when split), source and drop target during a tab drag.
-    pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
+    /// Set while a tab is dragged, to where it would drop now.
+    pub(crate) tab_drag: Option<Option<(u64, crate::explorer_tabs::DropAt)>>,
     pub(crate) tab_wheel_scrolls:
         std::cell::RefCell<BTreeMap<String, Rc<Cell<crate::view::HorizontalWheelState>>>>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
@@ -3604,7 +3605,7 @@ impl State {
         };
         let split = self
             .selected_workspace_layout()
-            .filter(|layout| matches!(layout.root, SplitNode::Group { .. }));
+            .filter(|layout| layout.is_split());
         let mut visible = self.chats.agents();
         if split.is_some() || !visible.is_empty() {
             let focused = match (self.chat_composer_key(), split) {
@@ -4831,10 +4832,10 @@ impl State {
         if let Some(message) = error {
             crate::sidebar_archive::toast(self, message);
             if let Some(layout) = self.workspace_tabs.get_mut(&ws) {
-                let dest = if layout.root.pane(pane_id).is_some() {
+                let dest = if layout.pane(pane_id).is_some() {
                     pane_id
                 } else {
-                    layout.focused_pane_id
+                    layout.main_pane_id()
                 };
                 let focused = dest == layout.focused_pane_id;
                 let pane = layout.pane_mut(dest).unwrap();
@@ -5901,9 +5902,9 @@ impl State {
         let mut tabs = BTreeSet::new();
         if in_workspace
             && let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
-            && matches!(layout.root, SplitNode::Group { .. })
+            && layout.is_split()
         {
-            for (pane, focused) in layout.panes() {
+            for (pane, focused) in self.viewed_panes() {
                 if !focused && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected {
                     tabs.insert(id.clone());
                 }
@@ -6394,7 +6395,7 @@ impl State {
                 .any(|key| key.workspace_id == workspace.id)
             {
                 let dest = if workspace.id == self.selected_workspace {
-                    layout.focused_pane_id
+                    layout.main_pane_id()
                 } else {
                     layout.panes().next().unwrap().0.id
                 };
@@ -6707,10 +6708,10 @@ impl State {
             return None;
         }
         let layout = self.selected_workspace_layout()?;
-        if !matches!(layout.root, SplitNode::Group { .. }) {
+        if !layout.is_split() {
             return None;
         }
-        layout.panes().find_map(|(pane, _)| {
+        self.viewed_panes().find_map(|(pane, _)| {
             let matches = match pane.selected.as_ref() {
                 Some(WorkspaceTabSlot::Agent(agent_id)) => *agent_id == owner.agent_id,
                 Some(WorkspaceTabSlot::Other(
@@ -7648,6 +7649,11 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.link_menu = None;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
+        if !state.explorer_open
+            && let Some(layout) = state.workspace_tabs.get_mut(workspace_id)
+        {
+            layout.focus(layout.main_pane_id());
+        }
         state.restore_workspace_tab();
         state.visit_workspace();
         state.sync_composer_owner();
@@ -7680,12 +7686,12 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             .panes()
             .find(|(p, _)| p.slots.iter().any(|s| s.agent_id() == Some(agent_id)))
             .map(|(p, _)| p.id)
-            .unwrap_or(layout.focused_pane_id);
+            .unwrap_or(layout.main_pane_id());
         if state.selected_workspace != workspace_id || owner != layout.focused_pane_id {
             state.tab_actions = Default::default();
             state.tab_drag = None;
         }
-        layout.focused_pane_id = owner;
+        layout.focus(owner);
         state.closed_child_tabs.remove(agent_id);
         // An explicit history selection can open a background agent.
         let tabs = &mut layout.focused_mut().slots;
@@ -7703,10 +7709,13 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             state.link_menu = None;
         }
         state.selected_workspace = workspace_id.to_owned();
-        state.ensure_explorer_root();
-        state.visit_workspace();
         state.selected_agent = agent_id.to_owned();
         state.active_tab = ActiveTab::Agent;
+        if owner == EXPLORER_PANE {
+            state.show_explorer_slot();
+        }
+        state.ensure_explorer_root();
+        state.visit_workspace();
         state.sync_composer_owner();
         state.retain_selected_workspace_plugin_panels();
         state.notify_selected_agent();
@@ -9498,7 +9507,8 @@ pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     if let Some(id) = owner {
         state.focus_pane(id);
     } else {
-        layout.focused_mut().slots.push(slot);
+        layout.main_mut().slots.push(slot);
+        state.leave_explorer();
     }
     state.compose.pending_selection = None;
     state.layout.dirty = true;

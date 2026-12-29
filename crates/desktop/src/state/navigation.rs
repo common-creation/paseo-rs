@@ -408,7 +408,7 @@ impl State {
     /// `key` as the focused pane's timeline prefixes it.
     fn timeline_key(&self, key: &str) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
-            matches!(layout.root, super::SplitNode::Group { .. }).then_some(layout.focused_pane_id)
+            layout.is_split().then_some(layout.focused_pane_id)
         });
         crate::view::pane_key(pane_id, key)
     }

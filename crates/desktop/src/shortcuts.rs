@@ -125,7 +125,7 @@ pub(crate) fn panes_available(state: &State) -> bool {
     state.page == Page::Workspace
         && state.selected_workspace().is_some()
         && state.selected_workspace_layout().is_some_and(|layout| {
-            matches!(layout.root, state::SplitNode::Group { .. })
+            layout.is_split()
                 || !matches!(
                     state.active_tab,
                     ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
@@ -1365,6 +1365,10 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
             Pin | Settings | Focus | Theme => return true,
             _ => {}
         }
+    }
+    // These are about the pane beside the Explorer, also while the keys are in it.
+    if matches!(action, NewTab | Close) {
+        state.leave_explorer();
     }
     match *action {
         Fallback => return crate::run_fallback(binding.id, state, tx),

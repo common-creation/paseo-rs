@@ -72,11 +72,14 @@ enum ExplorerTabId {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
     },
+    /// One of the workspace's own tabs.
+    Tab(TabId),
 }
 
 impl ExplorerTabId {
-    fn from_tab(tab: &ExplorerTab) -> Option<Self> {
+    fn from_tab(tab: &ExplorerTab, browsers: &BTreeMap<String, BrowserState>) -> Option<Self> {
         Some(match tab {
+            ExplorerTab::Slot(slot) => Self::Tab(TabId::from_slot(slot, browsers)?),
             ExplorerTab::Files => Self::Files,
             ExplorerTab::Changes => Self::Changes,
             ExplorerTab::PullRequest => Self::PullRequest,
@@ -99,6 +102,7 @@ impl ExplorerTabId {
             Self::Files => ExplorerTab::Files,
             Self::Changes => ExplorerTab::Changes,
             Self::PullRequest => ExplorerTab::PullRequest,
+            Self::Tab(id) => ExplorerTab::Slot(id.slot()),
             Self::Panel {
                 plugin_id,
                 panel_id,
@@ -293,6 +297,8 @@ impl Document {
                                     (
                                         key,
                                         WorkspaceLayout {
+                                            explorer: Pane::explorer(),
+                                            main_pane_id: 0,
                                             focused_pane_id: tabs.id,
                                             side_pane_id: None,
                                             root: SplitNode::Pane(tabs),
@@ -467,6 +473,10 @@ impl State {
                 continue;
             }
             let key = format!("{server}:{}", ws.id);
+            let mut explorer = match self.workspace_tabs.get(&ws.id) {
+                Some(layout) => layout.explorer.clone(),
+                None => Pane::explorer(),
+            };
             // One that was changed since the app opened is more recent.
             if let Some(saved) = store.saved.explorers.get(&key)
                 && !self.explorer_strips.contains_key(&ws.id)
@@ -475,24 +485,42 @@ impl State {
                 for id in &saved.order {
                     let tab = id.tab(plugin_host.as_deref());
                     let listed = |id: &String| ws.agents.iter().any(|agent| agent.id == *id);
-                    let gone = matches!(&tab, ExplorerTab::Plugin { agent_id: Some(id), .. } if !listed(id));
+                    let gone = match &tab {
+                        ExplorerTab::Plugin { agent_id, .. } => {
+                            agent_id.as_ref().is_some_and(|id| !listed(id))
+                        }
+                        ExplorerTab::Slot(WorkspaceTabSlot::Agent(id)) => {
+                            !listed(id) || self.pending_archives.contains_key(id)
+                        }
+                        _ => false,
+                    };
                     if !gone && !tabs.contains(&tab) {
+                        if let ExplorerTab::Slot(slot) = &tab {
+                            explorer.slots.push(slot.clone());
+                        }
                         tabs.push(tab);
                     }
                 }
                 let selected = saved.selected.as_ref();
+                let selected = selected.map(|id| id.tab(plugin_host.as_deref()));
+                if let Some(ExplorerTab::Slot(slot)) = &selected {
+                    explorer.selected = Some(slot.clone());
+                }
+                explorer.repair_selection();
                 self.explorer_strips.insert(
                     ws.id.clone(),
                     ExplorerTabs {
                         tabs,
-                        selected: selected.map(|id| id.tab(plugin_host.as_deref())),
+                        selected,
+                        history: Vec::new(),
                     },
                 );
             }
             let Some(saved) = store.saved.workspaces.get(&key) else {
                 continue;
             };
-            let mut seen = Vec::new();
+            // A tab is in one place, and the Explorer's strip is the more recent.
+            let mut seen = explorer.slots.clone();
             let mut browsers = BTreeMap::new();
             // Order and selection both refer to the old numeric ID.
             let mut migrated = BTreeMap::new();
@@ -568,6 +596,8 @@ impl State {
                 root,
                 focused_pane_id: saved.focused_pane_id,
                 side_pane_id: saved.side_pane_id,
+                explorer,
+                main_pane_id: saved.focused_pane_id,
             };
             if !layout.root.validate(&mut BTreeSet::new(), 1) {
                 continue;
@@ -593,7 +623,7 @@ impl State {
             // Agents absent from the file retain directory order. Also keep
             // tabs opened while waiting for the initial directory.
             let target = if ws.id == self.selected_workspace {
-                layout.focused_pane_id
+                layout.main_pane_id()
             } else {
                 layout.panes().next().unwrap().0.id
             };
@@ -612,7 +642,7 @@ impl State {
                     .find(|(p, _)| p.slots.contains(active))
                     .map(|(p, _)| p.id);
                 if let Some(id) = owner {
-                    layout.focused_pane_id = id;
+                    layout.focus(id);
                     layout.focused_mut().select(Some(active.clone()));
                 }
             }
@@ -719,7 +749,7 @@ impl State {
         }
         self.layout.dirty = false;
         self.remember_workspace_tab();
-        let Some(store) = &mut self.layout.store else {
+        let Some(store) = &self.layout.store else {
             return;
         };
         let mut doc = store.saved.clone();
@@ -736,14 +766,15 @@ impl State {
             });
             doc.explorers.retain(|key, _| !key.starts_with(&prefix));
             for ws in &self.workspaces {
-                if let Some(strip) = self.explorer_strips.get(&ws.id) {
+                let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &self.browsers);
+                if self.explorer_strips.contains_key(&ws.id) {
                     let saved = ExplorerStrip {
-                        order: strip
-                            .tabs
+                        order: self
+                            .explorer_order(&ws.id)
                             .iter()
-                            .filter_map(ExplorerTabId::from_tab)
+                            .filter_map(from_tab)
                             .collect(),
-                        selected: strip.selected.as_ref().and_then(ExplorerTabId::from_tab),
+                        selected: self.explorer_selected(&ws.id).as_ref().and_then(from_tab),
                     };
                     doc.explorers.insert(format!("{prefix}{}", ws.id), saved);
                 }
@@ -754,8 +785,10 @@ impl State {
                 doc.workspaces.insert(
                     format!("{prefix}{}", ws.id),
                     WorkspaceLayout {
-                        focused_pane_id: layout.focused_pane_id,
+                        focused_pane_id: layout.main_pane_id(),
                         side_pane_id: layout.side_pane_id,
+                        explorer: Pane::explorer(),
+                        main_pane_id: 0,
                         root: layout.root.map_panes(&mut |pane| Tabs {
                             id: pane.id,
                             order: pane.slots.iter().filter_map(from_slot).collect(),
@@ -772,9 +805,11 @@ impl State {
             });
         }
         if doc != store.saved {
-            match doc.save(&store.path) {
-                Ok(()) => store.saved = doc,
-                Err(err) => eprintln!("Cannot save desktop layout: {err}"),
+            let saved = doc.save(&store.path);
+            match (saved, &mut self.layout.store) {
+                (Err(err), _) => eprintln!("Cannot save desktop layout: {err}"),
+                (Ok(()), Some(store)) => store.saved = doc,
+                (Ok(()), None) => {}
             }
         }
     }
@@ -817,8 +852,8 @@ impl State {
         let used = self.layout.chats.get(&self.selected_workspace);
         let used = || used.into_iter().flatten().rev();
         let shown = || {
-            let root = self.maximized_pane().unwrap_or(&layout.root);
-            root.leaves().filter_map(|pane| pane.selected.as_ref())
+            self.visible_panes()
+                .filter_map(|pane| pane.selected.as_ref())
         };
         used()
             .find(|chat| shown().any(|slot| slot == *chat))
@@ -828,7 +863,7 @@ impl State {
             })
     }
 
-    pub(super) fn remember_workspace_tab(&mut self) {
+    pub(crate) fn remember_workspace_tab(&mut self) {
         let slot = self.active_slot();
         if let Some(chat) = slot.as_ref().filter(|slot| is_chat(slot)) {
             let chats = &mut self.layout.chats;
@@ -918,6 +953,7 @@ impl State {
     }
 
     pub(crate) fn select_workspace_tab_at(&mut self, index: usize) -> bool {
+        self.leave_explorer();
         self.select_slot(self.selected_workspace_tabs().get(index).cloned())
     }
 
@@ -933,6 +969,7 @@ impl State {
     }
 
     pub(crate) fn select_adjacent_workspace_tab(&mut self, delta: isize) -> bool {
+        self.leave_explorer();
         let count = self.focusable_tabs().count();
         if count == 0 {
             return false;
@@ -1256,13 +1293,37 @@ mod tests {
         assert_eq!(wanted.tabs.len(), 3);
         s.flush_layout();
         let s = restart("");
-        assert_eq!(s.explorer_strips[&s.selected_workspace], wanted);
+        let kept = &s.explorer_strips[&s.selected_workspace];
+        assert_eq!(kept.tabs, wanted.tabs);
+        assert_eq!(kept.selected, wanted.selected);
         // The one of an agent that is gone is not kept.
         let s = restart("agent-review");
         assert_eq!(
             s.explorer_strips[&s.selected_workspace].tabs,
             wanted.tabs[..2]
         );
+
+        // Those that were moved from beside it.
+        let mut s = restart("");
+        let agent = |id: &str| ExplorerTab::Slot(WorkspaceTabSlot::Agent(id.into()));
+        let dragged = crate::explorer_tabs::DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: s.focused_pane_id().unwrap(),
+            tab: agent("agent-review"),
+        };
+        let before = Some(ExplorerTab::Changes);
+        let at = crate::explorer_tabs::DropAt::Strip(before);
+        s.drop_tab(&dragged, EXPLORER_PANE, at);
+        let wanted = s.explorer_order(&s.selected_workspace);
+        assert_eq!(wanted[0], agent("agent-review"));
+        s.flush_layout();
+        let s = restart("");
+        assert_eq!(s.explorer_order(&s.selected_workspace), wanted);
+        assert_eq!(s.explorer_tab(), agent("agent-review"));
+        let beside = WorkspaceTabSlot::Agent("agent-review".into());
+        assert!(!s.selected_workspace_tabs().contains(&beside));
+        let s = restart("agent-review");
+        assert_eq!(s.explorer_order(&s.selected_workspace), wanted[1..3]);
     }
 
     #[test]

@@ -1476,6 +1476,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "external-link-prompt",
             "split-panes",
             "explorer-files",
+            "explorer-agent",
             "explorer-pull-request",
             "workspace-card",
             "explorer-changes",
@@ -1660,6 +1661,12 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("pane-0-timeline-scroll").is_some());
             assert!(rt.find("plugin-counter-panel").is_some());
             assert!(rt.find("pane-0-composer-box").is_some());
+            continue;
+        }
+        if name == "explorer-agent" {
+            assert!(rt.find("pane-0-workspace-tabs").is_some());
+            assert!(rt.find("pane-0-composer-box").is_some());
+            assert!(rt.find("explorer-pane").is_some());
             continue;
         }
         if name.starts_with("schedules-") {
@@ -2055,7 +2062,7 @@ fn split_panes_drag_targets_only_the_pressed_rail() {
     rt.frame(0.);
     let ([x, y, w, h], _) = rt.presented("pane-0-tab-agent-review").unwrap();
     let ([left, _, width, _], _) = rt.presented("pane-0-tab-agent-claude").unwrap();
-    let end = left + width / 2.;
+    let end = left + width * 0.4;
     let y = y + h / 2.;
     rt.pointer_down(x + w / 2., y);
     rt.frame(0.016);
@@ -2182,7 +2189,7 @@ fn tab_drag_previews_then_moves_on_release_and_click_selects() {
     let ([x, y, w, h], _) = rt.presented("tab-agent-review").unwrap();
     let ([left, _, width, _], _) = rt.presented("tab-agent-claude").unwrap();
     let y = y + h / 2.0;
-    let end = left + width / 2.0;
+    let end = left + width * 0.4;
     rt.pointer_down(x + w / 2.0, y);
     rt.pointer_move(end, y);
     rt.frame(0.016);

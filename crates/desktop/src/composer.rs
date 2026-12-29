@@ -5590,7 +5590,7 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
             .or_default();
         let tab = WorkspaceTabSlot::Other(state.compose.draft_tab(key, id));
         if !layout.panes().any(|(p, _)| p.slots.contains(&tab)) {
-            layout.focused_mut().slots.push(tab);
+            layout.main_mut().slots.push(tab);
         }
         true
     } else {

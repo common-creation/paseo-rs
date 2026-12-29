@@ -457,8 +457,7 @@ impl State {
             return;
         }
         if self.page == Page::Workspace && self.remote_agent.is_none() {
-            let panes = self.selected_workspace_layout().into_iter();
-            for (pane, _) in panes.flat_map(|layout| layout.panes()) {
+            for (pane, _) in self.viewed_panes() {
                 if let Some(WorkspaceTabSlot::Other(WorkspaceTab::File { path })) = &pane.selected
                     && let Some(file) = self.file_tab(path)
                 {
