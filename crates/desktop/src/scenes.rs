@@ -2798,7 +2798,6 @@ pub(crate) static SCENES: SceneTable = &[
 fn composer_forge_picker_scene(state: &mut State) {
     use composer::search::{self, Items, Source};
     *state = State::default();
-    state.forge_search = true;
     let cwd = state.selected_workspace().unwrap().path.clone();
     search::open(state, Source::Forge(cwd));
     let items = serde_json::from_value(json!([

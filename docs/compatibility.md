@@ -414,7 +414,7 @@ The desktop displays the daemon’s metric rows in order, including optional ton
 
 ### Desktop composer
 
-The + menu offers イシューまたはPRを追加 in Git checkouts on hosts advertising `forgeSearch`. It searches both kinds via `forge.search.request` in the workspace directory (limit 20). Plugin clients can register attachment sources with `client.addAttachmentSource`. Their search RPC receives `{query}` via `plugin.rpc.invoke.request`. The desktop searches on open and waits 180 ms after edits. Sending and creating an agent both preserve `forge_issue`, `forge_change_request` and plugin `text` attachments with `externalResource` metadata.
+The + menu offers イシューまたはPRを追加 in Git checkouts. It searches both kinds via `forge.search.request` in the workspace directory (limit 20), for an agent of a connected host on that host. A host without `forgeSearch` is asked with `github_search_request` and gets the attachments as `github_issue` and `github_pr`. Plugin clients can register attachment sources with `client.addAttachmentSource`. Their search RPC receives `{query}` via `plugin.rpc.invoke.request`. The desktop searches on open and waits 180 ms after edits. Sending and creating an agent both preserve `forge_issue`, `forge_change_request` and plugin `text` attachments with `externalResource` metadata.
 
 Files added offline and uploads interrupted by a disconnect wait in memory. Reconnecting starts a fresh upload from the local path at byte zero. Waiting files block sending like active uploads. Completed uploads and validation errors keep their status.
 

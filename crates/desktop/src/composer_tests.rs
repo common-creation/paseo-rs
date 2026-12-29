@@ -7316,41 +7316,73 @@ fn forge_search_follows_the_active_checkout_and_its_git_status() {
 }
 
 #[test]
-fn remote_composer_hides_and_ignores_forge_search() {
+fn remote_composer_searches_and_attaches_on_its_host() {
     let (mut state, received) = live_state();
-    state.forge_search = true;
-    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+    let mut view = remote_view("agent-review", AgentStatus::Idle);
+    view.session.config.cwd = "/checkout".into();
+    state.remote_agent = Some(view);
     state.sync_composer_owner();
     drain(&received);
-    assert_eq!(forge_cwd(&state), None);
+    assert_eq!(forge_cwd(&state), Some("/checkout"));
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.click("remote-composer-remote-composer-attach");
     rt.frame(0.01);
-    assert!(
-        rt.elements().iter().all(|element| element
-            .key
-            .as_deref()
-            .is_none_or(|key| !key.contains("composer-attach-forge"))),
-        "the remote attach menu hides issue and PR search"
-    );
-    // A forge search command aimed at the remote composer does nothing.
-    rt.update(|state, _| {
-        search::open(state, search::Source::Forge("/checkout".into()));
+    rt.click("composer-attach-forge");
+    let at_host = |received: &Receiver<BridgeCommand>| {
+        drain(received)
+            .into_iter()
+            .find_map(|command| match command {
+                BridgeCommand::SearchAttachments(search::Search::At(server_id, search)) => {
+                    assert_eq!(server_id, "remote");
+                    Some(*search)
+                }
+                _ => None,
+            })
+    };
+    let Some(search::Search::Forge(request, ..)) = at_host(&received) else {
+        panic!("the picker searches on the host of the agent");
+    };
+    assert_eq!(request.cwd, "/checkout");
+
+    // The address in a prompt is compared with the remote on that host.
+    rt.update(|state, tx| {
+        crate::state::set_open_menu(state, None);
+        let text = "https://github.com/o/r/issues/1";
+        state.composer.replace_text(text);
+        auto_attach::poll(state, tx);
     });
-    assert!(rt.state.compose.picker.resources.is_none());
-    rt.frame(0.02);
-    assert!(
-        !drain(&received)
-            .iter()
-            .any(|command| matches!(command, BridgeCommand::SearchAttachments(_)))
-    );
+    let asked = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::Branch(BranchQuery::RemoteUrl {
+                server_id,
+                cwd,
+                reply,
+            }) => Some((server_id, cwd, reply)),
+            _ => None,
+        });
+    let (server_id, cwd, reply) = asked.unwrap();
+    assert_eq!((server_id.as_deref(), &*cwd), (Some("remote"), "/checkout"));
+    reply
+        .set(Ok(Some("git@github.com:o/r.git".into())))
+        .unwrap();
+    rt.update(|state, tx| {
+        auto_attach::poll(state, tx);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(310));
+    rt.update(|state, tx| {
+        auto_attach::poll(state, tx);
+    });
+    let Some(search::Search::Linked(request)) = at_host(&received) else {
+        panic!("the address is looked up on the host of the agent");
+    };
+    assert_eq!((&*request.cwd, &*request.query), ("/checkout", "1"));
 }
 
 #[test]
 fn plus_menu_opens_forge_search_and_discards_superseded_results() {
     let (mut state, received) = live_state();
-    state.forge_search = true;
     let workspace = state
         .workspaces
         .iter_mut()

@@ -1912,10 +1912,15 @@ impl DaemonClient {
     }
 
     /// Search the checkout's forge on hosts advertising `forgeSearch`.
+    /// Searches the issues and change requests of a checkout. A host without the `forgeSearch`
+    /// feature searches GitHub (upstream `buildForgeSearchQueryOptions`).
     pub async fn forge_search(
         &mut self,
         request: paseo_protocol::ForgeSearchRequest,
     ) -> Result<paseo_protocol::ForgeSearchResponse, ClientError> {
+        if !self.supports_forge_search() {
+            return self.github_search(request).await;
+        }
         let id = request.request_id.clone();
         let message = SessionInboundMessage::ForgeSearch(Box::new(request));
         let SessionOutboundMessage::ForgeSearchResponse { payload } =
@@ -1926,6 +1931,51 @@ impl DaemonClient {
             ));
         };
         Ok(*payload)
+    }
+
+    async fn github_search(
+        &mut self,
+        mut request: paseo_protocol::ForgeSearchRequest,
+    ) -> Result<paseo_protocol::ForgeSearchResponse, ClientError> {
+        use paseo_protocol::ForgeSearchKind as Kind;
+        for kind in request.kinds.iter_mut().flatten() {
+            *kind = match kind {
+                Kind::ChangeRequest | Kind::GithubPr | Kind::Pr => Kind::GithubPr,
+                Kind::Issue | Kind::GithubIssue => Kind::GithubIssue,
+            };
+        }
+        let id = request.request_id.clone();
+        let message = SessionInboundMessage::GithubSearch(Box::new(request));
+        let SessionOutboundMessage::GithubSearchResponse { payload } =
+            self.request(message, &id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected github_search_response from daemon",
+            ));
+        };
+        let enabled = payload.features_enabled.or(payload.github_features_enabled);
+        let items = payload.items.into_iter().filter_map(|mut item| {
+            let change_request = item["kind"] == "pr";
+            item["kind"] = if change_request {
+                "change_request"
+            } else {
+                "issue"
+            }
+            .into();
+            serde_json::from_value(item).ok()
+        });
+        Ok(paseo_protocol::ForgeSearchResponse {
+            items: items.collect(),
+            auth_state: payload.auth_state.or_else(|| {
+                let state = match enabled {
+                    Some(false) => "unauthenticated",
+                    _ => "authenticated",
+                };
+                Some(state.into())
+            }),
+            error: payload.error,
+            request_id: payload.request_id,
+        })
     }
 
     pub async fn get_daemon_config(
@@ -6544,6 +6594,45 @@ while (1) {
             .unwrap();
         assert_eq!(reply.request_id, "search");
         assert_eq!(reply.auth_state.as_deref(), Some("cli_missing"));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forge_search_falls_back_to_github() {
+        let home = tempfile::tempdir().unwrap();
+        const INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1"}}}"#;
+        let item = |kind: &str| {
+            serde_json::json!({
+                "kind": kind, "number": 7, "title": "T", "url": "https://github.com/o/r/pull/7",
+                "state": "OPEN", "body": null, "labels": [],
+            })
+        };
+        let items = [item("pr"), item("issue"), serde_json::json!({"kind": "pr"})];
+        let (listen, server) = scripted_daemon(INFO, move |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "github_search_request");
+            assert_eq!(request["message"]["kinds"], serde_json::json!(["github-pr"]));
+            vec![session_frame(serde_json::json!({
+                "type": "github_search_response",
+                "payload": {"items": items, "githubFeaturesEnabled": true, "error": null, "requestId": id}
+            }))]
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let reply = client
+            .forge_search(paseo_protocol::ForgeSearchRequest {
+                cwd: "/repo".into(),
+                query: "7".into(),
+                kinds: Some(vec![paseo_protocol::ForgeSearchKind::ChangeRequest]),
+                limit: None,
+                request_id: "search".into(),
+            })
+            .await
+            .unwrap();
+        use paseo_protocol::ForgeSearchItemKind::{ChangeRequest, Issue};
+        let kinds: Vec<_> = reply.items.iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [ChangeRequest, Issue]);
+        assert_eq!(reply.auth_state.as_deref(), Some("authenticated"));
         client.close().await;
         server.await.unwrap();
     }

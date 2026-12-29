@@ -328,6 +328,8 @@ pub enum BranchQuery {
     },
     /// The address of the checkout's remote.
     RemoteUrl {
+        /// The host of the checkout, when it is not the displayed one.
+        server_id: Option<String>,
         cwd: String,
         reply: BranchReply<Option<String>>,
     },
@@ -3172,7 +3174,6 @@ pub enum BridgeEvent {
         generation: u64,
         result: Result<ExplorerReply, String>,
     },
-    ForgeSupported(bool),
     AttachmentResults(String, Result<Items, String>),
     QueueSupported(bool),
     QueueSnapshot {
@@ -5662,8 +5663,8 @@ impl ComposerCommand {
                 draft_id: request.draft_id.clone(),
             },
             Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
-            Self::SearchAttachments(Search::Linked(request)) => {
-                ComposerLane::LinkedAttachment(request.request_id.clone())
+            Self::SearchAttachments(search) if search.is_linked() => {
+                ComposerLane::LinkedAttachment(search.id().to_owned())
             }
             Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
             Self::ListCommands(_) => ComposerLane::ListCommands,
@@ -6360,11 +6361,6 @@ async fn run_bridge(
         emit(
             &events,
             &waker,
-            BridgeEvent::ForgeSupported(session.events_client.supports_forge_search()),
-        );
-        emit(
-            &events,
-            &waker,
             BridgeEvent::QueueSupported(session.events_client.supports_agent_message_queue()),
         );
         let endpoint = session.endpoint.clone();
@@ -6386,7 +6382,6 @@ async fn run_bridge(
             &prepared_sends,
         )
         .await;
-        emit(&events, &waker, BridgeEvent::ForgeSupported(false));
         emit(&events, &waker, BridgeEvent::QueueSupported(false));
         match exit {
             LoopExit::Shutdown => break,
@@ -10595,6 +10590,21 @@ async fn run_connected(
                                         waker();
                                     }
                                 }
+                                Ok(BridgeCommand::Branch(BranchQuery::RemoteUrl { server_id: Some(server_id), cwd, reply })) => {
+                                    let connector = checkout_connector.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let query = BranchQuery::RemoteUrl { server_id: None, cwd, reply };
+                                        match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                bridge_composer::branch_query(&mut client, query, &connector.lang).await;
+                                                client.completed();
+                                            }
+                                            Err(message) => query.reject(&message),
+                                        }
+                                        waker();
+                                    });
+                                }
                                 Ok(BridgeCommand::Branch(query)) => {
                                     if let BranchQuery::PullRequests { query: text, reply, .. } = &query
                                         && !text.is_empty()
@@ -12168,12 +12178,23 @@ async fn run_composer_command(
         ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::directory_suggestions(&mut client, request).await,
         ))],
-        ComposerCommand::SearchAttachments(r) => vec![ControlEvent::Emit(Box::new(
-            BridgeEvent::AttachmentResults(
-                r.id().to_owned(),
-                search_attachments(lang, &mut client, r).await,
-            ),
-        ))],
+        ComposerCommand::SearchAttachments(search) => {
+            let id = search.id().to_owned();
+            let results = match search {
+                Search::At(server_id, search) => match host_client(&connector, &server_id).await {
+                    Ok(mut peer) => {
+                        let results = search_attachments(lang, &mut peer, *search).await;
+                        peer.completed();
+                        results
+                    }
+                    Err(message) => Err(message),
+                },
+                search => search_attachments(lang, &mut client, search).await,
+            };
+            vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::AttachmentResults(id, results),
+            ))]
+        }
         ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::list_commands(&mut client, request).await,
         ))],
@@ -13401,6 +13422,7 @@ async fn search_attachments(
     search: Search,
 ) -> Result<Items, String> {
     match search {
+        Search::At(..) => Err(tr(lang.get(), "ホストが接続されていません").into()),
         Search::Forge(request, forge, host) => {
             let response = client
                 .forge_search(request)
@@ -16846,6 +16868,7 @@ async fn remote_send_message(
         &connector.lang,
     )
     .await?;
+    let attachments = bridge_composer::known_attachments(&client, attachments);
     let attachments: Vec<AgentAttachment> = attachments.into_iter().chain(uploaded).collect();
     let request_id = new_request_id();
     let message = match switch {

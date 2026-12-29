@@ -13,8 +13,8 @@ const RETRY: Duration = Duration::from_secs(10);
 pub(crate) struct Store {
     owners: BTreeMap<ComposerDraftKey, Owner>,
     active: Option<Active>,
-    /// The remotes of checkouts that no workspace tells, by their directory.
-    remotes: BTreeMap<String, Remote>,
+    /// The remotes of checkouts that no workspace tells, by their host and directory.
+    remotes: BTreeMap<(Option<String>, String), Remote>,
     /// The selected composer waited for one of them at the last look.
     waiting: bool,
 }
@@ -118,7 +118,10 @@ pub(super) fn is_resolving(state: &State, owner: &ComposerDraftKey) -> bool {
         active, remotes, ..
     } = &state.compose.auto_attach;
     let waits = |remote: &Remote| !remote.again && remote.reply.get().is_none();
-    let asked = |cwd| remotes.get(cwd).is_some_and(waits);
+    let asked = |cwd: &str| {
+        let remote = remotes.get(&(owner.server_id.clone(), cwd.to_owned()));
+        remote.is_some_and(waits)
+    };
     form.is_some()
         && (forge_cwd(state).is_some_and(asked) && may_link(&state.composer.text)
             || active.as_ref().is_some_and(|active| {
@@ -131,7 +134,11 @@ pub(super) fn is_resolving(state: &State, owner: &ComposerDraftKey) -> bool {
 fn remote(state: &mut State, owner: &ComposerDraftKey, cwd: &str) -> Option<String> {
     let url = |workspace: &crate::state::Workspace| workspace.git.as_ref()?.remote_url.clone();
     // A directory inside a workspace may be a repository of its own.
-    let mut workspaces = state.workspaces.iter();
+    let workspaces = match &owner.server_id {
+        Some(id) => state.host_directories.get(id).map(|host| &host.workspaces),
+        None => Some(&state.workspaces),
+    };
+    let mut workspaces = workspaces.into_iter().flatten();
     if let Some(url) = workspaces.find(|w| w.path == cwd).and_then(url) {
         return Some(url);
     }
@@ -147,7 +154,8 @@ fn remote(state: &mut State, owner: &ComposerDraftKey, cwd: &str) -> Option<Stri
         }
     }
     let mut again = false;
-    if let Some(remote) = state.compose.auto_attach.remotes.get(cwd) {
+    let key = (owner.server_id.clone(), cwd.to_owned());
+    if let Some(remote) = state.compose.auto_attach.remotes.get(&key) {
         match remote.reply.get()? {
             Ok(url) => return Some(url.clone().unwrap_or_default()),
             Err(_) if remote.asked.elapsed() < RETRY => return Some(String::new()),
@@ -160,10 +168,14 @@ fn remote(state: &mut State, owner: &ComposerDraftKey, cwd: &str) -> Option<Stri
         asked: Instant::now(),
         again,
     };
-    let remotes = &mut state.compose.auto_attach.remotes;
-    remotes.insert(cwd.to_owned(), remote);
-    let cwd = cwd.to_owned();
-    send_branch_query(state, BranchQuery::RemoteUrl { cwd, reply });
+    let (server_id, cwd) = key.clone();
+    state.compose.auto_attach.remotes.insert(key, remote);
+    let query = BranchQuery::RemoteUrl {
+        server_id,
+        cwd,
+        reply,
+    };
+    send_branch_query(state, query);
     None
 }
 
@@ -172,9 +184,7 @@ fn remote(state: &mut State, owner: &ComposerDraftKey, cwd: &str) -> Option<Stri
 pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let owner = state.selected_composer_key().filter(|owner| {
         state.live_mode
-            && state.forge_search
             && state.is_connected()
-            && !owner.is_remote()
             && !state.chats.plain(owner)
             && !state.compose.creating.contains_key(owner)
     });
@@ -281,7 +291,8 @@ fn advance(state: &mut State, attached: &BTreeSet<ForgeRef>, tx: &mut Tx) -> boo
                     limit: Some(20),
                     kinds: None,
                     request_id: id.clone(),
-                });
+                })
+                .for_owner(&active.owner);
                 let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
                     let command = BridgeCommand::SearchAttachments(search);
                     commands.send(command).is_ok()
@@ -353,7 +364,6 @@ mod tests {
 
     fn prompt() -> (State, Receiver<BridgeCommand>) {
         let (mut state, received) = live_state();
-        state.forge_search = true;
         for workspace in &mut state.workspaces {
             workspace.git.get_or_insert_default().remote_url = Some(REMOTE.into());
         }

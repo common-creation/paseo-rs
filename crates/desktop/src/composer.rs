@@ -2374,10 +2374,10 @@ fn model_label(lang: Lang, model: Option<&ModelChoice>, id: Option<&str>, loadin
 /// A new workspace searches its source checkout until the new one exists.
 pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
-    // Forge search is not routed to remote hosts yet; never search the local workspace for a
-    // remote agent's composer (#581).
     if key.is_remote() {
-        return None;
+        let config = &state.remote_view_of(&key)?.session.config;
+        let is_git = config.project.as_ref().is_none_or(|project| project.is_git);
+        return Some(config.cwd.as_str()).filter(|cwd| is_git && !cwd.trim().is_empty());
     }
     let workspace = state.selected_workspace();
     let (cwd, is_git) = if key.is_draft() {
@@ -3916,6 +3916,9 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.cancelling_remote.clear();
     state.compose.completion = Default::default();
     state.compose.auto_attach.disconnected();
+    if state.open_menu == Some(ShellMenu::ComposerResources) {
+        crate::state::set_open_menu(state, None);
+    }
     state
         .compose
         .retry_images

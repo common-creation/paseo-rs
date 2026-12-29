@@ -2061,10 +2061,7 @@ fn attach_menu(
                 .lead(menu_glyph(&icons::PAPERCLIP, t.foreground_muted))
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
         );
-    if state.forge_search
-        && !owner.is_remote()
-        && let Some(cwd) = composer::forge_cwd(state)
-    {
+    if let Some(cwd) = composer::forge_cwd(state) {
         let cwd = cwd.to_owned();
         menu = menu.item(
             MenuItem::new(tr(lang, "イシューまたはPRを追加"))

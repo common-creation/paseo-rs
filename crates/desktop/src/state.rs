@@ -2525,7 +2525,6 @@ pub(crate) struct PendingHostFile {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
-    pub(crate) forge_search: bool,
     pub(crate) queue_supported: bool,
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) plugin_icons: Rc<crate::plugin_icons::GlyphCache>,
@@ -3441,7 +3440,6 @@ impl Default for State {
             plugin_hover_points: BTreeMap::new(),
             plugin_pointer: None,
             chats: Default::default(),
-            forge_search: false,
             queue_supported: false,
             queues: Default::default(),
             bridge_commands: None,

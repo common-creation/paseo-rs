@@ -10,6 +10,8 @@ pub enum Search {
     Forge(ForgeSearchRequest, Option<String>, Option<String>),
     /// For an address in a prompt: every one of them is answered.
     Linked(ForgeSearchRequest),
+    /// One of the others, at a connected host.
+    At(String, Box<Search>),
     Plugin {
         plugin_id: String,
         method: String,
@@ -23,6 +25,22 @@ impl Search {
         match self {
             Self::Forge(r, ..) | Self::Linked(r) => &r.request_id,
             Self::Plugin { request_id, .. } => request_id,
+            Self::At(_, search) => search.id(),
+        }
+    }
+
+    pub(crate) fn is_linked(&self) -> bool {
+        match self {
+            Self::At(_, search) => search.is_linked(),
+            _ => matches!(self, Self::Linked(_)),
+        }
+    }
+
+    /// The search where the agent of the composer runs.
+    pub(super) fn for_owner(self, owner: &ComposerDraftKey) -> Self {
+        match &owner.server_id {
+            Some(server_id) => Self::At(server_id.clone(), Box::new(self)),
+            None => self,
         }
     }
 }
@@ -51,11 +69,6 @@ pub(crate) fn open(state: &mut State, source: Source) {
     let Some(owner) = state.selected_composer_key() else {
         return;
     };
-    // Forge search reads the local workspace's checkout; do nothing for a remote composer until
-    // that search can be routed to its host (#581).
-    if owner.is_remote() && matches!(source, Source::Forge(_)) {
-        return;
-    }
     crate::state::set_open_menu(state, Some(ShellMenu::ComposerResources));
     state.compose.picker.resources = Some(Resources {
         owner,
@@ -114,9 +127,13 @@ fn dispatch(state: &mut State) {
     r.pending = Some(request_id.clone());
     let search = match &r.source {
         Source::Forge(cwd) => {
-            let workspace = state
-                .workspaces
-                .iter()
+            let workspaces = match &r.owner.server_id {
+                Some(id) => state.host_directories.get(id).map(|host| &host.workspaces),
+                None => Some(&state.workspaces),
+            };
+            let workspace = workspaces
+                .into_iter()
+                .flatten()
                 .filter(|w| !w.path.is_empty() && std::path::Path::new(cwd).starts_with(&w.path))
                 .max_by_key(|w| w.path.len());
             Search::Forge(
@@ -130,6 +147,7 @@ fn dispatch(state: &mut State) {
                 workspace.and_then(|w| w.forge.clone()),
                 workspace.and_then(|w| Some(w.forge_web.as_ref()?.host.clone())),
             )
+            .for_owner(&r.owner)
         }
         Source::Plugin(plugin_id, source) => Search::Plugin {
             plugin_id: plugin_id.clone(),

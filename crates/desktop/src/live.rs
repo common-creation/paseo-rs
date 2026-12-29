@@ -333,13 +333,6 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 result,
             } => crate::notifications::remote_cleared(state, &server_id, &agent_id, result),
-            BridgeEvent::ForgeSupported(supported) => {
-                state.forge_search = supported;
-                if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
-                {
-                    crate::state::set_open_menu(state, None);
-                }
-            }
             BridgeEvent::AttachmentResults(id, results) => {
                 if !composer::auto_attach::finish(state, &id, &results) {
                     composer::search::finish(state, id, results)
