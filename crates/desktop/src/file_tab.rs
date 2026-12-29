@@ -195,19 +195,23 @@ impl FileViewport {
 pub(crate) fn columns(line: &str) -> usize {
     use unicode_width::UnicodeWidthStr;
 
-    let tabs = line.bytes().filter(|byte| *byte == b'\t').count();
-    let width = if line.is_ascii() {
-        line.len()
-    } else {
-        line.width()
-    };
-    width + 3 * tabs
-}
-
-/// How wide that many columns of code are, or a little more.
-pub(crate) fn columns_width(columns: usize) -> f32 {
-    // Another font may draw some of it wider.
-    (columns as f32 * 1.02 + 2.) * crate::view::terminal::cell_size().0
+    // A tab goes on to the next stop, which is a number of characters from the start.
+    let (mut characters, mut columns) = (0, 0);
+    for (index, part) in line.split('\t').enumerate() {
+        if index > 0 {
+            let tab = 4 - characters % 4;
+            characters += tab;
+            columns += tab;
+        }
+        let ascii = part.is_ascii();
+        characters += if ascii {
+            part.len()
+        } else {
+            part.chars().count()
+        };
+        columns += if ascii { part.len() } else { part.width() };
+    }
+    columns
 }
 
 /// Names one of the tabs of a file. A path has no NUL.
@@ -452,7 +456,9 @@ impl Model {
             let longest_line = self.edit.text.lines().map(columns).max();
             *longest = (self.edit.text.clone(), longest_line.unwrap_or_default());
         }
-        columns_width(longest.1) + 2. * EDITOR_PADDING
+        // Another font may draw some of it wider.
+        let columns = longest.1 as f32 * 1.02 + 2.;
+        columns * crate::view::terminal::cell_size().0 + 2. * EDITOR_PADDING
     }
 
     /// The part of the text that is painted in colour.

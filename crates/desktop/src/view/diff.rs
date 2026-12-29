@@ -175,7 +175,7 @@ fn document(state: &State, of: &Document, t: &Theme, kit: &Kit, layer: &mut Vec<
     let split = layout_of(state) == DiffLayout::Split;
     let side = view(state, of).map_or(Some(ReviewCommentSide::New), |view| view.side);
     let side = side.filter(|_| split);
-    let [changed, pressed, moved, menu] = [(); 4].map(|()| of.clone());
+    let [changed, pressed, moved, menu, shown] = [(); 5].map(|()| of.clone());
     let document = document_body(state, of, side, t, kit)
         .selection_group(true)
         .on_selection_change(move |state: &mut State, change, tx| {
@@ -205,6 +205,10 @@ fn document(state: &State, of: &Document, t: &Theme, kit: &Kit, layer: &mut Vec<
         })
         .on_secondary_press(move |state: &mut State, point, tx| {
             open_menu(state, &menu, point, None, tx)
+        })
+        .on_layout(move |state: &mut State, [_, _, width, _]| {
+            let sideways = state.explorer_model_mut().sideways.get_mut();
+            sideways.entry(shown.clone()).or_default().viewport = width;
         })
         .with_scroll_bar(t);
     source_menu(state, of, document, kit, layer)
@@ -620,6 +624,19 @@ fn gutter_width(layout: DiffLayout) -> f32 {
         }
 }
 
+/// How wide what scrolls the lines of a file is: as the diff, and what does not fit. The header of
+/// a hunk has all of that, a line one side if it is split.
+fn sideways_width(scroll: &FileScroll, layout: DiffLayout) -> f32 {
+    let side = match layout {
+        DiffLayout::Unified => scroll.viewport,
+        DiffLayout::Split => scroll.viewport / 2.,
+    };
+    // See `line_cell` and `hunk_header`.
+    let line = 32. + gutter_width(layout) + type_scale::code().size + scroll.lines - side;
+    let hunk = 24. + scroll.hunks - scroll.viewport;
+    scroll.viewport + line.max(hunk).max(0.)
+}
+
 /// The key of what scrolls the lines of a file.
 fn sideways_key(file: usize) -> String {
     format!("diff-sideways-{file}")
@@ -646,36 +663,17 @@ fn source_cell(source: El, scroll: Option<&FileScroll>) -> El {
 fn sideways_bar(key: String, scroll: &FileScroll, layout: DiffLayout, t: &Theme) -> El {
     let moved = scroll.moved.clone();
     let (scrolled, left) = (key.clone(), -moved.get()[0]);
-    let bar = row()
+    row()
         .key(key)
-        .w(0.)
-        .grow(1.)
-        .min_w(0.)
+        .pin(Some(0.), None, Some(0.), Some(0.))
         .h(SIDEWAYS_BAR)
         .scroll_x()
         .on_mount(move |_: &mut State, tx| tx.scroll_to_x(scrolled.clone(), left))
         .on_scroll_offset(move |at| {
             moved.set([-at.offset[0], 0.]);
         })
-        .child(el().w(scroll.width).h(1.))
-        .with_scroll_bar_x(t);
-    // It is as wide as the source of a line, see `line_cell`.
-    let source = row()
-        .key("lines")
-        .w(0.)
-        .grow(1.)
-        .min_w(0.)
-        .px(8.)
-        .gap(8.)
-        .child(el().w(gutter_width(layout)))
-        .child(el().w(type_scale::code().size))
-        .child(bar);
-    let other = (layout == DiffLayout::Split).then(|| el().key("other").w(0.).grow(1.));
-    row()
-        .pin(Some(0.), None, Some(0.), Some(0.))
-        .h(SIDEWAYS_BAR)
-        .child(source)
-        .children(other)
+        .child(el().w(sideways_width(scroll, layout)).h(1.))
+        .with_scroll_bar_x(t)
 }
 
 fn message(label: &str, t: &Theme) -> El {
@@ -802,7 +800,7 @@ fn hunk_header(
         .selectable(true);
     let header = match scroll {
         Some(_) => header,
-        None => header.min_w(0.).truncate(),
+        None => header.min_w(0.).wrap().wrap_anywhere(),
     };
     // A split diff has it on the old side only, as upstream.
     let header = match layout {
@@ -885,7 +883,7 @@ fn source_text(
         .selectable(true);
     match scroll {
         Some(_) => source,
-        None => source.min_w(0.).wrap(),
+        None => source.min_w(0.).wrap().wrap_anywhere(),
     }
 }
 

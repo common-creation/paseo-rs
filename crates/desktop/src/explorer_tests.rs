@@ -1734,6 +1734,12 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
             r#type: paseo_protocol::checkout::DiffLineType::Context,
         })
         .collect();
+    let header = paseo_protocol::checkout::DiffLine {
+        r#type: paseo_protocol::checkout::DiffLineType::Header,
+        content: format!("@@ -1,100 +1,100 @@ {}", "long ".repeat(40)),
+        tokens: None,
+    };
+    first.hunks[0].lines.insert(0, header);
     let mut last = first.clone();
     last.path = "src/last.rs".into();
     *files = vec![first, last];
@@ -1777,6 +1783,15 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
         assert_eq!(moved[1], before[1]);
     }
     assert_eq!(rects(&rt, FIRST)[0][1], top);
+    // To the end of the longest, and back.
+    rt.wheel_xy(x, y, -50_000., 0.);
+    settle(&mut rt);
+    let end = rects(&rt, "diff-source")[15];
+    assert!((end[0] + end[2] - 1272.).abs() < 1., "{end:?}");
+    rt.wheel_xy(x, y, 50_000., 0.);
+    settle(&mut rt);
+    rt.wheel_xy(x, y, -120., 0.);
+    settle(&mut rt);
     // Down, the lines go under the header.
     rt.wheel_xy(x, y, 0., -600.);
     settle(&mut rt);
@@ -1809,8 +1824,72 @@ fn long_lines_of_a_diff_scroll_file_by_file_under_headers_that_stay() {
     rt.click("changes-toggle-wrap-lines");
     settle(&mut rt);
     assert!(rt.state.prefs.wraps_diffs());
-    let wrapped = rects(&rt, "diff-source")[1];
-    assert_eq!(wrapped[0], row[0]);
-    assert!(wrapped[3] > one_line * 1.5);
+    let wrapped = rects(&rt, "diff-source");
+    assert_eq!([wrapped[0][0], wrapped[1][0]], [before[0][0], row[0]]);
+    assert!(wrapped[0][3] > one_line * 1.5 && wrapped[1][3] > one_line * 1.5);
     assert!(rt.find("diff-sideways-0").is_none());
+    // Also where there is no space in it.
+    rt.update(|state, _| {
+        let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {
+            unreachable!()
+        };
+        let lines = &mut std::sync::Arc::make_mut(files)[0].hunks[0].lines;
+        lines[0].content = "@".repeat(300);
+        lines[1].content = "x".repeat(300);
+    });
+    settle(&mut rt);
+    let wrapped = rects(&rt, "diff-source");
+    assert!(wrapped[0][3] > one_line * 1.5 && wrapped[1][3] > one_line * 1.5);
+}
+
+#[test]
+fn the_header_of_a_hunk_scrolls_a_diff_only_where_it_does_not_fit() {
+    use paseo_protocol::checkout::{DiffLine, DiffLineType};
+
+    let mut state = State::default();
+    crate::scenes::working_diff_scene(&mut state);
+    state.set_explorer_open(false);
+    state.prefs.toggle_diff_layout();
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let mut now = 0.;
+    // How far a header that many columns long is scrolled.
+    let mut scrolled = |columns: usize| {
+        rt.update(|state, _| {
+            let Some(Ok(files)) = &mut state.explorer_model_mut().changes else {
+                unreachable!()
+            };
+            let files = std::sync::Arc::make_mut(files);
+            files.retain(|file| file.path == "src/main.rs");
+            files[0].hunks.truncate(1);
+            let lines = &mut files[0].hunks[0].lines;
+            lines.retain(|line| line.r#type != DiffLineType::Header);
+            let header = DiffLine {
+                r#type: DiffLineType::Header,
+                content: "@".repeat(columns),
+                tokens: None,
+            };
+            lines.insert(0, header);
+        });
+        let mut settle = |rt: &mut rune::Runtime<State>| {
+            for _ in 0..4 {
+                now += 0.5;
+                rt.frame(now);
+            }
+        };
+        settle(&mut rt);
+        let source = |rt: &rune::Runtime<State>| {
+            let found = rt.elements().into_iter();
+            let mut found = found.filter(|found| found.key.as_deref() == Some("diff-source-old"));
+            found.next().unwrap().rect
+        };
+        let [x, y, _, h] = source(&rt);
+        rt.pointer_move(x + 50., y + h / 2.);
+        rt.wheel_xy(x + 50., y + h / 2., -5_000., 0.);
+        settle(&mut rt);
+        x - source(&rt)[0]
+    };
+    // Wider than one side, not than both.
+    assert_eq!(scrolled(90), 0.);
+    let far = scrolled(200);
+    assert!(far > 300. && far < 900., "{far}");
 }
