@@ -1,6 +1,8 @@
 #[path = "../../../desktop/tests/support/fake_claude.rs"]
 mod fake_claude;
 
+#[cfg(unix)]
+mod antigravity;
 mod claude_provider;
 mod claude_session_config;
 mod discovery;
@@ -22,3 +24,5 @@ mod providers;
 mod sdk_mcp;
 mod session_replay;
 mod structured_generation;
+#[cfg(unix)]
+mod vibe;

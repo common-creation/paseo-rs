@@ -432,7 +432,7 @@ fn launcher_preserves_fixed_prefix_and_never_adds_bypass_or_print() {
     );
     assert_eq!(
         spec.env.get("CLAUDE_AGENT_SDK_VERSION").map(String::as_str),
-        Some("0.3.326")
+        Some("0.3.354")
     );
 }
 
@@ -470,7 +470,7 @@ async fn locator_probes_version_with_direct_child_process() {
         .probe_version()
         .await
         .expect("version probe");
-    assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+    assert_eq!(probe.version.as_deref(), Some("2.1.354"));
     assert!(probe.version_output.contains("Claude Code"));
 }
 
@@ -503,7 +503,7 @@ async fn locator_probe_uses_child_output_and_cancels_descendant_held_pipes() {
     .await
     .expect("descendant-held pipes must not hang the probe")
     .expect("probe should use output already written by the exited child");
-    assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+    assert_eq!(probe.version.as_deref(), Some("2.1.354"));
     assert!(
         started.elapsed() < probe_timeout,
         "unfinished pipe readers were not cancelled promptly after child exit"
@@ -2364,7 +2364,7 @@ async fn version_probe_waits_for_delayed_helper_output_within_original_budget() 
     .await
     .expect("version probe exceeded its test deadline")
     .expect("delayed helper version output must be captured");
-    assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+    assert_eq!(probe.version.as_deref(), Some("2.1.354"));
     assert!(probe.version_output.contains("Claude Code"));
 }
 

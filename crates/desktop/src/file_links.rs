@@ -3,6 +3,7 @@
 //! in prose or an inline-code span that is a whole path opens the file, and HTTP(S) links open
 //! in the browser.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -304,6 +305,117 @@ pub(crate) fn inline_code_ranges(src: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// What a reply's links to web pages and other applications say on hover and keyboard focus:
+/// where they go, unless their text already says so (upstream `resolveWebLinkTooltip`).
+pub(crate) struct WebLinkHelp {
+    body: String,
+    references: Option<crate::forge_url::References>,
+    /// The written links' help by destination; the other links are found in the text itself.
+    written: HashMap<String, Option<String>>,
+}
+
+impl WebLinkHelp {
+    pub(crate) fn new(body: &str, references: Option<crate::forge_url::References>) -> Self {
+        use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+        let mut written = HashMap::new();
+        let mut open: Option<(String, String, String)> = None;
+        let events = body.contains(['[', '<']).then(|| {
+            Parser::new_ext(
+                body,
+                Options::ENABLE_TABLES | Options::ENABLE_MATH | Options::ENABLE_STRIKETHROUGH,
+            )
+        });
+        for event in events.into_iter().flatten() {
+            match event {
+                Event::Start(Tag::Link {
+                    dest_url, title, ..
+                }) => open = Some((dest_url.into_string(), title.into_string(), String::new())),
+                Event::Text(text) | Event::Code(text) => {
+                    if let Some((_, _, label)) = &mut open {
+                        label.push_str(&text);
+                    }
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    if let Some((_, _, label)) = &mut open {
+                        label.push(' ');
+                    }
+                }
+                Event::End(TagEnd::Link) => {
+                    let Some((target, title, label)) = open.take() else {
+                        continue;
+                    };
+                    let help = web_link_help(&target, title.trim(), &label);
+                    // Rune asks by destination alone, so a label that hides it speaks for all,
+                    // and links that differ in their titles say only where they all go.
+                    match written.get_mut(&target) {
+                        Some(Some(known)) if help.as_ref().is_some_and(|help| help != known) => {
+                            let destination = link_destination(&target);
+                            written.insert(target, destination);
+                        }
+                        Some(Some(_)) => {}
+                        _ => {
+                            written.insert(target, help);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            body: body.to_owned(),
+            references,
+            written,
+        }
+    }
+
+    pub(crate) fn of(&self, target: &str) -> Option<String> {
+        let written = self.written.get(target);
+        if let Some(Some(help)) = written {
+            return Some(help.clone());
+        }
+        // An address written out needs none; `#12` and `www.` do.
+        let references = self.references.as_ref();
+        let referred = references.is_some_and(|own| own.names(&self.body, target))
+            || target.strip_prefix("http://").is_some_and(|bare| {
+                let mut found = self.body.match_indices(bare);
+                bare.starts_with("www.") && found.any(|(at, _)| !self.body[..at].ends_with("://"))
+            });
+        (referred || (written.is_none() && !self.body.contains(target)))
+            .then(|| link_destination(target))
+            .flatten()
+    }
+}
+
+/// The address a link opens outside the workspace's files.
+fn link_destination(target: &str) -> Option<String> {
+    if is_web_link(target) {
+        return url::Url::parse(target).ok().map(Into::into);
+    }
+    if crate::internal_link::parse_agent_link(target).is_some() {
+        return Some(target.to_owned());
+    }
+    crate::external_links::classify(target).map(|link| link.url)
+}
+
+fn web_link_help(target: &str, title: &str, label: &str) -> Option<String> {
+    let destination = link_destination(target);
+    let says = |text: &str| {
+        let text = text.trim();
+        destination.as_deref().is_some_and(|destination| {
+            text == target
+                || text == destination
+                || (is_web_link(text) && link_destination(text).as_deref() == Some(destination))
+        })
+    };
+    if title.is_empty() {
+        return destination.clone().filter(|_| !says(label));
+    }
+    match &destination {
+        Some(destination) if !says(title) => Some(format!("{title}\n{destination}")),
+        _ => Some(title.to_owned()),
+    }
+}
+
 /// Whether a link target opens in the browser rather than as a file.
 pub(crate) fn is_web_link(target: &str) -> bool {
     target.split_once("://").is_some_and(|(scheme, _)| {
@@ -314,8 +426,13 @@ pub(crate) fn is_web_link(target: &str) -> bool {
 /// Upstream `safeDecodeURIComponent`: `%XX` escapes decoded as UTF-8, or `value` unchanged
 /// when an escape is malformed or the bytes are not UTF-8.
 fn percent_decode(value: &str) -> String {
+    percent_decoded(value).unwrap_or_else(|| value.to_owned())
+}
+
+/// `decodeURIComponent`: `None` where that throws.
+pub(crate) fn percent_decoded(value: &str) -> Option<String> {
     if !value.contains('%') {
-        return value.to_owned();
+        return Some(value.to_owned());
     }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -331,13 +448,10 @@ fn percent_decode(value: &str) -> String {
             .and_then(|hex| std::str::from_utf8(hex).ok())
             .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        let Some(byte) = byte else {
-            return value.to_owned();
-        };
-        decoded.push(byte);
+        decoded.push(byte?);
         index += 3;
     }
-    String::from_utf8(decoded).unwrap_or_else(|_| value.to_owned())
+    String::from_utf8(decoded).ok()
 }
 
 /// The local path a file link names, with `file:` prefixes, `#L12` anchors and `:12` line
@@ -482,7 +596,7 @@ pub(crate) fn is_absolute_link_path(value: &str) -> bool {
 }
 
 /// Windows host path syntax: a drive-letter (`C:/...`, `C:\...`) or UNC (`\\server\share`) path.
-fn is_windows_absolute_path(value: &str) -> bool {
+pub(crate) fn is_windows_absolute_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     value.starts_with("\\\\")
         || (bytes.len() >= 3
@@ -840,6 +954,29 @@ pub(crate) fn resolve_path(workspace: Option<&str>, path: &str) -> Option<PathBu
     expand_path(workspace, path).map(|resolved| collapse_path(&resolved))
 }
 
+/// The path of a directory's entry on the host that has the directory, whose separators can
+/// differ from the ones here (upstream `buildAbsoluteExplorerPath`).
+pub(crate) fn entry_path(root: &str, entry: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() || is_absolute_link_path(entry) {
+        return entry.into();
+    }
+    let separator = if root.contains('\\') { '\\' } else { '/' };
+    let mut path = root.trim_end_matches(['/', '\\']).to_owned();
+    let mut entry = entry
+        .split(['/', separator])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .peekable();
+    if entry.peek().is_none() {
+        return root.into();
+    }
+    for part in entry {
+        path.push(separator);
+        path.push_str(part);
+    }
+    path
+}
+
 /// `resolved` relative to the workspace root, with `.` for the root itself and `/` separators;
 /// `None` when it escapes the workspace (or the root is not absolute).
 pub(crate) fn relative_to(root: &str, resolved: &Path) -> Option<String> {
@@ -936,6 +1073,63 @@ pub(crate) fn file_link_help_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_link_help_shows_destinations_the_text_hides() {
+        let help = WebLinkHelp::new(
+            "[docs](https://e.com/a) [https://E.com](https://e.com/) [`code`](https://e.com/c)\n\
+             <https://e.com/auto> https://e.com/bare www.e.com #12\n\
+             [titled](https://e.com/t \"The title\") [mail](mailto:a@e.com)\n\
+             [app](slack://open) [file](src/a.rs) [ref][r]\n\n[r]: https://e.com/ref",
+            None,
+        );
+        for (target, expected) in [
+            ("https://e.com/a", Some("https://e.com/a")),
+            ("https://e.com/", None),
+            ("https://e.com/c", Some("https://e.com/c")),
+            ("https://e.com/auto", None),
+            ("https://e.com/bare", None),
+            ("http://www.e.com", Some("http://www.e.com/")),
+            (
+                "https://github.com/o/r/issues/12",
+                Some("https://github.com/o/r/issues/12"),
+            ),
+            ("https://e.com/t", Some("The title\nhttps://e.com/t")),
+            ("slack://open", Some("slack://open")),
+            ("src/a.rs", None),
+            ("https://e.com/ref", Some("https://e.com/ref")),
+        ] {
+            assert_eq!(help.of(target).as_deref(), expected, "{target}");
+        }
+        assert!(help.of("mailto:a@e.com").is_some());
+        let shared = WebLinkHelp::new(
+            "[a](https://e.com/x \"A\") [b](https://e.com/x \"B\") [https://e.com/x](https://e.com/x)",
+            None,
+        );
+        assert_eq!(
+            shared.of("https://e.com/x").as_deref(),
+            Some("https://e.com/x")
+        );
+        let own = crate::forge_url::references(&crate::forge_url::Remote {
+            forge: None,
+            web_host: None,
+            reference_repository: None,
+            url: "https://github.com/o/r.git",
+        });
+        let near = WebLinkHelp::new(
+            "#12, <https://github.com/o/r/issues/12> and https://github.com/o/r/issues/123",
+            own,
+        );
+        let named = "https://github.com/o/r/issues/12";
+        assert_eq!(near.of(named).as_deref(), Some(named));
+        assert_eq!(near.of("https://github.com/o/r/issues/123"), None);
+        let near = WebLinkHelp::new("www.e.com and http://www.e.com/docs", None);
+        assert_eq!(
+            near.of("http://www.e.com").as_deref(),
+            Some("http://www.e.com/")
+        );
+        assert_eq!(near.of("http://www.e.com/docs"), None);
+    }
 
     #[test]
     fn authored_line_links_distinguish_filenames_from_schemes() {

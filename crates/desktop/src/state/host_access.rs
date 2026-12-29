@@ -722,7 +722,8 @@ impl State {
     pub(crate) fn tick_access(&mut self, tx: &mut rune::Tx) -> bool {
         let shown =
             self.page == Page::Settings && self.settings_section == SettingsSection::Devices;
-        self.watch_devices(shown);
+        // The last step of setup offers the same ways to connect.
+        self.watch_devices(shown || self.onboarding == Onboarding::Phone);
         let changed = self.avatars.get_mut().poll() | self.tick_profile(tx);
         changed | self.tick_invitations(shown, tx)
     }

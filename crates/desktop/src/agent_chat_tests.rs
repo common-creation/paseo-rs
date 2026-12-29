@@ -325,11 +325,12 @@ fn the_agents_tab_takes_the_keys_back_from_a_chat_beside_it() {
     rt.update(|state, _| {
         crate::state::select_agent(state, "ws-paseo", "agent-claude");
         state.plugin_runtime_snapshots[0].panels[0].location = "explorer".into();
-        state.explorer_open = true;
+        state.set_explorer_open(true);
         state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
             plugin_id: "local-example".into(),
             panel_id: "counter".into(),
             agent_id: None,
+            instance: Default::default(),
         });
     });
     settle(&mut rt);
@@ -718,7 +719,7 @@ fn an_archived_agents_chat_is_read_only_until_it_is_unarchived() {
     let (page, tab) = (rt.state.page.clone(), rt.state.active_tab.clone());
     rt.click(unarchive.unwrap());
     let request = sent.try_iter().find_map(|command| match command {
-        BridgeCommand::RefreshHistoryAgent {
+        BridgeCommand::UnarchiveAgent {
             request_id,
             agent_id,
         } if agent_id == "old" => Some(request_id),

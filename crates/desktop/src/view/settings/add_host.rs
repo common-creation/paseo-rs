@@ -3,8 +3,8 @@ use super::connected_hosts::cancel;
 use super::*;
 use crate::i18n::tr_en;
 use crate::state::{
-    AddHostForm, AddHostStep, choose_add_host_step, edit_add_host, open_add_host,
-    submit_connected_host,
+    AddHostForm, AddHostStep, HostChange, HostQuestion, answer_host_question, choose_add_host_step,
+    edit_add_host, open_add_host, submit_connected_host,
 };
 use rune::TextEdit;
 use rune_kit::{Checkbox, Dialog, Kit, SegmentedControl, TextInput};
@@ -69,6 +69,129 @@ pub(super) fn dialog(state: &State, form: &AddHostForm, t: &Theme, kit: &Kit, la
         dialog = dialog.footer(view.actions(state.is_connected()));
     }
     dialog.build(kit, layer);
+}
+
+/// Upstream `HostConfirmationSheet`.
+pub(super) fn confirmation(
+    state: &State,
+    question: &HostQuestion,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let lang = state.settings.lang();
+    let connect = tr_en(lang, "接続", "Connect");
+    let host = |label: &str| {
+        if label == question.server_id {
+            label.to_owned()
+        } else {
+            format!("{label} ({})", question.server_id)
+        }
+    };
+    let saved_host = "保存済みのホスト";
+    let fingerprint = ("鍵のフィンガープリント", question.key.clone());
+    let (title, description, submit, mut rows) = match &question.change {
+        HostChange::New => (
+            "このホストに接続しますか？",
+            tr(lang, "このホストはこのアプリ内でコードを実行し、接続中の他のホストにアクセスできるようになります。心当たりがある場合のみ接続してください。").to_owned(),
+            connect,
+            vec![("ホスト", question.server_id.clone()), fingerprint],
+        ),
+        HostChange::Connection { saved_label } => (
+            "このホストに接続しますか？",
+            tr(lang, "このリンクはこのホストへの接続方法を変更します。ホストはこのアプリ内でコードを実行し、接続中の他のホストにアクセスできるようになります。心当たりがある場合のみ接続してください。").to_owned(),
+            connect,
+            vec![(saved_host, host(saved_label)), fingerprint],
+        ),
+        HostChange::Key {
+            saved_label,
+            saved_key,
+        } => (
+            "ホストの識別情報が変わりました",
+            trf(lang, "このリンクは「{0}」と同じホスト ID を使っていますが、暗号化キーが異なります。そのマシンで Paseo をリセットした場合や、誰かがあなたのホストになりすまそうとしている場合に起こります。", &[saved_label]),
+            tr(lang, "ホストの識別情報を置き換える"),
+            vec![
+                (saved_host, host(saved_label)),
+                ("保存済みのキー", saved_key.clone()),
+                ("新しいキー", question.key.clone()),
+            ],
+        ),
+    };
+    rows.push(("リレー", question.relay.clone()));
+    let title = tr(lang, title);
+    let key_changed = matches!(question.change, HostChange::Key { .. });
+    let note = |value: String| {
+        text(value)
+            .w_full()
+            .wrap()
+            .font(type_scale::base())
+            .color(t.foreground_muted)
+    };
+    let details = rows.into_iter().enumerate().map(|(index, (label, value))| {
+        col()
+            .key(format!("host-confirmation-detail-{index}"))
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(tr(lang, label))
+                    .font(type_scale::base())
+                    .color(t.foreground),
+            )
+            .child(
+                text(value)
+                    .w_full()
+                    .wrap()
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted),
+            )
+    });
+    let mut body = col()
+        .w_full()
+        .padding(20.0)
+        .gap(16.0)
+        .child(note(description))
+        .children(details);
+    if key_changed {
+        body.push_child(note(tr(lang, "識別情報を置き換えると、このホストに保存されたパスワードは消去されます。自分でこのホストをリセットした場合のみ続行してください。").to_owned()));
+    }
+    let back = tr(lang, "キャンセル");
+    let cancel = action_button(
+        "host-confirmation-cancel",
+        back,
+        back,
+        true,
+        t.surface3,
+        t.foreground,
+        |s, _| answer_host_question(s, false),
+    );
+    let (fill, color) = if key_changed {
+        (t.destructive, Color::WHITE)
+    } else {
+        (t.accent, t.accent_foreground)
+    };
+    let connect = action_button(
+        "host-confirmation-connect",
+        submit,
+        submit,
+        state.is_connected(),
+        fill,
+        color,
+        |s, _| answer_host_question(s, true),
+    );
+    let actions = if key_changed {
+        [connect, cancel]
+    } else {
+        [cancel, connect]
+    };
+    Dialog::new("host-confirmation", title)
+        .open(true)
+        .width(480.0)
+        .fit()
+        .close_label(tr(lang, "閉じる"))
+        .child(body)
+        .footer(row().gap(8.0).children(actions))
+        .on_close(|s| answer_host_question(s, false))
+        .build(kit, layer);
 }
 
 impl View<'_> {

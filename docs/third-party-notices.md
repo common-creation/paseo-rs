@@ -109,3 +109,52 @@ report entries) embeds `plugins/claude-usage-source/icon.svg` from upstream Pase
 (https://github.com/getpaseo/paseo), unchanged. Upstream Paseo is Copyright (c) 2025-present
 Mohamed Boudra and licensed under the Apache License, Version 2.0
 (https://www.apache.org/licenses/LICENSE-2.0). The Claude mark it draws belongs to Anthropic.
+
+## Paseo Mistral Vibe usage source icon
+
+The daemon (`crates/daemon/assets/mistral-vibe-icon.svg`, sent as the `icon` of its Mistral Vibe
+usage report entries) embeds `plugins/mistral-vibe-provider/icon.svg` from upstream Paseo
+(https://github.com/getpaseo/paseo), unchanged. Upstream Paseo is Copyright (c) 2025-present
+Mohamed Boudra and licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). The Mistral mark it draws belongs to Mistral AI.
+
+## Paseo usage source icons
+
+The daemon embeds these icons from upstream Paseo (https://github.com/getpaseo/paseo), unchanged,
+and sends each as the `icon` of the usage report entries of its source. In
+`crates/daemon/assets`, `antigravity-usage-icon.svg` is `plugins/antigravity-provider/icon.svg`,
+`openrouter-usage-icon.svg` is `plugins/openrouter-host-usage-source/icon.svg`, and
+`<name>-usage-icon.svg` is `plugins/<name>-usage-source/icon.svg` for `codex`, `copilot`, `cursor`,
+`grok`, `kimi`, `minimax`, `omp`, `opencode-go` and `zai`. Upstream Paseo is Copyright (c)
+2025-present Mohamed Boudra and licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). The marks they draw belong to their owners.
+
+## OpenRouter usage source
+
+The daemon's OpenRouter usage source (`crates/daemon/src/services/usage/openrouter.rs`) and its icon
+are ported from upstream Paseo's `plugins/openrouter-host-usage-source`, which is adapted from
+kiawin/paseo-openrouter-usage under the MIT License below.
+
+```text
+MIT License
+
+Copyright (c) 2026 Sian Lerk Lau
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

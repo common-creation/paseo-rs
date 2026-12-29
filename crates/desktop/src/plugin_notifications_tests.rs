@@ -29,7 +29,7 @@ fn app() -> (rune::Runtime<State>, Receiver<BridgeCommand>) {
     let (mut state, received) = crate::tests::plugin_approval_live_state();
     state.set_plugin_approval_bypass(true);
     state.plugins = vec![crate::tests::approval_plugin(ID, "Example")];
-    state.page = Page::History;
+    state.page = Page::Schedules;
     (crate::tests::runtime(state), received)
 }
 
@@ -52,7 +52,7 @@ fn the_handlers_run_once_the_plugin_has_started() {
     let (mut rt, received) = app();
     let screen = json!({"type": "screen", "screenId": "home", "params": {"tab": "a"}});
     for handled in [true, false] {
-        rt.state.page = Page::History;
+        rt.state.page = Page::Schedules;
         rt.state.plugin_runtime_snapshots = vec![snapshot(false)];
         open(&mut rt.state, target(screen.clone()));
         poll_once(&mut rt);
@@ -66,11 +66,11 @@ fn the_handlers_run_once_the_plugin_has_started() {
         };
         assert_eq!(sent(&received), [(ID.to_owned(), opened)]);
         finished(&mut rt.state, ID, "other", false);
-        assert_eq!(rt.state.page, Page::History);
+        assert_eq!(rt.state.page, Page::Schedules);
         finished(&mut rt.state, ID, "n1", handled);
         assert!(rt.state.opened_plugin_notification.is_none());
         if handled {
-            assert_eq!(rt.state.page, Page::History);
+            assert_eq!(rt.state.page, Page::Schedules);
         }
     }
     let route = PluginScreenRoute {
@@ -130,7 +130,7 @@ fn a_plugin_that_will_not_run_leaves_the_named_place() {
 
     rt.state.open_remote_agent("peer", "agent-remote");
     assert!(rt.state.remote_agent.is_some());
-    rt.state.page = Page::History;
+    rt.state.page = Page::Schedules;
     open(&mut rt.state, target(Value::Null));
     poll_once(&mut rt);
     assert_eq!(rt.state.page, Page::Workspace);

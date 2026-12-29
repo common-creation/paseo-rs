@@ -151,7 +151,7 @@ pub(crate) fn add_file_panel(
         let nothing = NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()));
         return Ok(nothing.to_js_function(context.realm()).into());
     }
-    crate::host::panel_min_width(&source, &format!("File panel {id}"), context)?;
+    let min_width = crate::host::panel_min_width(&source, &format!("File panel {id}"), context)?;
     let component = source.get(js_string!("Component"), context)?;
     if component_function(&component, context)?.is_none() {
         return Err(kind.not_a_component(&id));
@@ -172,6 +172,7 @@ pub(crate) fn add_file_panel(
                     icon,
                     extensions,
                     filenames,
+                    min_width,
                 },
                 component,
             },
@@ -306,6 +307,7 @@ fn tab_changed(
             location: input.location.clone(),
             workspace_id: input.workspace_id.clone(),
             agent_id: input.agent_id.clone(),
+            instance: input.tab.instance.clone(),
             file: file.map(|file| (file.tab_id.clone(), file.path.clone())),
         };
         emit_event(&state.shared, PluginUiEvent::TabChanged { tab, change });

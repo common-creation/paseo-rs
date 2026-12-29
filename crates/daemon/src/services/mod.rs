@@ -99,7 +99,6 @@ pub(crate) struct LaunchState {
     /// IPv6 `::` dual-stack mode recorded right after the main listener bound.
     pub(crate) main_dual_stack: bool,
     pub(crate) password: Arc<password::PasswordStore>,
-    pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
     pub(crate) started_at: String,
     pub(crate) server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
@@ -141,10 +140,6 @@ pub(crate) struct DaemonServices {
 }
 
 impl DaemonServices {
-    pub(crate) fn matches_local_credential(&self, token: &str) -> bool {
-        paseo_core::auth::tokens_equal(&self.launch.local_credential, token)
-    }
-
     /// The link that pairs a client with this daemon. `None` while the relay is off.
     pub(crate) fn pairing_offer(&self) -> Result<Option<String>, String> {
         let Some(relay) = self.daemon_config.relay().filter(|relay| relay.enabled) else {
@@ -266,6 +261,8 @@ impl DaemonServices {
             launch.options.connected_hosts_tls_config.clone(),
             integrations.ssh_program.clone(),
         );
+        let plugin_usage =
+            PluginUsageService::new(Arc::clone(&plugin), usage.clone(), agent.clone());
         let tool_context = paseo_tools::ToolContext {
             plugin_tools: paseo_tools::plugin_tools::Registry::new(&plugin),
             workspace: paseo_tools::WorkspaceTools {
@@ -274,6 +271,7 @@ impl DaemonServices {
             },
             schedule: Arc::downgrade(&schedule),
             config: daemon_config.clone(),
+            usage: plugin_usage.downgrade(),
             browser: browser.clone(),
             hosts: Arc::clone(&connected_hosts),
             info: launch.server_info.clone(),
@@ -328,11 +326,7 @@ impl DaemonServices {
             schedule,
             push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
-            plugin_usage: PluginUsageService::new(
-                Arc::clone(&plugin),
-                usage.clone(),
-                agent.clone(),
-            ),
+            plugin_usage,
             plugin,
             usage,
             events,

@@ -1,7 +1,7 @@
 use std::{fs, time::Duration};
 
 use futures_util::StreamExt;
-use paseo_core::auth::{bcrypt_hash, bcrypt_verify, read_local_credential};
+use paseo_core::auth::{bcrypt_hash, bcrypt_verify};
 use paseo_daemon::{DaemonLaunchOptions, start_daemon, start_daemon_with_options};
 use paseo_protocol::frame_transport::inflate_raw;
 use paseo_protocol::{SessionOutboundMessage, WSOutboundMessage, decode_ws_outbound};
@@ -11,9 +11,9 @@ use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use super::transport::{
-    ClientWebSocket, bounded, client_request, connect_with_hello, connect_with_hello_message,
-    daemon_config, receive_close, receive_text, send_json, shutdown_cleanly, start_test_daemon,
-    valid_hello,
+    ClientWebSocket, bounded, client_request, connect_as_owner, connect_with_hello,
+    connect_with_hello_message, daemon_config, owner_addr, receive_close, receive_text, send_json,
+    shutdown_cleanly, start_test_daemon, valid_hello,
 };
 
 const PASSWORD: &str = "let.me.in";
@@ -42,10 +42,17 @@ fn password_hello(id: &str, password: &str) -> Value {
     hello(id, json!({"kind":"password","password":password}))
 }
 
-fn local_hello(home: &TempDir) -> Value {
-    let token = read_local_credential(home.path()).unwrap();
-    assert_eq!(token.len(), 43);
-    hello("local", json!({"kind":"localCredential","token":token}))
+fn local_hello() -> Value {
+    let mut frame = valid_hello();
+    frame["clientId"] = json!("local");
+    frame
+}
+
+/// What the daemon of a release before the owner endpoint would have taken.
+fn token_hello(home: &TempDir) -> Value {
+    let token = "t".repeat(43);
+    fs::write(home.path().join("local-credential"), &token).unwrap();
+    hello("token", json!({"kind":"localCredential","token":token}))
 }
 
 fn check_info(text: &str, configured: bool, managed: bool) {
@@ -57,7 +64,6 @@ fn check_info(text: &str, configured: bool, managed: bool) {
     };
     assert_eq!(payload.password_configured, Some(configured));
     assert_eq!(payload.password_managed_by_env, Some(managed));
-    assert_eq!(payload.local_credential_auth, Some(true));
     assert_eq!(
         payload.features.unwrap().daemon_password_management,
         Some(true)
@@ -163,7 +169,7 @@ async fn wildcard_main_and_deduplicated_extra_answer_after_bind_retry() {
 }
 
 #[tokio::test]
-async fn password_and_local_credential_admission() {
+async fn password_admission_refuses_the_token_of_older_releases() {
     let home = protected_home();
     let handle = start_test_daemon(&home).await;
     let addr = handle.local_addr();
@@ -177,10 +183,7 @@ async fn password_and_local_credential_admission() {
             "Incorrect password",
         ),
         (
-            hello(
-                "invalid",
-                json!({"kind":"localCredential","token":"x".repeat(43)}),
-            ),
+            token_hello(&home),
             "incorrect_password",
             "Incorrect password",
         ),
@@ -195,12 +198,69 @@ async fn password_and_local_credential_admission() {
     }
     let mut legacy = connect_with_hello(addr).await;
     assert!(bounded(legacy.next()).await.unwrap().unwrap().is_close());
-    for frame in [password_hello("password", PASSWORD), local_hello(&home)] {
-        let mut client = connect_with_hello_message(addr, frame).await;
-        check_info(&receive_text(&mut client).await, true, false);
+    let mut client = connect_with_hello_message(addr, password_hello("password", PASSWORD)).await;
+    let info = receive_text(&mut client).await;
+    check_info(&info, true, false);
+    let info: Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(info["message"]["payload"]["localCredentialAuth"], false);
+    shutdown_cleanly(handle).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_endpoint_is_private_and_needs_no_password() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let endpoint = handle.owner_endpoint().unwrap().to_owned();
+    let pid: Value =
+        serde_json::from_slice(&fs::read(home.path().join("paseo.pid")).unwrap()).unwrap();
+    assert_eq!(pid["ownerEndpoint"], endpoint);
+    assert_eq!(pid["listen"], handle.listen_address());
+    let socket = std::path::Path::new(&endpoint);
+    for (path, mode) in [(socket, 0o600), (socket.parent().unwrap(), 0o700)] {
+        let found = fs::symlink_metadata(path).unwrap().permissions().mode();
+        assert_eq!(found & 0o777, mode, "{}", path.display());
+    }
+
+    // Whatever it says about itself, the owner is known by where they connect.
+    for frame in [
+        local_hello(),
+        password_hello("wrong", "wrong"),
+        token_hello(&home),
+    ] {
+        let mut client = connect_as_owner(&handle, frame).await;
+        let info = receive_text(&mut client).await;
+        check_info(&info, true, false);
+        let info: Value = serde_json::from_str(&info).unwrap();
+        assert_eq!(info["message"]["payload"]["localCredentialAuth"], true);
+        assert_eq!(
+            sessions(&mut client).await[0]["authMethod"],
+            "local_credential"
+        );
     }
     shutdown_cleanly(handle).await;
-    assert!(!home.path().join("local-credential").exists());
+    assert!(!socket.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_can_listen_only_where_its_owner_connects() {
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let endpoint = handle.owner_endpoint().unwrap().to_owned();
+    shutdown_cleanly(handle).await;
+
+    let mut config = daemon_config(&home);
+    config.listen = format!("unix://{endpoint}");
+    let handle = bounded(start_daemon(config)).await.unwrap();
+    assert_eq!(handle.listen_address(), endpoint);
+    assert_eq!(handle.owner_endpoint(), Some(endpoint.as_str()));
+    let mut client = connect_as_owner(&handle, local_hello()).await;
+    check_info(&receive_text(&mut client).await, true, false);
+    shutdown_cleanly(handle).await;
+    assert!(!std::path::Path::new(&endpoint).exists());
 }
 
 #[tokio::test]
@@ -350,7 +410,7 @@ async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     let home = protected_home();
     let handle = start_test_daemon(&home).await;
     let addr = handle.local_addr();
-    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    let mut local = connect_as_owner(&handle, local_hello()).await;
     check_info(&receive_text(&mut local).await, true, false);
     let mut remote = connect_with_hello_message(addr, password_hello("remote", PASSWORD)).await;
     check_info(&receive_text(&mut remote).await, true, false);
@@ -413,7 +473,7 @@ async fn reload_applies_plugin_toggle_before_evicting_caller() {
     );
 
     // Reload reports pluginsEnabled again if reconciliation never finished.
-    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    let mut local = connect_as_owner(&handle, local_hello()).await;
     check_info(&receive_text(&mut local).await, true, false);
     let second = request(
         &mut local,
@@ -439,7 +499,7 @@ async fn environment_password_overrides_config_and_cannot_be_changed() {
     .await
     .unwrap()
     .unwrap();
-    let mut local = connect_with_hello_message(handle.local_addr(), local_hello(&home)).await;
+    let mut local = connect_as_owner(&handle, local_hello()).await;
     check_info(&receive_text(&mut local).await, true, true);
     fs::write(home.path().join("config.json"), "{}").unwrap();
     reload(&mut local).await;
@@ -484,7 +544,7 @@ async fn password_removal_updates_unsubscribed_legacy_sources_only() {
     let home = protected_home();
     let handle = start_test_daemon(&home).await;
     let addr = handle.local_addr();
-    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    let mut local = connect_as_owner(&handle, local_hello()).await;
     let mut legacy = connect_with_hello_message(addr, password_hello("legacy", PASSWORD)).await;
     let mut modern_hello = password_hello("modern", PASSWORD);
     modern_hello["capabilities"] = json!({"owned_subscriptions":true});
@@ -518,14 +578,14 @@ async fn setting_and_removing_password_preserves_local_session() {
     let home = tempfile::tempdir().unwrap();
     let handle = start_test_daemon(&home).await;
     let addr = handle.local_addr();
-    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    let mut local = connect_as_owner(&handle, local_hello()).await;
     check_info(&receive_text(&mut local).await, false, false);
-    let mut watcher_hello = local_hello(&home);
+    let mut watcher_hello = local_hello();
     watcher_hello["clientId"] = json!("watcher");
     watcher_hello["capabilities"] = json!({
         "owned_subscriptions":true, "binary_chunking_v1":true, "frame_codecs":["deflate-raw"]
     });
-    let mut watcher = connect_with_hello_message(addr, watcher_hello).await;
+    let mut watcher = connect_as_owner(&handle, watcher_hello).await;
     check_info(&receive_text(&mut watcher).await, false, false);
     let sub = request(
         &mut watcher,
@@ -769,7 +829,7 @@ async fn deployment_allowlists_survive_config_reload() {
         .await
         .unwrap();
     let addr = handle.local_addr();
-    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    let mut local = connect_as_owner(&handle, local_hello()).await;
     check_info(&receive_text(&mut local).await, false, false);
     let check = |host: &'static str| async move {
         check_upgrade(
@@ -837,11 +897,12 @@ async fn http_status_matches_open_websocket_server_info() {
 }
 
 #[tokio::test]
-async fn http_status_accepts_password_or_local_credential() {
+async fn http_status_accepts_the_password_or_the_owner() {
     let home = protected_home();
     let handle = start_test_daemon(&home).await;
     let addr = handle.local_addr();
-    for bearer in [None, Some("wrong")] {
+    let token = token_hello(&home);
+    for bearer in [None, Some("wrong"), token["auth"]["token"].as_str()] {
         assert_eq!(
             http_status(addr, bearer, 401).await,
             json!({"error":"Unauthorized"})
@@ -851,8 +912,10 @@ async fn http_status_accepts_password_or_local_credential() {
     assert_eq!(status["status"], "server_info");
     assert_eq!(status["passwordConfigured"], true);
     assert_eq!(status["passwordManagedByEnv"], false);
-    let local = read_local_credential(home.path()).unwrap();
-    assert_eq!(http_status(addr, Some(&local), 200).await, status);
+    assert_eq!(
+        http_status(owner_addr(&handle).await, None, 200).await,
+        status
+    );
     shutdown_cleanly(handle).await;
 }
 

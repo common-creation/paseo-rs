@@ -28,6 +28,8 @@ pub struct PidLockInfo {
     pub uid: f64,
     /// `None` represents JSON null. The field itself is required by the schema.
     pub listen: Option<String>,
+    /// Where the programs of this user connect as the owner. Published along with `listen`.
+    pub owner_endpoint: Option<String>,
     /// Outer `None` means absent; `Some(None)` means explicit JSON null.
     pub server_id: Option<Option<String>>,
     pub desktop_managed: Option<bool>,
@@ -78,6 +80,9 @@ impl Serialize for PidLockInfo {
         if self.boot_id.is_some() {
             len += 1;
         }
+        if self.owner_endpoint.is_some() {
+            len += 1;
+        }
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("pid", &self.pid)?;
         map.serialize_entry("startedAt", &self.started_at)?;
@@ -95,6 +100,9 @@ impl Serialize for PidLockInfo {
         }
         if let Some(server_id) = &self.server_id {
             map.serialize_entry("serverId", server_id)?;
+        }
+        if let Some(owner_endpoint) = &self.owner_endpoint {
+            map.serialize_entry("ownerEndpoint", owner_endpoint)?;
         }
         map.end()
     }
@@ -149,12 +157,18 @@ fn parse_pid_lock_value(value: &Value) -> Option<PidLockInfo> {
         Some(Value::String(value)) => Some(value.clone()),
         _ => return None,
     };
+    let owner_endpoint = match record.get("ownerEndpoint") {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()).filter(|value| !value.is_empty()),
+        _ => return None,
+    };
     Some(PidLockInfo {
         pid,
         started_at,
         hostname,
         uid,
         listen,
+        owner_endpoint,
         server_id,
         desktop_managed,
         heartbeat,
@@ -491,6 +505,7 @@ fn acquire_pid_lock_with_remove_file(
         hostname: system.hostname(),
         uid: system.current_uid(),
         listen: listen.map(str::to_owned),
+        owner_endpoint: None,
         server_id: None,
         desktop_managed: system.desktop_managed().then_some(true),
         heartbeat: Some(true),
@@ -640,7 +655,11 @@ pub fn refresh_pid_lock_with(
 }
 
 pub enum PidLockUpdate {
-    Ready { listen: String, server_id: String },
+    Ready {
+        listen: String,
+        owner_endpoint: Option<String>,
+        server_id: String,
+    },
     Cleared,
 }
 
@@ -675,12 +694,18 @@ pub fn update_pid_lock_with(
     }
 
     match patch {
-        PidLockUpdate::Ready { listen, server_id } => {
+        PidLockUpdate::Ready {
+            listen,
+            owner_endpoint,
+            server_id,
+        } => {
             existing_lock.listen = Some(listen);
+            existing_lock.owner_endpoint = owner_endpoint;
             existing_lock.server_id = Some(Some(server_id));
         }
         PidLockUpdate::Cleared => {
             existing_lock.listen = None;
+            existing_lock.owner_endpoint = None;
             existing_lock.server_id = Some(None);
         }
     }
@@ -897,7 +922,7 @@ fn system_time_from_unix_ms(milliseconds: i64) -> SystemTime {
     }
 }
 
-fn format_unix_ms_iso8601(milliseconds: i64) -> String {
+pub fn format_unix_ms_iso8601(milliseconds: i64) -> String {
     let nanos = i128::from(milliseconds) * 1_000_000;
     let datetime =
         OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);
@@ -1182,6 +1207,7 @@ mod tests {
             temp.path(),
             PidLockUpdate::Ready {
                 listen: "127.0.0.1:6767".to_owned(),
+                owner_endpoint: Some("/tmp/owner.sock".to_owned()),
                 server_id: "srv_1".to_owned(),
             },
             Some(222),
@@ -1194,6 +1220,7 @@ mod tests {
             temp.path(),
             PidLockUpdate::Ready {
                 listen: "127.0.0.1:6767".to_owned(),
+                owner_endpoint: Some("/tmp/owner.sock".to_owned()),
                 server_id: "srv_1".to_owned(),
             },
             Some(111),
@@ -1204,7 +1231,7 @@ mod tests {
         assert_eq!(
             written,
             format!(
-                "{{\"pid\":111,\"startedAt\":\"{TEST_STARTED_AT}\",\"hostname\":\"host\",\"uid\":501,\"listen\":\"127.0.0.1:6767\",\"heartbeat\":true,\"bootId\":\"boot-test\",\"serverId\":\"srv_1\"}}"
+                "{{\"pid\":111,\"startedAt\":\"{TEST_STARTED_AT}\",\"hostname\":\"host\",\"uid\":501,\"listen\":\"127.0.0.1:6767\",\"heartbeat\":true,\"bootId\":\"boot-test\",\"serverId\":\"srv_1\",\"ownerEndpoint\":\"/tmp/owner.sock\"}}"
             )
         );
 
@@ -1214,6 +1241,7 @@ mod tests {
             .expect("read clear")
             .expect("lock present");
         assert_eq!(lock.listen, None);
+        assert_eq!(lock.owner_endpoint, None);
         assert_eq!(lock.server_id, Some(None));
     }
 
@@ -1246,6 +1274,7 @@ mod tests {
             hostname: "host".to_owned(),
             uid: 501.0,
             listen: None,
+            owner_endpoint: None,
             server_id: None,
             desktop_managed: None,
             heartbeat: Some(true),

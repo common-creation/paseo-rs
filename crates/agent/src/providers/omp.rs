@@ -422,6 +422,15 @@ impl OmpAgentSession {
             }
         });
 
+        // OMP repeats the whole message in each update unless it is asked for the deltas. An older
+        // one refuses that and goes on as before.
+        let filtered = rpc.clone();
+        tokio::spawn(async move {
+            let command =
+                json!({ "type": "set_event_filter", "events": null, "messageUpdates": "delta" });
+            let _ = filtered.request(command, RPC_TIMEOUT).await;
+        });
+
         // An older OMP reports less, or nothing.
         let follower = Arc::downgrade(&rpc);
         tokio::spawn(async move {

@@ -14,12 +14,18 @@ use crate::state::{ConnectionStatus, ServerInfoView, State};
 pub(crate) enum Dialog {
     Shortcuts,
     Diagnostics,
+    Changelog,
 }
 
 #[derive(Default)]
 pub(crate) struct Support {
     pub(crate) dialog: Option<Dialog>,
+    pub(crate) changelog: crate::changelog::Changelog,
     pub(crate) home: PathBuf,
+    /// The end of the log of the app and of its daemon, when the diagnostics were collected.
+    logs: Vec<(&'static str, PathBuf, String)>,
+    /// What the log of the app last said about the connection.
+    connection: String,
     hosts: BTreeMap<String, Host>,
     sequence: u64,
 }
@@ -47,6 +53,19 @@ impl Support {
         let host = self.hosts.entry(info.server_id.clone()).or_default();
         host.info = info.clone();
         host.online = true;
+    }
+
+    /// A failed connection is tried again and again, but written down once.
+    pub(crate) fn log_connection(&mut self, status: &ConnectionStatus) {
+        let entry = match status {
+            ConnectionStatus::Connecting { .. } => return,
+            ConnectionStatus::Connected { endpoint } => format!("connected to {endpoint}"),
+            ConnectionStatus::Disconnected { reason } => format!("disconnected: {reason}"),
+        };
+        if self.connection != entry {
+            crate::app_log::note(&entry);
+            self.connection = entry;
+        }
     }
 
     // The current bridge drops its one transport as a unit. Keep the history
@@ -92,6 +111,7 @@ impl Support {
 
 pub(crate) fn close(state: &mut State) {
     state.support.dialog = None;
+    state.support.changelog.closed();
     for host in state.support.hosts.values_mut() {
         host.probe = None;
     }
@@ -105,6 +125,16 @@ pub(crate) fn collect(state: &mut State) {
     let lang = state.settings.lang();
     state.support.dialog = Some(Dialog::Diagnostics);
     let support = &mut state.support;
+    support.logs = [
+        ("アプリのログ", crate::app_log::path(&support.home)),
+        ("デーモンのログ", support.home.join("daemon.log")),
+    ]
+    .into_iter()
+    .map(|(title, path)| {
+        let tail = crate::app_log::tail(&path).unwrap_or_else(|error| error.to_string());
+        (title, path, tail)
+    })
+    .collect();
     for (server_id, host) in &mut support.hosts {
         if !host.online {
             continue;
@@ -249,6 +279,15 @@ pub(crate) fn sections(state: &State) -> Vec<(String, String)> {
                 entries.join("\n")
             },
         ));
+    }
+    for (title, path, tail) in &state.support.logs {
+        let tail = if tail.is_empty() {
+            tr(lang, "なし")
+        } else {
+            tail
+        };
+        let title = tr(lang, title).to_owned();
+        sections.push((title, format!("{}\n{tail}", path.display())));
     }
     for (heading, body) in &mut sections {
         *heading = redact(state, heading);
@@ -497,5 +536,23 @@ mod tests {
             assert!(!redact(&state, line).contains("private"));
         }
         assert_eq!(redact(&state, "safe\nログ"), "safe\nログ");
+    }
+
+    #[test]
+    fn the_report_ends_with_both_logs() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("daemon.log"), "listening\ntoken: abc").unwrap();
+        let mut state = State::default();
+        state.support.home = home.path().to_owned();
+        collect(&mut state);
+        let sections = sections(&state);
+        let [.., app, daemon] = sections.as_slice() else {
+            panic!("{sections:?}")
+        };
+        let path = crate::app_log::path(home.path());
+        assert_eq!(app.0, "アプリのログ");
+        assert!(app.1.starts_with(&*path.to_string_lossy()), "{}", app.1);
+        assert_eq!(daemon.0, "デーモンのログ");
+        assert!(daemon.1.ends_with("listening\n[redacted]"), "{}", daemon.1);
     }
 }

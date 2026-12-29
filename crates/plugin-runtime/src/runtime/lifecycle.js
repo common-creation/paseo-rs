@@ -3,6 +3,7 @@
   const hooks = new Map();
   const authenticators = new Map();
   let manager;
+  const { notifications } = server;
   const { parse, stringify } = JSON;
   const clone = value => parse(stringify(value));
   const before = "worktree.create.before";
@@ -308,7 +309,7 @@
       if (!tool) throw new Error("Agent tool not attached: " + name);
       const parsed = await tool.input.parseAsync(input);
       signal.throwIfAborted();
-      const result = await tool.execute(parsed, { agent, paseo, signal, account, origin });
+      const result = await tool.execute(parsed, { agent, paseo, notifications, signal, account, origin });
       signal.throwIfAborted();
       const { text, structuredContent, isError } = result;
       return { text, structuredContent, isError };

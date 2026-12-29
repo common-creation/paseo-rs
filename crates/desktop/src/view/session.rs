@@ -304,12 +304,19 @@ pub(crate) fn session_content(
         .min_h(0.0)
         .items_center()
         .child(scroll);
-    if status == TimelineLoad::Loading
-        && agent.timeline.is_empty()
-        && composer::pending_rows(state, &agent.id).is_empty()
-    {
+    // Upstream `resolveCatchingUpUi`: rows that came before the history stay covered.
+    let hydrated = page.is_some_and(|page| page.hydrated);
+    let covered = if hydrated {
+        // The history was dropped to be read anew.
+        agent.timeline.is_empty() && composer::pending_rows(state, &agent.id).is_empty()
+    } else {
+        page.is_some_and(|page| !page.created)
+    };
+    if status == TimelineLoad::Loading && covered {
         viewport.push_child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            el().key(session.key("agent-history-overlay"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(t.surface0)
                 .center()
                 .child(history_spinner(
                     session.key("agent-initial-fill"),
@@ -322,7 +329,7 @@ pub(crate) fn session_content(
     if state.live_mode && page.is_some() && !agent.timeline.is_empty() {
         let label = match status {
             _ if !connected => Some(tr(lang, "再接続中")),
-            TimelineLoad::Loading => Some(tr(lang, "メッセージを更新中")),
+            TimelineLoad::Loading if hydrated => Some(tr(lang, "メッセージを更新中")),
             _ => None,
         };
         if let Some(label) = label {
@@ -348,7 +355,8 @@ pub(crate) fn session_content(
     if !interactive {
         let pane = pane.child(viewport);
         if let Some(server_id) = server_id
-            && let Some(cards) = permission::remote_cards(state, server_id, &agent.id, t)
+            && let Some(cards) =
+                permission::remote_cards(state, server_id, &agent.id, session.cwd, t)
         {
             return pane.child(cards);
         }
@@ -375,13 +383,15 @@ pub(crate) fn session_content(
     }
     pane.push_child(viewport);
     let cards = if focused {
-        permission::cards(state, t)
+        permission::cards(state, session.cwd, t)
     } else {
         let workspace = match access {
             SessionAccess::Chat { owner, .. } => &owner.workspace_id,
             _ => &state.selected_workspace,
         };
-        state.with_permission_target(workspace, &agent.id, || permission::cards(state, t))
+        state.with_permission_target(workspace, &agent.id, || {
+            permission::cards(state, session.cwd, t)
+        })
     };
     if let Some(cards) = cards {
         pane.push_child(cards);
@@ -432,10 +442,10 @@ pub(crate) fn remote_chat_footers(
 pub(crate) fn remote_permission_cards(
     state: &State,
     server_id: &str,
-    agent_id: &str,
+    agent: &AgentSession,
     t: &Theme,
 ) -> Option<El> {
-    permission::remote_cards(state, server_id, agent_id, t)
+    permission::remote_cards(state, server_id, &agent.id, &agent.config.cwd, t)
 }
 
 /// Upstream `PaneSubtitle`.
@@ -485,7 +495,7 @@ fn sync_status(session: &SessionPane<'_>, label: &'static str, t: &Theme) -> El 
         )
 }
 
-fn spinner(key: String, label: &'static str, size: f32, t: &Theme) -> El {
+pub(super) fn spinner(key: String, label: &'static str, size: f32, t: &Theme) -> El {
     let ring = size / 8.0;
     el().key(key)
         .role("progressbar")
@@ -984,8 +994,10 @@ fn stream_item(
             entry,
             session.server_id,
             (session.workspace(state), session.cwd),
-            *streaming,
-            *footer_below,
+            (session.focused || session.remote)
+                .then(|| crate::completion::Hints::of(state, session.agent_id))
+                .flatten(),
+            (*streaming, *footer_below),
             t,
         ),
         StreamItem::Summary {
@@ -1074,14 +1086,12 @@ struct PeerSender {
 }
 
 fn archived_peer<'a>(state: &'a State, id: &str) -> Option<&'a crate::state::HistoryEntry> {
-    [&state.history_controls.archived, &state.history]
-        .into_iter()
-        .find_map(|history| match history {
-            crate::state::HistoryState::Loaded(rows) => {
-                rows.iter().find(|row| row.archived && row.agent_id == id)
-            }
-            _ => None,
-        })
+    match &state.history_controls.archived {
+        crate::state::HistoryState::Loaded(rows) => {
+            rows.iter().find(|row| row.archived && row.agent_id == id)
+        }
+        _ => None,
+    }
 }
 
 /// An agent that is not in the lists, once its host answered.
@@ -1550,7 +1560,7 @@ fn user_message(
 /// A digest of a reply's text for its memo. The whole text is hashed: a projection can replace
 /// a folded row's middle with other text of the same length, and hashing is cheap next to the
 /// Markdown parse a stale version would skip.
-fn body_digest(body: &str) -> u64 {
+pub(super) fn body_digest(body: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     body.hash(&mut hasher);
     hasher.finish()
@@ -1580,6 +1590,7 @@ struct Prose<'a> {
     streaming: bool,
     controls: (Option<u64>, Option<usize>),
     references: Option<crate::forge_url::References>,
+    commands: Option<crate::completion::Hints>,
 }
 
 fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
@@ -1595,6 +1606,7 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
         streaming,
         controls,
         references,
+        commands,
     } = prose;
     let lang = state.settings.lang();
     let kit = theme::kit(t.dark);
@@ -1628,6 +1640,13 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
     let (menu_host, menu_cwd) = (link_host.clone(), link_cwd.clone());
     let link_home = home.map(str::to_owned);
     let menu_home = link_home.clone();
+    let (link_commands, menu_commands) = (commands.clone(), commands.clone());
+    let help_commands = commands.clone();
+    let web_help = file_links::WebLinkHelp::new(&body, references.clone());
+    let command = |hints: &Option<crate::completion::Hints>, target: &str| {
+        let command = hints.as_ref()?.command(target);
+        command.map(str::to_owned)
+    };
     let markdown = Markdown::new(body.to_string())
         .images(resolve)
         .highlights(highlights::assistant(&body, query, active, t, chips))
@@ -1635,7 +1654,13 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
         .hard_breaks(true)
         .selectable(true)
         .copy_source(true)
-        .on_link_tx(move |state: &mut State, url: &str, _: &mut Tx| {
+        .on_link_tx(move |state: &mut State, url: &str, tx: &mut Tx| {
+            if let Some(command) = command(&link_commands, url)
+                && let Some(hints) = &link_commands
+            {
+                hints.insert(state, &command, tx);
+                return;
+            }
             crate::sidebar_actions::enter_link_workspace(state, link_home.as_deref(), url);
             crate::sidebar_actions::open_timeline_link_at(
                 state,
@@ -1645,17 +1670,30 @@ fn prose(state: &State, prose: Prose<'_>, t: &Theme) -> El {
             );
         })
         .on_link_secondary(move |state: &mut State, url: &str, point, _: &mut Tx| {
+            if command(&menu_commands, url).is_some() {
+                return;
+            }
             let (host, cwd) = (menu_host.clone(), menu_cwd.clone());
             crate::link_menu::open(state, host, url, cwd, menu_home.clone(), point);
         })
         .link_help(move |target| {
+            if command(&help_commands, target).is_some() {
+                return None;
+            }
             file_links::file_link_help_at(
                 workspace.as_deref(),
                 link_help_cwd.as_deref().and_then(std::path::Path::to_str),
                 target,
             )
+            .or_else(|| web_help.of(target))
         })
-        .code_link(t.accent_bright, file_links::inline_code_target)
+        .image_frame(|el, frame| {
+            el.image_menu(rune::ImageMenu::new(frame.image).address(frame.src))
+        })
+        .code_link(t.accent_bright, move |code| {
+            let command = commands.as_ref().and_then(|hints| hints.code_target(code));
+            command.or_else(|| file_links::inline_code_target(code))
+        })
         .text_links(references.clone(), move |run: &str| {
             file_links::prose_links(run, references.as_ref())
         })
@@ -1700,6 +1738,7 @@ pub(super) fn document(state: &State, key: String, source: &str, directory: &str
                 streaming: false,
                 controls,
                 references,
+                commands: None,
             };
             let mut document = col().w_full().gap(24.0);
             if !entries.is_empty() {
@@ -1746,8 +1785,8 @@ fn assistant_message(
     entry: &TimelineEntry,
     server_id: Option<&str>,
     (workspace, cwd): (Option<&crate::state::Workspace>, &str),
-    streaming: bool,
-    footer_below: bool,
+    commands: Option<crate::completion::Hints>,
+    (streaming, footer_below): (bool, bool),
     t: &Theme,
 ) -> El {
     let references = crate::sidebar_actions::forge_references(workspace);
@@ -1771,6 +1810,7 @@ fn assistant_message(
     let version = (
         (controls, lang == Lang::En),
         (body_digest(query), active, references.clone()),
+        commands.as_ref().map(crate::completion::Hints::digest),
         rune_kit::math::version(&key),
         (server, cwd, images.version(reply_id)),
         (workspace, home),
@@ -1795,6 +1835,7 @@ fn assistant_message(
                 streaming,
                 controls,
                 references,
+                commands,
             };
             col()
                 .role("article")
@@ -1955,7 +1996,7 @@ fn tool_icon(entry: &TimelineEntry) -> &'static Icon {
         ToolKind::SubAgent => &icons::BOT,
         ToolKind::Plan => &icons::BRAIN,
         _ if name == "thinking" => &icons::BRAIN,
-        _ if name == "speak" => &icons::MIC_VOCAL,
+        _ if paseo_core::tool_display::is_speak_tool(&name) => &icons::MIC_VOCAL,
         _ => &icons::WRENCH,
     }
 }
@@ -2986,7 +3027,7 @@ pub(crate) struct CopyFeedback {
 }
 
 impl CopyFeedback {
-    fn copied(&self, slot: u64) -> Option<u64> {
+    pub(super) fn copied(&self, slot: u64) -> Option<u64> {
         self.slots.get(&slot).map(|&(id, _)| id)
     }
 
@@ -3004,7 +3045,7 @@ impl CopyFeedback {
     }
 }
 
-fn copy_with_feedback(tx: &mut Tx, slot: u64, id: u64, value: String) {
+pub(super) fn copy_with_feedback(tx: &mut Tx, slot: u64, id: u64, value: String) {
     tx.copy_then(value, move |state: &mut State, result, tx| {
         if result.is_ok() {
             let due = state.timeline_copy.record(slot, id, tx.clock());

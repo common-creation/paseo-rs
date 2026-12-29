@@ -162,6 +162,14 @@ pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry)
         state.retry_archived_timeline(&agent_id);
         return;
     }
+    if let Some(id) = row.workspace_id.as_ref()
+        && row.has_workspace_placement
+        && !state.workspaces.iter().any(|ws| ws.id == *id)
+    {
+        let archived_at = row.archive.as_ref().map(|archive| archive.at.clone());
+        crate::archived_workspace::open(state, id, Some(row.clone()), archived_at);
+        return;
+    }
     let workspace = state
         .workspaces
         .iter()
@@ -214,14 +222,12 @@ pub(crate) fn has_archived_tab(state: &State, agent_id: &str) -> bool {
 
 // Share the sender-link cache so a cold launch can also resolve an archived agent.
 pub(crate) fn history_target(state: &State, link: &AgentLink) -> PeerLookup {
-    for history in [&state.history_controls.archived, &state.history] {
-        if let HistoryState::Loaded(rows) = history
-            && let Some(row) = rows
-                .iter()
-                .find(|r| r.archived && r.agent_id == link.agent_id)
-        {
-            return PeerLookup::Resolved(Some(Box::new(row.clone())));
-        }
+    if let HistoryState::Loaded(rows) = &state.history_controls.archived
+        && let Some(row) = rows
+            .iter()
+            .find(|r| r.archived && r.agent_id == link.agent_id)
+    {
+        return PeerLookup::Resolved(Some(Box::new(row.clone())));
     }
     let key = (link.server_id.clone(), link.agent_id.clone());
     let mut peers = state.peer_senders.borrow_mut();
@@ -319,7 +325,7 @@ mod tests {
         state
             .connected_hosts
             .push(connected_host("remote", "Build"));
-        state.page = Page::History;
+        state.page = Page::Schedules;
         state.pending_agent_link = Some(AgentLink {
             server_id: "remote".into(),
             agent_id: "agent-review".into(),
@@ -400,7 +406,7 @@ mod tests {
                 features: ["connectedHosts".into()].into(),
                 ..Default::default()
             });
-            state.page = Page::History;
+            state.page = Page::Schedules;
             state.pending_agent_link = Some(AgentLink {
                 server_id: "remote".into(),
                 agent_id: "agent-review".into(),
@@ -411,7 +417,7 @@ mod tests {
         let (commands, received) = std::sync::mpsc::channel();
         let mut state = linked_state(commands);
         resolve(&mut state);
-        assert_eq!(state.page, Page::History);
+        assert_eq!(state.page, Page::Schedules);
         assert_eq!(
             state.pending_agent_link,
             Some(AgentLink {
@@ -453,7 +459,7 @@ mod tests {
         assert!(failed.pending_agent_link.is_some());
         crate::state::apply_connected_hosts(&mut failed, "here".into(), Err("offline".into()));
         resolve(&mut failed);
-        assert_eq!(failed.page, Page::History);
+        assert_eq!(failed.page, Page::Schedules);
         assert!(failed.pending_agent_link.is_none());
         assert!(failed.remote_agent.is_none());
     }

@@ -108,12 +108,12 @@ struct Look<'a> {
     opens: bool,
 }
 
-/// Upstream `Pill`: a glyph, a one-line label and an optional chevron, 160 pt wide at most.
+/// Upstream `Pill`: a glyph, a one-line label and an optional chevron, 240 pt wide at most.
 fn plugin_pill(key: String, look: Look<'_>, t: &Theme) -> El {
     let mut element = pill(key, t)
         .role("button")
         .label(look.accessible.to_owned())
-        .max_w(160.0)
+        .max_w(240.0)
         .child(icon_slot(look.glyph));
     if !look.label.is_empty() {
         element.push_child(
@@ -485,8 +485,8 @@ fn header_buttons(state: &State) -> Vec<Button<'_>> {
 }
 
 /// The buttons that a compact header leaves to the workspace's menu.
-pub(super) fn menu_buttons(state: &State, window_width: f32) -> Vec<Button<'_>> {
-    if super::is_compact(window_width) {
+pub(super) fn menu_buttons(state: &State, compact: bool) -> Vec<Button<'_>> {
+    if compact {
         header_buttons(state)
     } else {
         Vec::new()
@@ -500,9 +500,6 @@ pub(super) fn header(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    if super::is_compact(window_width) {
-        return None;
-    }
     let buttons = header_buttons(state);
     let limit = if window_width < 1100.0 { 1 } else { 3 };
     let (shown, rest) = buttons.split_at(limit.min(buttons.len()));

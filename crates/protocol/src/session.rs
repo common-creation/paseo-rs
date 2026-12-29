@@ -129,6 +129,7 @@ pub const AGENT_MESSAGE_QUEUE_FEATURE: &str = "agentMessageQueue";
 pub const REWIND_FEATURE: &str = "rewind";
 pub const PROVIDER_SWITCHING_FEATURE: &str = "providerSwitching";
 pub const TIMELINE_REWIND_OPERATIONS_FEATURE: &str = "timelineRewindOperations";
+pub const UNARCHIVE_AGENT_FEATURE: &str = "unarchiveAgent";
 pub const IMPORT_SESSION_WORKSPACE_TARGET_FEATURE: &str = "importSessionWorkspaceTarget";
 pub const IMPORT_SESSION_SEARCH_FEATURE: &str = "importSessionSearch";
 pub const PUSH_TOKEN_REVOCATION_FEATURE: &str = "pushTokenRevocation";
@@ -1671,6 +1672,12 @@ pub enum SessionInboundMessage {
         request_id: String,
         agent_id: String,
     },
+    /// Needs `UNARCHIVE_AGENT_FEATURE`.
+    #[serde(rename = "agent.unarchive.request")]
+    UnarchiveAgent {
+        request_id: String,
+        agent_id: String,
+    },
     #[serde(rename = "update_agent_request")]
     UpdateAgent {
         request_id: String,
@@ -1968,6 +1975,10 @@ pub enum SessionInboundMessage {
     WorkspaceBaseBranchSet(Box<WorkspaceBaseBranchSetRequestPayload>),
     #[serde(rename = "checkout.diff.get.request")]
     CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
+    #[serde(rename = "checkout.commits.list.request")]
+    CheckoutCommitsList(Box<CheckoutCommitsListRequestPayload>),
+    #[serde(rename = "checkout.commits.file_diff.request")]
+    CheckoutCommitFileDiff(Box<CheckoutCommitFileDiffRequestPayload>),
     #[serde(rename = "subscribe_checkout_diff_request")]
     SubscribeCheckoutDiffRequest(Box<SubscribeCheckoutDiffRequestPayload>),
     #[serde(rename = "unsubscribe_checkout_diff_request")]
@@ -2542,6 +2553,10 @@ pub enum SessionOutboundMessage {
     AgentDeleted { payload: Box<AgentDeletedPayload> },
     #[serde(rename = "agent_archived")]
     AgentArchived { payload: Box<AgentArchivedPayload> },
+    #[serde(rename = "agent.unarchive.response")]
+    AgentUnarchiveResponse {
+        payload: Box<AgentUnarchiveResponsePayload>,
+    },
     #[serde(rename = "update_agent_response")]
     UpdateAgentResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent_update")]
@@ -2918,6 +2933,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout.diff.get.response")]
     CheckoutDiffGetResponse {
         payload: Box<CheckoutDiffGetResponsePayload>,
+    },
+    #[serde(rename = "checkout.commits.list.response")]
+    CheckoutCommitsListResponse {
+        payload: Box<CheckoutCommitsListResponsePayload>,
+    },
+    #[serde(rename = "checkout.commits.file_diff.response")]
+    CheckoutCommitFileDiffResponse {
+        payload: Box<CheckoutCommitFileDiffResponsePayload>,
     },
     #[serde(rename = "subscribe_checkout_diff_response")]
     SubscribeCheckoutDiffResponse {
@@ -3968,6 +3991,10 @@ impl<'de> Deserialize<'de> for ServerInfoStatusLiteral {
     }
 }
 
+/// The daemon tells the relay identity of its connected hosts and tries a pairing link before it
+/// replaces one (`HostsUpdatePatch::pairing`). Only Paseo.rs daemons have it.
+pub const HOST_PAIRING_UPDATES_FEATURE: &str = "hostPairingUpdates";
+
 fn is_known_boolean_server_feature(key: &str) -> bool {
     matches!(
         key,
@@ -4060,6 +4087,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerUsageList"
             | "pluginAuthentication"
             | "agentDetach"
+            | UNARCHIVE_AGENT_FEATURE
             | "agentThinkingUpdate"
             | "daemonAccounts"
             | "daemonDiagnostics"
@@ -4077,6 +4105,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | WORKSPACE_MARK_UNREAD_FEATURE
             | "hubRelationship"
             | "relayProtectedSecurity"
+            | HOST_PAIRING_UPDATES_FEATURE
             | "projectGithubClone"
             | "workspaceGithubRepositorySearch"
             | "projectCreateDirectory"
@@ -5783,6 +5812,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "agent.background_work.stop.request"
                         | "delete_agent_request"
                         | "archive_agent_request"
+                        | "agent.unarchive.request"
                         | "update_agent_request"
                         | "cancel_agent_request"
                         | "agent_permission_response"
@@ -5865,6 +5895,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_merge_from_base_request"
                         | "workspace.base_branch.set.request"
                         | "checkout.diff.get.request"
+                        | "checkout.commits.list.request"
+                        | "checkout.commits.file_diff.request"
                         | "subscribe_checkout_diff_request"
                         | "unsubscribe_checkout_diff_request"
                         | "diff.subscribe.request"
@@ -6091,6 +6123,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "agent.detach.response"
                     | "agent_deleted"
                     | "agent_archived"
+                    | "agent.unarchive.response"
                     | "update_agent_response"
                     | "agent_update"
                     | "agent_stream"
@@ -6187,6 +6220,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_merge_from_base_response"
                     | "workspace.base_branch.set.response"
                     | "checkout.diff.get.response"
+                    | "checkout.commits.list.response"
+                    | "checkout.commits.file_diff.response"
                     | "subscribe_checkout_diff_response"
                     | "checkout_diff_update"
                     | "diff.subscribe.response"
@@ -6539,6 +6574,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutMergeFromBase(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutCommitsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutCommitFileDiff(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::DiffSubscribe(payload) => Some(&payload.request_id),
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
@@ -6550,6 +6587,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::UnarchiveAgent { request_id, .. }
         | SessionInboundMessage::ListProviderSubagents { request_id, .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
         | SessionInboundMessage::DetachAgent { request_id, .. }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::manifest::apply_merged_env;
 
@@ -31,6 +32,9 @@ pub enum JsonRpcIncoming {
         method: String,
         params: Value,
     },
+    /// Everything before this came before the answer to a request that is marked, such as
+    /// [`JsonRpcProcess::request_in_order`].
+    Answered,
     Exited {
         exit_code: Option<i32>,
         stderr: String,
@@ -92,12 +96,45 @@ impl<T> PendingMap<T> {
     }
 }
 
+async fn write_frame(
+    stdin: &tokio::sync::Mutex<Option<ChildStdin>>,
+    name: &str,
+    frame: &Value,
+) -> Result<(), JsonRpcError> {
+    let error = |message| JsonRpcError {
+        code: None,
+        message,
+        data: None,
+    };
+    let mut line = serde_json::to_vec(frame)
+        .map_err(|e| error(format!("Failed to encode {name} frame: {e}")))?;
+    line.push(b'\n');
+    let mut guard = stdin.lock().await;
+    let stdin = guard
+        .as_mut()
+        .ok_or_else(|| error(format!("{name} stdin is closed")))?;
+    stdin
+        .write_all(&line)
+        .await
+        .map_err(|e| error(format!("Failed to write to {name}: {e}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| error(format!("Failed to flush {name}: {e}")))
+}
+
 /// Bidirectional JSON-RPC 2.0 connection over a spawned child process's stdio.
 pub struct JsonRpcProcess {
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     child: Mutex<Option<Child>>,
     next_id: AtomicU64,
     pending: Arc<PendingMap<Value>>,
+    /// The request whose answer is marked among the incoming messages.
+    marked: Arc<Mutex<Option<String>>>,
+    /// The requests that get the same answer at once.
+    refused: Arc<Mutex<Option<(&'static str, Value)>>>,
+    /// When a part of a line was read last.
+    part_read: Arc<Mutex<Option<Instant>>>,
     stderr_tail: Arc<Mutex<String>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -165,6 +202,14 @@ impl JsonRpcProcess {
         });
 
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let marked = Arc::new(Mutex::new(None::<String>));
+        let marked_clone = marked.clone();
+        let refused = Arc::new(Mutex::new(None::<(&'static str, Value)>));
+        let refused_clone = refused.clone();
+        let stdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
+        let stdin_clone = stdin.clone();
+        let part_read = Arc::new(Mutex::new(None));
+        let part_read_clone = part_read.clone();
         let pending = Arc::new(PendingMap::default());
         let pending_clone = pending.clone();
         let stderr_for_exit = stderr_tail.clone();
@@ -174,7 +219,12 @@ impl JsonRpcProcess {
             let mut line_buf = Vec::new();
             loop {
                 line_buf.clear();
-                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES).await {
+                let on_part = || {
+                    let mut read = part_read_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    *read = Some(Instant::now());
+                };
+                let line = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES, on_part);
+                match line.await {
                     Ok(0) => break,
                     Ok(_) => {
                         let text = String::from_utf8_lossy(&line_buf);
@@ -188,6 +238,23 @@ impl JsonRpcProcess {
                         if let Some(method) = frame.get("method").and_then(Value::as_str) {
                             let params = frame.get("params").cloned().unwrap_or(Value::Null);
                             if let Some(id) = frame.get("id").filter(|v| !v.is_null()) {
+                                let refusal = {
+                                    let refused = refused_clone.lock();
+                                    let refused = refused.unwrap_or_else(|e| e.into_inner());
+                                    let own = refused.as_ref().filter(|(own, _)| *own == method);
+                                    own.map(|(_, answer)| answer.clone())
+                                };
+                                if let Some(answer) = refusal {
+                                    let frame =
+                                        json!({"jsonrpc": "2.0", "id": id, "result": answer});
+                                    let stdin = stdin_clone.clone();
+                                    let name = name_for_reader.clone();
+                                    // Reading goes on while the peer does not read.
+                                    tokio::spawn(async move {
+                                        let _ = write_frame(&stdin, &name, &frame).await;
+                                    });
+                                    continue;
+                                }
                                 let _ = incoming_tx.send(JsonRpcIncoming::ServerRequest {
                                     id: id.clone(),
                                     method: method.to_owned(),
@@ -202,6 +269,12 @@ impl JsonRpcProcess {
                         } else if let Some(id) = frame.get("id") {
                             let key = id_key(id);
                             if let Some(tx) = pending_clone.take(&key) {
+                                let mut marked =
+                                    marked_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                if marked.take_if(|marked| *marked == key).is_some() {
+                                    let _ = incoming_tx.send(JsonRpcIncoming::Answered);
+                                }
+                                drop(marked);
                                 if let Some(err) = frame.get("error").filter(|v| !v.is_null()) {
                                     let message = err
                                         .get("message")
@@ -253,10 +326,13 @@ impl JsonRpcProcess {
 
         Ok((
             Self {
-                stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+                stdin,
                 child: Mutex::new(Some(child)),
                 next_id: AtomicU64::new(1),
                 pending,
+                marked,
+                refused,
+                part_read,
                 stderr_tail,
                 reader_task: Some(reader_task),
                 stderr_task: Some(stderr_task),
@@ -264,6 +340,10 @@ impl JsonRpcProcess {
             },
             incoming_rx,
         ))
+    }
+
+    pub(super) fn part_read(&self) -> Option<Instant> {
+        *self.part_read.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -274,29 +354,14 @@ impl JsonRpcProcess {
             .to_owned()
     }
 
+    /// Gives requests with this method the same answer while nobody can take them, or passes
+    /// them on again.
+    pub(super) fn refuse(&self, requests: Option<(&'static str, Value)>) {
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = requests;
+    }
+
     async fn write_frame(&self, frame: &Value) -> Result<(), JsonRpcError> {
-        let mut line = serde_json::to_vec(frame).map_err(|e| JsonRpcError {
-            code: None,
-            message: format!("Failed to encode {} frame: {e}", self.name),
-            data: None,
-        })?;
-        line.push(b'\n');
-        let mut guard = self.stdin.lock().await;
-        let stdin = guard.as_mut().ok_or_else(|| JsonRpcError {
-            code: None,
-            message: format!("{} stdin is closed", self.name),
-            data: None,
-        })?;
-        stdin.write_all(&line).await.map_err(|e| JsonRpcError {
-            code: None,
-            message: format!("Failed to write to {}: {e}", self.name),
-            data: None,
-        })?;
-        stdin.flush().await.map_err(|e| JsonRpcError {
-            code: None,
-            message: format!("Failed to flush {}: {e}", self.name),
-            data: None,
-        })
+        write_frame(&self.stdin, &self.name, frame).await
     }
 
     pub async fn request(
@@ -306,6 +371,29 @@ impl JsonRpcProcess {
         timeout: Duration,
     ) -> Result<Value, JsonRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_as(id, method, params, timeout).await
+    }
+
+    /// Like [`Self::request`], and marks the answer among the incoming messages, to tell what
+    /// came before it from what came after.
+    pub(super) async fn request_in_order(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, JsonRpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        *self.marked.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+        self.request_as(id, method, params, timeout).await
+    }
+
+    async fn request_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, JsonRpcError> {
         let key = id.to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.insert(key.clone(), tx);
@@ -343,6 +431,26 @@ impl JsonRpcProcess {
         params: Value,
     ) -> Result<Value, JsonRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.request_unbounded_as(id, method, params).await
+    }
+
+    /// Like [`Self::request_unbounded`], and marks the answer among the incoming messages.
+    pub(super) async fn request_unbounded_in_order(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, JsonRpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        *self.marked.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+        self.request_unbounded_as(id, method, params).await
+    }
+
+    async fn request_unbounded_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, JsonRpcError> {
         let key = id.to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.insert(key.clone(), tx);
@@ -574,7 +682,7 @@ impl JsonlRpcProcess {
             let mut line_buf = Vec::new();
             loop {
                 line_buf.clear();
-                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES).await {
+                match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES, || {}).await {
                     Ok(0) => break,
                     Ok(_) => {
                         let text = String::from_utf8_lossy(&line_buf);
@@ -780,6 +888,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     limit: usize,
+    on_part: impl Fn(),
 ) -> std::io::Result<usize> {
     let mut total = 0usize;
     loop {
@@ -809,5 +918,6 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         buf.extend_from_slice(available);
         reader.consume(len);
         total += len;
+        on_part();
     }
 }

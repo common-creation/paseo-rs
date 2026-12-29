@@ -115,6 +115,7 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 ));
             ("diagnostics-dialog", tr(lang, "診断"))
         }
+        Kind::Changelog => return,
     };
     actions = actions.child(action_button(
         "support-close",

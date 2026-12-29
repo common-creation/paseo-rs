@@ -15,7 +15,7 @@ use crate::composer;
 use crate::explorer::ExplorerTab;
 use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_model::{CheckKind, PrCheck, PrPipeline, PullRequestHint};
-use crate::state::{ComposerDraftKey, Page, WorkspaceTab, WorkspaceTabSlot};
+use crate::state::{ActiveTab, ComposerDraftKey, Page, WorkspaceTab, WorkspaceTabSlot};
 
 /// One workspace's pull request tab.
 #[derive(Debug, Default)]
@@ -31,10 +31,54 @@ pub(crate) struct Pane {
     pub(crate) folded_checks: Vec<CheckKind>,
     /// Whole sections the user folded.
     pub(crate) folded_sections: BTreeSet<Section>,
+    /// How the overview and the activity share the height.
+    pub(crate) split: Split,
     /// The jobs of the GitLab pipeline last shown.
     jobs: Option<Jobs>,
     /// Failed checks on their way to a chat, by request.
     checks: BTreeMap<u64, PendingCheck>,
+}
+
+/// The part of the pane the overview may take (upstream `PullRequestPaneSplit`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Split {
+    share: f32,
+    /// Where the pointer is while it drags the separator.
+    dragged: Option<f32>,
+}
+
+impl Default for Split {
+    fn default() -> Self {
+        Self {
+            share: 0.5,
+            dragged: None,
+        }
+    }
+}
+
+impl Split {
+    pub(crate) fn drawn(&self) -> f32 {
+        self.dragged.unwrap_or(self.share)
+    }
+
+    pub(crate) fn drag(&mut self, share: f32) {
+        self.dragged = Some(share);
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.dragged = None;
+    }
+
+    /// Upstream `resolveDraggedShare`. Short content stops the separator at its bottom, so a drag
+    /// that ends there or below keeps any larger share the overview already had.
+    pub(crate) fn drop(&mut self, share: f32, content: f32) {
+        self.dragged = None;
+        self.share = if share < content {
+            share
+        } else {
+            self.share.max(content)
+        };
+    }
 }
 
 /// How often the jobs of a running pipeline are read again.
@@ -426,22 +470,35 @@ impl State {
         self.explorer_model().map(|m| &m.pull_request)
     }
 
+    /// Whether the active tab is a chat.
+    pub(crate) fn shows_chat(&self) -> bool {
+        matches!(
+            self.active_tab,
+            ActiveTab::Agent | ActiveTab::Other(WorkspaceTab::NewAgent { .. })
+        ) && self.workspace_composer_key().is_some()
+    }
+
+    /// The composer of a chat's tab in the selected workspace.
+    pub(crate) fn chat_key(&self, slot: &WorkspaceTabSlot) -> Option<ComposerDraftKey> {
+        match slot {
+            WorkspaceTabSlot::Agent(id) => {
+                Some(ComposerDraftKey::new(&self.selected_workspace, id))
+            }
+            WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }) => {
+                Some(ComposerDraftKey::draft_tab(&self.selected_workspace, *id))
+            }
+            _ => None,
+        }
+    }
+
     /// The chat that gets what the pane adds: the open one, or under another tab the last one
     /// used.
     pub(crate) fn pull_request_chat(&self) -> Option<ComposerDraftKey> {
-        if self.explorer_chat_target() {
+        if self.shows_chat() {
             return self.workspace_composer_key();
         }
         self.last_chat()
-            .and_then(|slot| match slot {
-                WorkspaceTabSlot::Agent(id) => {
-                    Some(ComposerDraftKey::new(&self.selected_workspace, id))
-                }
-                WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id }) => {
-                    Some(ComposerDraftKey::draft_tab(&self.selected_workspace, *id))
-                }
-                _ => None,
-            })
+            .and_then(|slot| self.chat_key(slot))
             .or_else(|| self.workspace_composer_key())
     }
 
@@ -486,15 +543,15 @@ impl State {
     }
 
     fn visible_pull_request(&self) -> Option<&PullRequestHint> {
-        let tab = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
+        let shows = |slot: &WorkspaceTabSlot| slot.content() == Some(&WorkspaceTab::PullRequest);
         let visible = self.live_mode
             && self.page == Page::Workspace
             && self.is_connected()
-            && ((self.explorer_open && self.explorer_tab() == ExplorerTab::PullRequest)
+            && ((self.explorer_visible() && self.explorer_tab() == ExplorerTab::PullRequest)
                 || self.selected_workspace_layout().is_some_and(|layout| {
                     layout
                         .panes()
-                        .any(|(pane, _)| pane.selected.as_ref() == Some(&tab))
+                        .any(|(pane, _)| pane.selected.as_ref().is_some_and(shows))
                 }));
         self.selected_pull_request().filter(|_| visible)
     }
@@ -704,6 +761,10 @@ impl State {
         if !folded.remove(&section) {
             folded.insert(section);
         }
+    }
+
+    pub(crate) fn pull_request_split(&mut self) -> &mut Split {
+        &mut self.pull_request_pane_mut().split
     }
 
     pub(crate) fn toggle_check_group(&mut self, kind: CheckKind) {

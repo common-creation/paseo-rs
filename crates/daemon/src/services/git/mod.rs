@@ -20,6 +20,7 @@ pub(crate) mod change_request;
 #[allow(dead_code)]
 pub(crate) mod checkout_target;
 mod commit_message;
+mod commits;
 mod diff;
 mod diff_highlight;
 mod diff_stream;

@@ -191,7 +191,7 @@ pub(crate) fn conversation(
                 );
             }
             if let Some(cards) =
-                session::remote_permission_cards(state, &view.server_id, &view.agent_id, t)
+                session::remote_permission_cards(state, &view.server_id, &view.session, t)
             {
                 content.push_child(cards);
             }
@@ -955,6 +955,7 @@ mod tests {
                 agent_id: "agent-review".into(),
                 tool_name: "Bash".into(),
                 summary: "Run a command".into(),
+                description: None,
                 detail: "ls".into(),
             });
         let mut rt = runtime(state);
@@ -1071,6 +1072,7 @@ mod tests {
             agent_id: "agent-review".into(),
             tool_name: "Bash".into(),
             summary: "Run a command".into(),
+            description: None,
             detail: "ls".into(),
         };
         let (mut state, _received, _events) = remote_state(false);
@@ -1165,6 +1167,7 @@ mod tests {
             agent_id: "agent-review".into(),
             tool_name: "Bash".into(),
             summary: "Run a command".into(),
+            description: None,
             detail: "ls".into(),
         };
         state.apply_remote_agent_live(
@@ -1684,17 +1687,6 @@ mod tests {
         let _ = received.try_iter().count();
         crate::state::open_settings(&mut state);
         assert_eq!(state.page, crate::state::Page::Settings);
-        assert!(state.remote_agent.is_none());
-        assert!(
-            received
-                .try_iter()
-                .any(|command| matches!(command, BridgeCommand::UnwatchRemoteAgent { .. }))
-        );
-
-        state.open_remote_agent("remote", "agent-review");
-        let _ = received.try_iter().count();
-        crate::sidebar_actions::open_history(&mut state);
-        assert_eq!(state.page, crate::state::Page::History);
         assert!(state.remote_agent.is_none());
         assert!(
             received

@@ -15,11 +15,12 @@ use serde_json::{Value, json};
 
 use super::super::common::{
     assistant_message, base64_encode, compaction_item, map_tool_detail, reasoning_item, todo_item,
-    tool_call_item,
+    tool_call_item, with_mcp,
 };
 use super::super::manifest::{ProviderKind, ResolvedProviderConfig, provider_env};
 use super::super::omp::{custom, subagents};
-use super::super::stream::{content_text, custom_message, tool_result_text};
+use super::super::pi::mcp_tools;
+use super::super::stream::{content_text, custom_message, tool_result_text, with_intent};
 use super::super::turn_metrics::ReplayedTurns;
 use super::*;
 use crate::provider_image::{Image, MAX_BYTES};
@@ -472,11 +473,11 @@ fn storage(launch: &Launch, cwd: Option<&str>) -> Result<Storage, String> {
     };
     let configured = env("PI_CODING_AGENT_DIR").filter(|_| profile.is_none());
     let config_dir = if omp { ".omp" } else { ".pi" };
-    let mut config_root = home.join(if omp {
-        env("PI_CONFIG_DIR").unwrap_or_else(|| config_dir.into())
+    let mut config_root = if omp {
+        omp_config_root(&home, env("PI_CONFIG_DIR").as_deref())
     } else {
-        config_dir.into()
-    });
+        home.join(config_dir)
+    };
     if let Some(profile) = &profile {
         config_root = config_root.join("profiles").join(profile);
     }
@@ -538,15 +539,32 @@ fn omp_profile(
         chosen = Some(value.ok_or("--profile requires a profile name")?);
     }
     let profile = chosen.or_else(|| env("OMP_PROFILE").or_else(|| env("PI_PROFILE")));
-    let Some(profile) = profile else {
-        return Ok(None);
-    };
-    let profile = profile.trim();
-    if profile == "default" {
+    omp_profile_name(profile.as_deref().unwrap_or_default())
+}
+
+/// Where OMP keeps its configuration without a profile. `PI_CONFIG_DIR` stays below the home
+/// directory even with a leading separator.
+pub fn omp_config_root(home: &Path, setting: Option<&str>) -> PathBuf {
+    let setting = setting.filter(|setting| !setting.is_empty());
+    let below = setting.map(|setting| setting.trim_start_matches(std::path::is_separator));
+    home.join(below.unwrap_or(".omp"))
+}
+
+/// The profile that a setting names (upstream `resolveOmpProfile`), or `None` for the default one.
+pub fn omp_profile_name(setting: &str) -> Result<Option<String>, String> {
+    let profile = setting.trim();
+    if profile.is_empty() || profile == "default" {
         return Ok(None);
     }
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let valid = profile.len() <= 64
+    // Names that Windows keeps for devices.
+    let device = profile.split('.').next().unwrap_or_default();
+    let numbered = device
+        .strip_suffix(|last: char| last.is_ascii_digit())
+        .is_some_and(|name| matches!(name, "com" | "lpt"));
+    let reserved = numbered || matches!(device, "con" | "prn" | "aux" | "nul");
+    let valid = !reserved
+        && profile.len() <= 64
         && plain(profile.as_bytes()[0])
         && !profile.ends_with('.')
         && profile
@@ -756,6 +774,7 @@ struct OpenCall {
     id: String,
     name: String,
     args: Value,
+    intent: Option<String>,
 }
 
 /// Where the images of tool results go, and where OMP keeps the ones it took out of the file.
@@ -843,6 +862,28 @@ impl Replay {
         }
     }
 
+    /// The row of a call. The MCP servers of a stored Pi session are not known, but its results
+    /// name them.
+    fn call(
+        &self,
+        id: String,
+        name: String,
+        args: &Value,
+        status: ToolCallStatus,
+        output: Option<&str>,
+        details: &Value,
+    ) -> AgentTimelineItem {
+        let error = output.filter(|_| status == ToolCallStatus::Failed);
+        let error = error.map(str::to_owned);
+        let detail = self.detail(&name, args, output, details);
+        let (name, mcp) = if self.omp {
+            (name, None)
+        } else {
+            mcp_tools::identify(name, args, details, &[])
+        };
+        with_mcp(tool_call_item(id, name, status, detail, error), mcp)
+    }
+
     fn push(&mut self, item: AgentTimelineItem) {
         self.rows
             .push(SessionHistoryEntry::new(self.time.clone(), item));
@@ -860,9 +901,9 @@ impl Replay {
             .iter()
             .position(|call| call.id == id)
             .map(|index| self.open.remove(index));
-        let (name, args) = call.map_or_else(
-            || (name.to_owned(), json!({})),
-            |call| (call.name, call.args),
+        let (name, args, intent) = call.map_or_else(
+            || (name.to_owned(), json!({}), None),
+            |call| (call.name, call.args, call.intent),
         );
         let status = if failed {
             ToolCallStatus::Failed
@@ -870,19 +911,22 @@ impl Replay {
             ToolCallStatus::Completed
         };
         let shown = (!output.is_empty()).then_some(output.as_str());
-        let detail = self.detail(&name, &args, shown, details);
-        let error = (failed && !output.is_empty()).then_some(output);
-        self.push(tool_call_item(id.to_owned(), name, status, detail, error));
+        let item = self.call(id.to_owned(), name, &args, status, shown, details);
+        self.push(with_intent(item, intent.as_deref()));
     }
 
     /// Calls whose result never came can no longer be running.
     fn settle_calls(&mut self) {
         for call in std::mem::take(&mut self.open) {
-            let OpenCall { id, name, args } = call;
-            let error = "Interrupted".to_owned();
-            let detail = self.detail(&name, &args, Some(&error), &Value::Null);
-            let status = ToolCallStatus::Failed;
-            self.push(tool_call_item(id, name, status, detail, Some(error)));
+            let OpenCall {
+                id,
+                name,
+                args,
+                intent,
+            } = call;
+            let (status, error) = (ToolCallStatus::Failed, Some("Interrupted"));
+            let item = self.call(id, name, &args, status, error, &Value::Null);
+            self.push(with_intent(item, intent.as_deref()));
         }
     }
 
@@ -911,13 +955,16 @@ impl Replay {
                         Some("thinking") => field("thinking").map(reasoning_item),
                         Some("toolCall") => field("id").zip(field("name")).map(|(id, name)| {
                             let args = part["arguments"].clone();
-                            let detail = self.detail(&name, &args, None, &Value::Null);
+                            let intent = part["intent"].as_str().filter(|_| self.omp);
                             self.open.push(OpenCall {
                                 id: id.clone(),
                                 name: name.clone(),
-                                args,
+                                args: args.clone(),
+                                intent: intent.map(str::to_owned),
                             });
-                            tool_call_item(id, name, ToolCallStatus::Running, detail, None)
+                            let status = ToolCallStatus::Running;
+                            let item = self.call(id, name, &args, status, None, &Value::Null);
+                            with_intent(item, intent)
                         }),
                         _ => None,
                     }
@@ -1042,4 +1089,26 @@ fn omp_todos(branch: &[Value]) -> Option<Vec<TodoItem>> {
         })
         .collect();
     (!tasks.is_empty()).then_some(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omp_settings_name_a_profile_and_a_directory_as_upstream_reads_them() {
+        for unset in ["", " ", "default"] {
+            assert_eq!(omp_profile_name(unset), Ok(None), "{unset}");
+        }
+        for name in ["work", "a.b-c_1", "company", "com", "comet1"] {
+            assert_eq!(omp_profile_name(name), Ok(Some(name.into())));
+        }
+        for name in ["Work", ".", "a.", "-a", "aux", "com1", "lpt9.old", "a/b"] {
+            assert!(omp_profile_name(name).is_err(), "{name}");
+        }
+        let root = |setting| omp_config_root(Path::new("/home/me"), setting);
+        assert_eq!(root(None), Path::new("/home/me/.omp"));
+        assert_eq!(root(Some("")), Path::new("/home/me/.omp"));
+        assert_eq!(root(Some("/etc/omp")), Path::new("/home/me/etc/omp"));
+    }
 }

@@ -42,15 +42,28 @@ pub struct HostPluginsWanted {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostPluginUpdate {
     Drawn(Vec<PluginRuntimeSnapshot>),
-    /// The ids and names of the installed plugins, in the order they were installed.
-    Installed(Vec<(String, String)>),
+    /// The connection to the host went away for a time.
+    Lost,
+    /// The host could not say which plugins it has, so none of them runs.
+    Unlisted,
+    /// The installed plugins, in the order they were installed.
+    Installed(Vec<InstalledHostPlugin>),
     /// The plugins with client code, which the user is asked about.
     Clients(BTreeSet<String>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledHostPlugin {
+    pub id: String,
+    pub name: String,
+    pub running: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct HostPlugins {
-    installed: BTreeMap<String, Vec<(String, String)>>,
+    installed: BTreeMap<String, Vec<InstalledHostPlugin>>,
+    /// The hosts that listed their plugins over this connection.
+    listed: BTreeSet<String>,
     /// What the bridge was last asked to run.
     wanted: HostPluginsWanted,
 }
@@ -58,6 +71,23 @@ pub(crate) struct HostPlugins {
 impl HostPlugins {
     pub(super) fn hosts(&self) -> impl Iterator<Item = &str> {
         self.wanted.approved.keys().map(String::as_str)
+    }
+
+    /// Whether `server` said which plugins it has.
+    pub(super) fn listed(&self, server: &str) -> bool {
+        self.listed.contains(server)
+    }
+
+    /// Whether the plugin runs on `server`, once it said which ones it has.
+    pub(super) fn runs(&self, server: &str, plugin: &str) -> Option<bool> {
+        let installed = self.installed.get(server).filter(|_| self.listed(server))?;
+        Some(installed.iter().any(|own| own.id == plugin && own.running))
+    }
+
+    /// The connection they ran over went away for a time. The next one is asked anew.
+    pub(super) fn disconnected(&mut self) {
+        self.wanted = HostPluginsWanted::default();
+        self.listed.clear();
     }
 
     /// The connection they ran over is gone.
@@ -139,7 +169,7 @@ impl State {
         }
         let mut hosts = self.host_plugins.installed.values().enumerate();
         hosts.find_map(|(host, installed)| {
-            let place = installed.iter().position(|(id, _)| id == plugin)?;
+            let place = installed.iter().position(|own| own.id == plugin)?;
             Some((host + 1, place))
         })
     }
@@ -154,8 +184,7 @@ impl State {
     pub(crate) fn plugin_name_on(&self, server_id: &str, plugin_id: &str) -> Option<&str> {
         if !self.runs_own_plugins(server_id) {
             let mut installed = self.host_plugins.installed.get(server_id)?.iter();
-            let (_, name) = installed.find(|(id, _)| id == plugin_id)?;
-            return Some(name);
+            return Some(&installed.find(|own| own.id == plugin_id)?.name);
         }
         let mut plugins = self.plugins.iter();
         let plugin = plugins.find(|plugin| plugin.id == plugin_id)?;
@@ -184,7 +213,29 @@ impl State {
     /// Whether this host other than the manager listed its plugins without this one.
     pub(crate) fn lacks_host_plugin(&self, server_id: &str, plugin_id: &str) -> bool {
         let installed = self.host_plugins.installed.get(server_id);
-        installed.is_some_and(|installed| installed.iter().all(|(id, _)| id != plugin_id))
+        installed.is_some_and(|installed| installed.iter().all(|own| own.id != plugin_id))
+    }
+
+    /// Whether this host other than the manager cannot be reached now.
+    pub(super) fn host_is_away(&self, server_id: &str) -> bool {
+        self.connected_hosts.iter().any(|host| {
+            let same = host
+                .server_id
+                .as_option()
+                .is_some_and(|id| id.as_str() == server_id);
+            let away = matches!(
+                host.status,
+                HostStatus::Offline | HostStatus::Error | HostStatus::Disabled
+            );
+            same && (away || !host.enabled)
+        })
+    }
+
+    /// Whether the manager has this other host no more, as far as it said.
+    pub(super) fn host_is_removed(&self, server_id: &str) -> bool {
+        let mut hosts = self.connected_hosts.iter();
+        self.connected_hosts_known
+            && !hosts.any(|host| host.server_id.as_option().is_some_and(|id| id == server_id))
     }
 
     fn runs_own_plugins(&self, server_id: &str) -> bool {
@@ -261,11 +312,18 @@ impl State {
         }
         let runs = |id: &str| {
             let server = split_host_plugin(id).1;
-            server.is_none_or(|server| wanted.approved.contains_key(server))
+            server.is_none_or(|server| {
+                let away = self.held_plugins.contains(id) && !self.host_is_removed(server);
+                away || wanted.approved.contains_key(server)
+            })
         };
+        let plugins = self.plugin_runtime_snapshots.iter();
+        let ended = plugins.filter(|plugin| !runs(&plugin.plugin_id));
+        let ended: BTreeSet<String> = ended.map(|plugin| plugin.plugin_id.clone()).collect();
         self.plugin_runtime_snapshots
-            .retain(|plugin| runs(&plugin.plugin_id));
-        self.plugin_surfaces.retain(|panel| runs(&panel.plugin_id));
+            .retain(|plugin| !ended.contains(&plugin.plugin_id));
+        self.plugin_surfaces
+            .retain(|panel| !ended.contains(&panel.plugin_id));
         self.host_plugins.wanted = wanted;
     }
 
@@ -283,14 +341,28 @@ impl State {
                 }
                 self.replace_plugins_of(Some(server_id), plugins);
             }
+            HostPluginUpdate::Lost => {
+                self.host_plugins.listed.remove(server_id);
+                self.hold_plugins(|id| split_host_plugin(id).1 == Some(server_id));
+            }
+            HostPluginUpdate::Unlisted => {
+                let installed = self.host_plugins.installed.entry(server_id.to_owned());
+                for plugin in installed.or_default() {
+                    plugin.running = false;
+                }
+                self.host_plugins.listed.insert(server_id.to_owned());
+                self.drop_gone_plugins();
+            }
             HostPluginUpdate::Installed(plugins) => {
                 // One that comes back has to ask again.
-                let ids = plugins.iter().map(|(id, _)| id.clone()).collect();
+                let ids = plugins.iter().map(|own| own.id.clone()).collect();
                 if self.prefs.prune_plugin_approvals(server_id, &ids) {
                     self.sync_plugin_approvals();
                 }
                 let installed = &mut self.host_plugins.installed;
                 installed.insert(server_id.to_owned(), plugins);
+                self.host_plugins.listed.insert(server_id.to_owned());
+                self.drop_gone_plugins();
                 crate::plugin_themes::reconcile(self, false);
             }
             HostPluginUpdate::Clients(clients) => {
@@ -330,10 +402,12 @@ mod tests {
         state.plugins[0].id = "cards".into();
         let own = state.plugins[0].title.clone();
         let install = |state: &mut State, names: &[(&str, &str)]| {
-            let names = names
-                .iter()
-                .map(|(id, name)| ((*id).into(), (*name).into()));
-            state.update_host_plugins("far", HostPluginUpdate::Installed(names.collect()));
+            let plugins = names.iter().map(|(id, name)| InstalledHostPlugin {
+                id: (*id).into(),
+                name: (*name).into(),
+                running: true,
+            });
+            state.update_host_plugins("far", HostPluginUpdate::Installed(plugins.collect()));
         };
         install(&mut state, &[("cards", "Far cards")]);
         assert_eq!(state.plugin_name_on("far", "cards"), Some("Far cards"));
@@ -355,6 +429,69 @@ mod tests {
         install(&mut state, &[("cards", "Far cards")]);
         state.update_host_plugins("far", clients());
         assert_eq!(state.plugin_approval_queue.len(), 1);
+    }
+
+    #[test]
+    fn a_plugin_disabled_on_its_host_meanwhile_is_let_go() {
+        use crate::state::PluginPlaceholder;
+        let mut state = State {
+            live_mode: true,
+            ..Default::default()
+        };
+        state.prefs.set_plugin_approval_bypass(true);
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        let far = host_plugin_id("far", "cards");
+        let online = |state: &mut State| {
+            let approved = BTreeMap::from([("far".to_owned(), BTreeSet::new())]);
+            state.host_plugins.wanted.approved = approved;
+        };
+        let lists = |state: &mut State, running| {
+            let plugin = InstalledHostPlugin {
+                id: "cards".into(),
+                name: "Cards".into(),
+                running,
+            };
+            state.update_host_plugins("far", HostPluginUpdate::Installed(vec![plugin]));
+        };
+        online(&mut state);
+        assert_eq!(state.plugin_placeholder(&far), PluginPlaceholder::Loading);
+        lists(&mut state, true);
+        assert_eq!(state.plugin_placeholder(&far), PluginPlaceholder::Loading);
+        let drawn = PluginRuntimeSnapshot {
+            plugin_id: "cards".into(),
+            themes: Some(Vec::new()),
+            ..Default::default()
+        };
+        state.update_host_plugins("far", HostPluginUpdate::Drawn(vec![drawn]));
+
+        state.hold_plugin_snapshots();
+        online(&mut state);
+        state.update_host_plugins("far", HostPluginUpdate::Drawn(Vec::new()));
+        assert_eq!(state.plugin_runtime_snapshots.len(), 1);
+        lists(&mut state, true);
+        assert_eq!(state.plugin_runtime_snapshots.len(), 1);
+        state.update_host_plugins("far", HostPluginUpdate::Lost);
+        assert!(state.held_plugins.contains(&far));
+        lists(&mut state, false);
+        assert!(state.plugin_runtime_snapshots.is_empty());
+        assert_eq!(
+            state.plugin_placeholder(&far),
+            PluginPlaceholder::Unavailable
+        );
+        lists(&mut state, true);
+        assert_eq!(state.plugin_placeholder(&far), PluginPlaceholder::Loading);
+        state.update_host_plugins("far", HostPluginUpdate::Unlisted);
+        assert_eq!(
+            state.plugin_placeholder(&far),
+            PluginPlaceholder::Unavailable
+        );
+        // Its host is gone.
+        state.connected_hosts.clear();
+        state.connected_hosts_known = true;
+        assert!(!state.plugin_expected(&far));
+        assert_eq!(state.plugin_placeholder(&far), PluginPlaceholder::Offline);
     }
 
     #[test]
@@ -401,6 +538,7 @@ mod tests {
         state.page = crate::state::Page::Workspace;
         // Associations of files name the plugin of whichever host.
         let panel = paseo_plugin_ui::PluginFilePanel {
+            min_width: None,
             id: "md".into(),
             title: "Markdown".into(),
             icon: None,

@@ -47,6 +47,7 @@ fn bridge_options(home: &TempDir) -> BridgeOptions {
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
         usage_reports: true,
+        ..Default::default()
     }
 }
 
@@ -414,6 +415,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
         bridge
             .commands
             .send(BridgeCommand::PluginWorkspaceInput {
+                panel_tabs: Default::default(),
                 theme: Default::default(),
                 host_label: "Fixture host".into(),
                 workspace_id: id.to_owned(),

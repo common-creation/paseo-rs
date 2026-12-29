@@ -8,13 +8,14 @@
 
 mod accounts;
 pub(crate) mod add_project;
+mod changelog;
 mod command_center;
 pub(crate) mod composer;
 mod diagnostics;
+mod commits;
 mod diff;
 mod explorer;
 mod header_actions;
-mod history;
 mod onboarding;
 pub(crate) mod pane_find;
 mod plugin_approval;
@@ -26,12 +27,13 @@ mod schedules;
 pub(crate) mod session;
 pub(crate) mod settings;
 mod setup;
-mod sidebar;
+pub(crate) mod sidebar;
 pub(crate) mod terminal;
 mod theme_picker;
 mod tracks;
-mod update;
+pub(crate) mod update;
 mod workspace;
+mod workspace_card;
 pub(crate) mod zoom_geometry;
 pub(crate) use sidebar::{nav_row_with_icon, plugin_project_icon, shortcut_chord};
 pub(crate) use tracks::parent_callout;
@@ -244,6 +246,13 @@ pub(crate) fn poll_fonts(state: &mut State, tx: &mut Tx) -> bool {
     state.applied_fonts.is_some() && apply_fonts(state, tx)
 }
 
+/// Upstream `SkeletonPulse`.
+const PULSE: &[rune::Beat] = &[
+    rune::Beat::new(0.0).opacity(0.4),
+    rune::Beat::new(1.0).opacity(0.8),
+    rune::Beat::new(2.0).opacity(0.4),
+];
+
 pub(crate) fn is_compact(width: f32) -> bool {
     width < 600.0
 }
@@ -253,6 +262,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_rows.borrow_mut().clear();
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let t = theme::theme(state.theme_preference.is_dark(cx.system_dark()));
+    let narrow = is_compact(cx.window_size().0);
+    state.narrow_window.set(Some(narrow));
     state.sync_plugin_layout(cx.window_size().0);
     state.sync_plugin_composer();
     state.sync_file_panels();
@@ -289,7 +300,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     state.chats.begin(chrome);
     let body = match state.page {
-        Page::Workspace | Page::History | Page::Schedules | Page::PluginScreen(_) => {
+        Page::Workspace | Page::Schedules | Page::PluginScreen(_) | Page::ArchivedWorkspace => {
             let sidebar = state
                 .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
@@ -303,10 +314,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 let pane = if let Page::PluginScreen(route) = &state.page {
                     state.chats.place.set(crate::agent_chat::Place::Screen);
                     plugin_screen(state, route, t, chrome)
-                } else if state.page == Page::Schedules {
-                    schedules::schedules_pane(state, t, chrome)
+                } else if state.page == Page::ArchivedWorkspace {
+                    crate::archived_workspace::pane(state, t, chrome)
                 } else {
-                    history::history_pane(state, t, chrome)
+                    schedules::schedules_pane(state, t, chrome)
                 };
                 if state.focus_mode() {
                     col()
@@ -366,9 +377,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         );
     }
     add_project::overlay(state, t, &kit, &mut layer);
+    crate::open_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
     crate::sidebar_labels::manager_overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
+    changelog::overlay(state, cx.window_size().1, t, &kit, &mut layer);
     if let Some((workspace_id, _)) = &state.merge_toast {
         let id = workspace_id.clone();
         let lang = state.settings.lang();
@@ -436,7 +449,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     settings::mcp_server::approval_prompt(state, t, &kit, &mut layer);
     crate::tab_menu::quit_dialog(state, t, &kit, &mut layer);
     state.browser_overlay_visible.set(!layer.is_empty());
-    rune_kit::root(root, layer)
+    rune_kit::root(root, changelog::fade_dialogs(layer))
         .on_wheel(|state: &mut State, _, _| {
             state.attention.activity();
             false
@@ -533,6 +546,11 @@ impl Chrome {
     pub(crate) fn pane_toolbar_width(self, id: Option<u64>) -> Option<f32> {
         rune::memo::layout_with(&pane_key(id, "composer-toolbar"), |rect| rect[2].round())
     }
+}
+
+/// What turns while a plugin starts.
+pub(crate) fn plugin_loading(label: &'static str, t: &Theme) -> El {
+    session::history_spinner("plugin-loading".into(), label, t)
 }
 
 fn plugin_screen(
@@ -724,7 +742,7 @@ pub(crate) fn error_banner(state: &State, t: &Theme) -> Option<El> {
 }
 
 /// Upstream `hostRefusal`: the title and what to do.
-fn refusal_copy(reason: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn refusal_copy(reason: &str) -> Option<(&'static str, &'static str)> {
     Some(match reason {
         "password_required" => (
             "パスワードが必要です",

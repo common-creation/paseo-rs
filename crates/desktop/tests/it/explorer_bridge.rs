@@ -3,7 +3,9 @@
 use crate::offline_daemon;
 use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_desktop::{
-    bridge::{BridgeCommand as Command, BridgeEvent, BridgeOptions, ExplorerReply, spawn},
+    bridge::{
+        BridgeCommand as Command, BridgeEvent, BridgeOptions, CommitRead, ExplorerReply, spawn,
+    },
     state::ConnectionStatus,
 };
 use paseo_protocol::FileExplorerEntryKind;
@@ -42,6 +44,7 @@ async fn explorer_round_trip() {
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )
@@ -340,6 +343,33 @@ async fn explorer_round_trip() {
             .any(|line| line.content == "after")
     );
     assert!(files.iter().any(|f| f.is_new && f.path == "new.txt"));
+
+    // The commits of a repository without another branch are all of its base.
+    let commits = |read, generation| Command::ExplorerCommits {
+        workspace: "test".into(),
+        cwd: repo.path().to_string_lossy().into_owned(),
+        read,
+        generation,
+    };
+    let ExplorerReply::Commits(listed) = request(commits(CommitRead::List, 101), 101) else {
+        panic!("expected commits")
+    };
+    assert_eq!(listed.commits.len(), 1);
+    assert_eq!(listed.commits[0].is_on_base, Some(true));
+    let file = |path: &str| CommitRead::File {
+        sha: listed.commits[0].sha.clone(),
+        path: path.into(),
+    };
+    let ExplorerReply::CommitFile(Some(added)) = request(commits(file("tracked.txt"), 102), 102)
+    else {
+        panic!("expected a file")
+    };
+    assert!(added.is_new);
+    assert_eq!(added.hunks[0].lines.last().unwrap().content, "before");
+    assert_eq!(
+        request(commits(file("new.txt"), 103), 103),
+        ExplorerReply::CommitFile(None)
+    );
 
     // Restore the tracked file without requesting a refresh. The unsolicited snapshot
     // must still include the unchanged, untracked file and its full diff.

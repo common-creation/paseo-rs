@@ -791,3 +791,131 @@ async fn structured_diff_overflow_returns_error_and_flag() {
     assert_eq!(changes["files"], json!([]));
     f.finish().await;
 }
+
+fn subjects(listed: &Value) -> Vec<(&str, bool, bool)> {
+    let commits = listed["commits"].as_array().unwrap().iter();
+    commits
+        .map(|commit| {
+            (
+                commit["subject"].as_str().unwrap(),
+                commit["isOnBase"].as_bool().unwrap(),
+                commit["isOnRemote"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn commits_of_the_workspace_come_before_those_of_its_base() {
+    let mut f = Fixture::new().await;
+    let (_, info) = connect_as(&f.daemon, None).await;
+    for feature in ["commitsList", "commitBaseClassification"] {
+        assert_eq!(info["payload"]["features"][feature], true);
+    }
+    let remote = f.root.path().join("remote.git");
+    git(
+        f.root.path(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    f.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    f.git(&["push", "-q", "origin", "feature"]);
+    f.git(&["mv", "old name", "new => name"]);
+    f.git(&["rm", "-q", "remove"]);
+    f.write("a.txt", "one\n2\n");
+    fs::write(f.repo.join("blob"), [0, 159, 146, 150]).unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-qm", "much"]);
+    f.client = connect_as(&f.daemon, Some(json!(["workspace.read"])))
+        .await
+        .0;
+    let listed = f.action("checkout.commits.list.request", json!({})).await;
+    assert_eq!(listed["error"], Value::Null);
+    assert_eq!(listed["baseRef"], "main");
+    assert_eq!(
+        subjects(&listed),
+        [
+            ("much", false, false),
+            ("feature", false, true),
+            ("initial", true, true)
+        ]
+    );
+    let much = &listed["commits"][0];
+    assert_eq!(much["sha"], f.git(&["rev-parse", "HEAD"]));
+    assert_eq!(much["authorName"], "Paseo Test");
+    let mut files: Vec<_> = much["files"].as_array().unwrap().iter().collect();
+    files.sort_by_key(|file| file["path"].as_str());
+    let files: Vec<_> = files
+        .iter()
+        .map(|file| {
+            let count = |name: &str| file[name].as_f64().unwrap();
+            let text = |name: &str| file[name].as_str().unwrap();
+            (
+                text("path"),
+                text("status"),
+                count("additions"),
+                count("deletions"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("a.txt", "modified", 1., 1.),
+            ("blob", "added", 0., 0.),
+            ("new => name", "renamed", 0., 0.),
+            ("remove", "deleted", 0., 1.),
+        ]
+    );
+
+    let sha = much["sha"].clone();
+    let first = listed["commits"][2]["sha"].clone();
+    let diff = async |f: &mut Fixture, sha: &Value, path: &str| {
+        let args = json!({"sha":sha,"path":path});
+        f.action("checkout.commits.file_diff.request", args).await
+    };
+    let edited = diff(&mut f, &sha, "a.txt").await;
+    let lines = &edited["file"]["hunks"][0]["lines"];
+    assert_eq!(edited["path"], "a.txt");
+    assert_eq!(lines[2]["content"], "two", "{edited}");
+    assert_eq!(lines[3]["type"], "add");
+    let renamed = diff(&mut f, &sha, "new => name").await;
+    assert_eq!(renamed["file"]["oldPath"], "old name", "{renamed}");
+    assert_eq!(renamed["file"]["isNew"], false);
+    let added = diff(&mut f, &first, "a.txt").await;
+    assert_eq!(added["file"]["isNew"], true, "{added}");
+    // Without text, or not of this commit.
+    for path in ["blob", "feature.txt"] {
+        let none = diff(&mut f, &sha, path).await;
+        assert_eq!(
+            (&none["file"], &none["error"]),
+            (&Value::Null, &Value::Null)
+        );
+    }
+    for (sha, path) in [
+        (json!("--output=x"), "a.txt"),
+        (sha.clone(), "../a.txt"),
+        (json!("0123456"), "a.txt"),
+    ] {
+        let failed = diff(&mut f, &sha, path).await;
+        assert_eq!(failed["error"]["code"], "UNKNOWN", "{failed}");
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn commits_of_the_base_branch_are_bounded() {
+    let mut f = Fixture::new().await;
+    f.git(&["checkout", "-q", "main"]);
+    for n in 0..12 {
+        f.git(&["commit", "-q", "--allow-empty", "-m", &format!("base {n}")]);
+    }
+    let listed = f.action("checkout.commits.list.request", json!({})).await;
+    assert_eq!(listed["baseRef"], Value::Null);
+    let commits = subjects(&listed);
+    assert_eq!((commits.len(), commits[0]), (10, ("base 11", true, false)));
+    f.repo = f.root.path().to_owned();
+    let failed = f.action("checkout.commits.list.request", json!({})).await;
+    assert_eq!(failed["commits"], json!([]));
+    assert_eq!(failed["error"]["code"], "NOT_GIT_REPO");
+    f.finish().await;
+}

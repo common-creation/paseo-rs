@@ -1,14 +1,15 @@
 //! Codex app-server JSON-RPC 2.0 backend.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentModelDefinition, AgentPermissionResponse, AgentSelectOption,
-    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, OptionalNullable,
-    PermissionRequestKind, SearchToolCallDetail, ToolCallDetail, ToolCallStatus,
+    AgentSlashCommand, AgentStreamEvent, AgentTimelineItem, McpToolIdentity, OptionalNullable,
+    PermissionRequestKind, SearchToolCallDetail, SearchToolName, SearchWebResult, ToolCallDetail,
+    ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -24,7 +25,7 @@ use super::common::{
     STOP_PROBE_TIMEOUT, assistant_message, compaction_item, default_provider_capabilities,
     drain_into_buffer, mode_changed, new_id, permission_event, permission_is_allow,
     permission_updated_input, reasoning_item, timeline_event, todo_item, tool_call_item,
-    turn_canceled, turn_completed, turn_failed, turn_started,
+    turn_canceled, turn_completed, turn_failed, turn_started, with_mcp,
 };
 use super::manifest::{CODEX_MODES, ResolvedProviderConfig};
 use super::session::{
@@ -34,12 +35,15 @@ use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{StreamedText, assistant_chunk};
 
 mod commands;
+mod elicitation;
 pub(super) mod import;
 mod instructions;
 mod output_schema;
 mod rate_limit_usage;
 mod rewind;
 mod subagents;
+
+pub use rate_limit_usage::encode_uri_component;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +54,8 @@ const MAX_SQLITE_RETRIES: usize = 3;
 struct PendingCodexRequest {
     rpc_id: Value,
     method: String,
+    /// How long an allowed MCP request may stay allowed.
+    persist: Vec<elicitation::Persist>,
 }
 
 struct CodexSharedState {
@@ -119,29 +125,35 @@ fn refresh_commands(
     });
 }
 
-/// Reads what the subagents of a resumed thread did before.
+/// What the subagents of a resumed thread did before, until it is read.
+type UnreadChildren =
+    Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<Vec<ChildHistoryEntry>>>>>;
+
+/// Reads what the subagents of a resumed thread did before, once (upstream
+/// `ensureHistoryIndexed`). A read under way is waited for.
 async fn restore_subagents(
-    provider: String,
-    rpc: Weak<JsonRpcProcess>,
-    shared: Arc<Mutex<CodexSharedState>>,
-    history: mpsc::UnboundedSender<Vec<ChildHistoryEntry>>,
-) {
+    provider: &str,
+    rpc: &JsonRpcProcess,
+    shared: &Mutex<CodexSharedState>,
+    unread: &UnreadChildren,
+) -> Result<(), String> {
+    let mut unread = unread.lock().await;
+    let Some(history) = unread.as_ref() else {
+        return Ok(());
+    };
     let state = || shared.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rpc) = rpc.upgrade() else { return };
     let Some(id) = state().thread_id.clone() else {
-        return;
+        return Ok(());
     };
-    let read = async {
-        let thread = import::read_thread(&rpc, &id, false).await?;
-        import::read_items(&rpc, &thread, &id).await
-    };
-    // The session works without them.
-    let Ok(items) = read.await else { return };
+    let thread = import::read_thread(rpc, &id, false).await?;
+    let items = import::read_items(rpc, &thread, &id).await?;
     let images = state().images.clone();
     let mut root = subagents::project(&items, images.as_ref());
-    let children = subagents::read_children(&rpc, &id, &mut root, images.as_ref()).await;
+    let children = subagents::read_children(rpc, &id, &mut root, images.as_ref()).await;
     state().subagents.restore(&children);
-    let _ = history.send(subagents::child_history(&provider, children));
+    let _ = history.send(subagents::child_history(provider, children));
+    *unread = None;
+    Ok(())
 }
 
 /// Live Codex app-server agent session.
@@ -162,6 +174,7 @@ pub struct CodexAgentSession {
     commands: Arc<CommandSource>,
     command_updates: Option<mpsc::UnboundedReceiver<Vec<AgentSlashCommand>>>,
     child_history: Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>>,
+    unread_children: UnreadChildren,
     /// Holds back what Codex reports while something else goes first.
     reports: Arc<tokio::sync::Mutex<()>>,
 }
@@ -223,6 +236,8 @@ impl CodexAgentSession {
             let mut params = json!({
                 "threadId": thread_id,
                 "cwd": spec.cwd.to_string_lossy(),
+                // The history is read apart from this, and only when it is needed.
+                "excludeTurns": true,
                 "persistExtendedHistory": true,
             });
             apply_mode(&mut params, mode_id.as_deref());
@@ -325,16 +340,13 @@ impl CodexAgentSession {
             subagents: subagents::Subagents::default(),
         }));
         refresh_commands(&commands, &Arc::downgrade(&rpc), &shared);
-        let child_history = spec.resume_session_id.as_ref().map(|_| {
-            let (tx, rx) = mpsc::unbounded_channel();
-            tokio::spawn(restore_subagents(
-                spec.provider_id.clone(),
-                Arc::downgrade(&rpc),
-                shared.clone(),
-                tx,
-            ));
-            rx
-        });
+        let (unread, child_history) = match spec.resume_session_id {
+            Some(_) => {
+                let (tx, rx) = mpsc::unbounded_channel();
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
 
         let shared_bg = shared.clone();
         let tx_bg = events_tx.clone();
@@ -356,6 +368,15 @@ impl CodexAgentSession {
                             let _ = usage_tx.send(usage);
                         }
                     }
+                    JsonRpcIncoming::Notification { method, params }
+                        if method == "serverRequest/resolved" =>
+                    {
+                        let answer =
+                            elicitation::settled(&provider_bg, &params, &shared_bg, &tx_bg);
+                        if let (Some(answer), Some(rpc)) = (answer, weak_rpc.upgrade()) {
+                            let _ = rpc.respond(params["requestId"].clone(), answer).await;
+                        }
+                    }
                     JsonRpcIncoming::Notification { method, params } => {
                         handle_codex_notification(
                             &provider_bg,
@@ -365,9 +386,19 @@ impl CodexAgentSession {
                             &tx_bg,
                         );
                     }
+                    JsonRpcIncoming::ServerRequest { id, method, params }
+                        if method == elicitation::METHOD =>
+                    {
+                        let asked =
+                            elicitation::ask(&provider_bg, id.clone(), params, &shared_bg, &tx_bg);
+                        if let (Err(refusal), Some(rpc)) = (asked, weak_rpc.upgrade()) {
+                            let _ = rpc.respond(id, refusal).await;
+                        }
+                    }
                     JsonRpcIncoming::ServerRequest { id, method, params } => {
                         handle_codex_request(&provider_bg, id, method, params, &shared_bg, &tx_bg);
                     }
+                    JsonRpcIncoming::Answered => {}
                     JsonRpcIncoming::Exited { exit_code, .. } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
                         if !matches!(st.process_state, ClaudeProcessState::Closing) {
@@ -406,6 +437,7 @@ impl CodexAgentSession {
             commands,
             command_updates: Some(command_updates),
             child_history,
+            unread_children: Arc::new(tokio::sync::Mutex::new(unread)),
             reports,
         })
     }
@@ -491,6 +523,12 @@ impl CodexAgentSession {
             }
             _ => {}
         }
+        self.restore_subagents()
+            .await
+            .map_err(|reason| ClaudeError::Unsupported {
+                feature: "thread/read",
+                reason,
+            })?;
         let (items, _) = self.input_items(&input).await;
         let mut params = json!({ "threadId": thread_id, "input": items });
         if let Some(mode_id) = &mode_id {
@@ -638,6 +676,10 @@ impl CodexAgentSession {
         };
         let mut params = params;
         params["threadId"] = json!(thread_id);
+        // A goal runs turns of its own.
+        if let Err(error) = self.restore_subagents().await {
+            return format!("Failed to update goal: {error}\n\n");
+        }
         let sent = self.rpc.request(method, params, CONTROL_TIMEOUT).await;
         let text = sent.map_or_else(|error| format!("Failed to update goal: {error}"), |_| done);
         format!("{text}\n\n")
@@ -738,6 +780,8 @@ impl CodexAgentSession {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             json!({ "answers": answers })
+        } else if pending.method == elicitation::METHOD {
+            elicitation::reply(&response, &pending.persist)
         } else {
             let decision = if permission_is_allow(&response) {
                 "accept"
@@ -810,6 +854,22 @@ impl CodexAgentSession {
         &mut self,
     ) -> Option<mpsc::UnboundedReceiver<Vec<ChildHistoryEntry>>> {
         self.child_history.take()
+    }
+
+    /// Reads the child history now. It is read anyway before a turn needs it.
+    pub fn read_child_history(&self) {
+        let (provider, unread) = (self.provider_id.clone(), self.unread_children.clone());
+        let (rpc, shared) = (Arc::downgrade(&self.rpc), self.shared.clone());
+        tokio::spawn(async move {
+            let Some(rpc) = rpc.upgrade() else { return };
+            // The next turn tries again, and says why it can not start.
+            let _ = restore_subagents(&provider, &rpc, &shared, &unread).await;
+        });
+    }
+
+    async fn restore_subagents(&self) -> Result<(), String> {
+        let (rpc, shared) = (&self.rpc, &self.shared);
+        restore_subagents(&self.provider_id, rpc, shared, &self.unread_children).await
     }
 
     pub fn can_stop_runtime(&self) -> bool {
@@ -1036,6 +1096,7 @@ async fn spawn_and_initialize(
                     },
                     "capabilities": {
                         "experimentalApi": true,
+                        "mcpServerOpenaiFormElicitation": true,
                     },
                 }),
                 INIT_TIMEOUT,
@@ -1552,26 +1613,27 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
             ))
         }
         "mcpToolCall" => {
-            let name = item
-                .get("tool")
-                .and_then(Value::as_str)
-                .unwrap_or("mcp")
-                .to_owned();
+            let field = |key: &str| item[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let tool = field("tool").unwrap_or("mcp");
+            let mcp = field("server").map(|server| McpToolIdentity {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            });
+            let name = mcp.as_ref().map_or_else(
+                || tool.to_owned(),
+                |mcp| format!("{}.{}", mcp.server, mcp.tool),
+            );
             let call_id = id.unwrap_or_else(new_id);
             let error = item
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            Some(tool_call_item(
-                call_id,
-                name,
-                status,
-                ToolCallDetail::Unknown {
-                    input: item.get("arguments").cloned().unwrap_or(Value::Null),
-                    output: item.get("result").cloned().unwrap_or(Value::Null),
-                },
-                error,
-            ))
+            let detail = ToolCallDetail::Unknown {
+                input: item.get("arguments").cloned().unwrap_or(Value::Null),
+                output: item.get("result").cloned().unwrap_or(Value::Null),
+            };
+            let call = tool_call_item(call_id, name, status, detail, error);
+            Some(with_mcp(call, mcp))
         }
         "webSearch" => {
             let query = item
@@ -1586,10 +1648,10 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
                 status,
                 ToolCallDetail::Search(Box::new(SearchToolCallDetail {
                     query,
-                    tool_name: None,
+                    tool_name: Some(SearchToolName::WebSearch),
                     content: None,
                     file_paths: None,
-                    web_results: None,
+                    web_results: web_search_results(&item["results"]),
                     annotations: None,
                     num_files: None,
                     num_matches: None,
@@ -1601,8 +1663,77 @@ fn map_codex_item(item: &Value, completed: bool) -> Option<AgentTimelineItem> {
                 None,
             ))
         }
+        "sleep" => sleep_item(item, !completed),
         "contextCompaction" => Some(compaction_item(!completed, None)),
         _ => None,
+    }
+}
+
+/// The hits of a web search that link to a web page, each page once (upstream
+/// `toCodexWebSearchDetail`). Codex passes them through without a fixed shape.
+fn web_search_results(results: &Value) -> Option<Vec<SearchWebResult>> {
+    let mut seen = HashSet::new();
+    let hits: Vec<_> = results
+        .as_array()?
+        .iter()
+        .filter_map(|hit| {
+            let url = hit["url"].as_str()?;
+            let scheme = url.split_once("://")?.0.to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https") || !seen.insert(url) {
+                return None;
+            }
+            let title = hit["title"].as_str().map(str::trim);
+            Some(SearchWebResult {
+                title: title
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(url)
+                    .into(),
+                url: url.into(),
+            })
+        })
+        .collect();
+    (!hits.is_empty()).then_some(hits)
+}
+
+/// Codex's `clock.sleep` call, which reports no status of its own (upstream `mapCodexSleepItem`).
+fn sleep_item(item: &Value, in_flight: bool) -> Option<AgentTimelineItem> {
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let duration = item["durationMs"]
+        .as_f64()
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| sleep_duration((ms / 1000.0) as u64));
+    let (verb, status) = if in_flight {
+        ("Sleeping", ToolCallStatus::Running)
+    } else {
+        ("Slept", ToolCallStatus::Completed)
+    };
+    let text = match &duration {
+        Some(duration) => format!("{verb} for {duration}"),
+        None => verb.to_owned(),
+    };
+    let detail = ToolCallDetail::PlainText {
+        label: duration,
+        icon: None,
+        text: Some(text),
+    };
+    Some(tool_call_item(
+        id.to_owned(),
+        "sleep".to_owned(),
+        status,
+        detail,
+        None,
+    ))
+}
+
+fn sleep_duration(seconds: u64) -> String {
+    let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (hours, minutes, rest) {
+        (0, 0, 0) => "<1s".to_owned(),
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h {m}m"),
     }
 }
 
@@ -1647,7 +1778,14 @@ fn handle_codex_request(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pending_permissions
-        .insert(request_id.clone(), PendingCodexRequest { rpc_id, method });
+        .insert(
+            request_id.clone(),
+            PendingCodexRequest {
+                rpc_id,
+                method,
+                persist: Vec::new(),
+            },
+        );
 
     let _ = tx.send(permission_event(
         provider,
@@ -1657,4 +1795,67 @@ fn handle_codex_request(
         description,
         params,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_searches_list_each_page_they_found_once() {
+        let item = json!({
+            "type": "webSearch", "id": "s", "query": "onLayout",
+            "results": [
+                {"title": " View ", "url": "https://reactnative.dev/docs/view"},
+                {"title": "View (again)", "url": "https://reactnative.dev/docs/view"},
+                {"title": null, "url": "https://github.com/facebook/react-native"},
+                {"title": "Local", "url": "file:///etc/hosts"},
+                "summary",
+            ],
+        });
+        let detail = |item: &Value| json!(map_codex_item(item, true).unwrap())["detail"].take();
+        assert_eq!(
+            detail(&item),
+            json!({
+                "type": "search", "query": "onLayout", "toolName": "web_search",
+                "webResults": [
+                    {"title": "View", "url": "https://reactnative.dev/docs/view"},
+                    {
+                        "title": "https://github.com/facebook/react-native",
+                        "url": "https://github.com/facebook/react-native",
+                    },
+                ],
+            })
+        );
+        let empty = json!({"type": "webSearch", "id": "s", "query": "x", "results": []});
+        assert_eq!(
+            detail(&empty),
+            json!({"type": "search", "query": "x", "toolName": "web_search"})
+        );
+    }
+
+    #[test]
+    fn a_sleep_names_its_duration_and_whether_it_is_over() {
+        let sleep = |ms: Value, completed| {
+            let item = json!({"type": "sleep", "id": "z", "durationMs": ms});
+            json!(map_codex_item(&item, completed).unwrap())
+        };
+        let running = sleep(json!(90_000), false);
+        assert_eq!(running["name"], "sleep");
+        assert_eq!(running["status"], "running");
+        assert_eq!(
+            running["detail"],
+            json!({"type": "plain_text", "label": "1m 30s", "text": "Sleeping for 1m 30s"})
+        );
+        let done = sleep(json!(7_200_000), true);
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["detail"]["text"], "Slept for 2h");
+        assert_eq!(
+            sleep(Value::Null, true)["detail"],
+            json!({"type": "plain_text", "text": "Slept"})
+        );
+        for (seconds, text) in [(0, "<1s"), (59, "59s"), (60, "1m"), (3_720, "1h 2m")] {
+            assert_eq!(sleep_duration(seconds), text);
+        }
+    }
 }

@@ -95,11 +95,12 @@ impl<'a> Request<'a> {
     }
 
     /// The agent that asks, or nobody in particular when the owner does. An agent's token speaks
-    /// for that agent only. Over TCP the owner needs the password, even when the daemon has none.
+    /// for that agent only. Whoever did not connect as the owner needs the password, even when the
+    /// daemon has none.
     async fn caller(
         &self,
         password: &super::password::PasswordStore,
-        tcp: bool,
+        owner: bool,
     ) -> Result<Option<String>, Response> {
         let header = self.header("Authorization");
         let asked = self.query.split('&').find_map(|pair| {
@@ -115,21 +116,22 @@ impl<'a> Request<'a> {
                 Ok(Some(agent.to_owned()))
             };
         }
+        let asked = asked.filter(|id| !id.is_empty());
+        if owner && header.is_none() {
+            return Ok(asked);
+        }
         let rejected = |super::password::HttpRejection(status, error)| {
             json_response(status, json!({"error": error}))
         };
-        if tcp && password.hash().is_none() {
+        if password.hash().is_none() {
             let status = StatusCode::UNAUTHORIZED;
             return Err(rejected(super::password::HttpRejection(
                 status,
                 "Unauthorized",
             )));
         }
-        password
-            .authorize_http(header, |_| false)
-            .await
-            .map_err(rejected)?;
-        Ok(asked.filter(|id| !id.is_empty()))
+        password.authorize_http(header).await.map_err(rejected)?;
+        Ok(asked)
     }
 
     fn framing(&self) -> io::Result<Framing> {
@@ -262,7 +264,7 @@ impl<'a> Request<'a> {
         &self,
         reader: impl AsyncBufRead + Unpin,
         services: &DaemonServices,
-        tcp: bool,
+        (tcp, owner): (bool, bool),
     ) -> Response {
         if tcp
             && !self
@@ -284,7 +286,7 @@ impl<'a> Request<'a> {
             return json_response(StatusCode::FORBIDDEN, json!({"error":"Origin not allowed"}));
         }
         // Before anything else that would tell a stranger about the daemon.
-        let caller = match self.caller(&services.password, tcp).await {
+        let caller = match self.caller(&services.password, owner).await {
             Ok(caller) => caller,
             Err(response) => return response,
         };
@@ -552,17 +554,18 @@ fn internal_error() -> Response {
     )
 }
 
+/// `from` tells whether the request came over TCP, and whether from the owner of the daemon.
 pub(super) async fn serve(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
     services: &DaemonServices,
-    tcp: bool,
+    from: (bool, bool),
     head: &[u8],
 ) -> io::Result<()> {
     let Some(request) = Request::parse(head) else {
         return Ok(());
     };
-    let response = AssertUnwindSafe(request.respond(reader, services, tcp))
+    let response = AssertUnwindSafe(request.respond(reader, services, from))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| internal_error());
@@ -626,7 +629,7 @@ mod tests {
             ..valid
         };
         assert_eq!(
-            valid.caller(&password, true).await.unwrap().as_deref(),
+            valid.caller(&password, false).await.unwrap().as_deref(),
             Some("agent")
         );
         let other = Request {
@@ -634,7 +637,7 @@ mod tests {
             ..valid
         };
         assert_eq!(
-            other.caller(&password, true).await.unwrap_err().0,
+            other.caller(&password, false).await.unwrap_err().0,
             StatusCode::FORBIDDEN
         );
         // Neither another daemon's token nor silence speaks for anyone.
@@ -645,28 +648,28 @@ mod tests {
         };
         for request in [&valid, &silent] {
             assert_eq!(
-                request.caller(&strangers, true).await.unwrap_err().0,
+                request.caller(&strangers, false).await.unwrap_err().0,
                 StatusCode::UNAUTHORIZED
             );
         }
-        assert_eq!(silent.caller(&strangers, false).await.unwrap(), None);
+        assert_eq!(silent.caller(&strangers, true).await.unwrap(), None);
         for _ in 0..4 {
             assert_eq!(
-                wrong.caller(&password, true).await.unwrap_err().0,
+                wrong.caller(&password, false).await.unwrap_err().0,
                 StatusCode::UNAUTHORIZED
             );
         }
         // Poll once per request to occupy two workers and all sixteen queue slots.
         let mut pending = Vec::new();
         for _ in 0..18 {
-            let mut attempt = Box::pin(wrong.caller(&password, true));
+            let mut attempt = Box::pin(wrong.caller(&password, false));
             assert!(futures_util::poll!(&mut attempt).is_pending());
             pending.push(attempt);
         }
-        let (status, _, body) = wrong.caller(&password, true).await.unwrap_err();
+        let (status, _, body) = wrong.caller(&password, false).await.unwrap_err();
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body, r#"{"error":"Too many authentication attempts"}"#);
-        assert!(valid.caller(&password, true).await.is_ok());
+        assert!(valid.caller(&password, false).await.is_ok());
         drop(pending);
     }
 
@@ -682,8 +685,8 @@ mod tests {
             query: "",
             headers: "Authorization: Bearer old\r\n",
         };
-        assert!(request.caller(&password, true).await.is_ok());
-        let mut pending = std::pin::pin!(request.caller(&password, true));
+        assert!(request.caller(&password, false).await.is_ok());
+        let mut pending = std::pin::pin!(request.caller(&password, false));
         assert!(futures_util::poll!(&mut pending).is_pending());
         password.install(hash("new"), None);
         assert!(pending.await.is_err());

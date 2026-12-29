@@ -24,7 +24,7 @@ const RESPONSE_LIMIT: usize = {
 };
 const FILE_LIMIT: usize = 1024 * 1024;
 
-fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
+pub(super) fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
     let output = git
         .run(args)
         .ok_or_else(|| format!("Failed to run git {}", args.join(" ")))?;
@@ -87,7 +87,7 @@ impl serde_json::ser::Formatter for DiffFormatter {
 
 // Count encoded bytes, including JSON escapes and per-line metadata. Stop as
 // soon as the budget is exhausted, without allocating a second full response.
-fn fits_response(files: &[ParsedDiffFile]) -> Result<bool, String> {
+pub(super) fn fits_response(files: &[ParsedDiffFile]) -> Result<bool, String> {
     let mut remaining = RESPONSE_LIMIT - 2;
     let mut buffer = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -159,7 +159,7 @@ fn collect_files(
     Ok(files)
 }
 
-fn empty_tree(git: &GitCli) -> Result<String, String> {
+pub(super) fn empty_tree(git: &GitCli) -> Result<String, String> {
     read(git, &["hash-object", "-t", "tree", "--stdin"]).map(|id| id.trim_end().to_owned())
 }
 
@@ -350,6 +350,21 @@ fn index_tree(git: &GitCli) -> Result<String, String> {
     read(&git.with_index(&index.0), &["write-tree"]).map(|id| id.trim_end().to_owned())
 }
 
+/// The arguments whose output [`parse`] reads.
+pub(super) const PATCH: [&str; 10] = [
+    // The parser needs the marker of blank context lines, whatever the user configured.
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "-M",
+    "--numstat",
+    "-z",
+    "--patch",
+];
+
 const UNTRACKED: [&str; 4] = ["ls-files", "-z", "--others", "--exclude-standard"];
 
 fn read_files(
@@ -369,19 +384,7 @@ fn read_files(
     };
     let private = index.as_ref().map(|index| git.with_index(&index.0));
     let git = private.as_ref().unwrap_or(git);
-    let mut args = vec![
-        // The parser needs the marker of blank context lines, whatever the user configured.
-        "-c",
-        "diff.suppressBlankEmpty=false",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "-M",
-        "--numstat",
-        "-z",
-        "--patch",
-    ];
+    let mut args = PATCH.to_vec();
     if snapshot {
         args.extend(["--src-prefix=a/", "--dst-prefix=b/"]);
     }
@@ -521,7 +524,7 @@ fn reserve(remaining: &mut usize, bytes: usize) -> bool {
     false
 }
 
-fn parse(output: &str) -> Result<Vec<(ParsedDiffFile, Option<&str>)>, String> {
+pub(super) fn parse(output: &str) -> Result<Vec<(ParsedDiffFile, Option<&str>)>, String> {
     // Git can emit only the numstat/patch separator when -w hides all changes.
     if output.is_empty() || output == "\0" {
         return Ok(Vec::new());
@@ -610,7 +613,7 @@ fn hunk(header: &str) -> Option<DiffHunk> {
     })
 }
 
-fn hunks(section: &str) -> Vec<DiffHunk> {
+pub(super) fn hunks(section: &str) -> Vec<DiffHunk> {
     let mut hunks = Vec::new();
     let mut in_hunk = false;
     for text in section.lines() {

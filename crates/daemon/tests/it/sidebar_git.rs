@@ -24,7 +24,9 @@ use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Generous because reading a checkout starts git many times: with many tests in parallel, an update
+/// has taken over 20 seconds to arrive.
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 type ClientWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 

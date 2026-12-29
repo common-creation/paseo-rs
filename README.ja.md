@@ -106,7 +106,7 @@ Paseo.rs は、多数のコーディングエージェントを並行して動�
 
 [リリースページ](https://github.com/common-creation/paseo-rs/releases)からダウンロードしてください。
 
-- **macOS:** `.dmg` を開き、`Paseo.rs.app` を Applications フォルダにドラッグします。署名および公証（Notarization）済みです。CLI は `Paseo.rs.app/Contents/MacOS/paseo-rs` に含まれています。
+- **macOS:** `.dmg` を開き、`Paseo.rs.app` を Applications フォルダにドラッグします。署名および公証（Notarization）済みです。CLI は `Paseo.rs.app/Contents/MacOS/paseo-rs` に含まれており、「設定 > 一般 > コマンドライン」で `~/.local/bin` にリンクできます。
 - **Linux・Windows:** アーカイブを展開し、`paseo-desktop` または `paseo-rs` を実行します（未署名）。同梱されている実行ファイルは同じフォルダ内に置いたままにしてください。
 
 v0.1.0 はこの README に記載された内容よりかなり古く、macOS（Intel）向けビルドもありません。ここに記載されている機能を利用するには、ソースからビルドしてください。

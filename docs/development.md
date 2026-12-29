@@ -116,7 +116,6 @@ The fake implements only the scripted cases the tests need. Running against a re
 - `settings-add-host`, `settings-add-host-direct` and `settings-add-host-link` (the steps of adding a host)
 - `settings-remote-daemon` and `settings-remote-plugins` (a selected remote host)
 - `provider-detail` (provider and model controls)
-- `history` (履歴 beside the sidebar)
 - `command-center` (the 検索 overlay, ⌘K)
 - `composer-attachments` (the composer with a typed prompt, an image thumbnail and an uploaded file)
 - `model-menu` (the composer's model selector open above it)
@@ -281,7 +280,7 @@ Finder gives apps a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`). Like upstr
 - The whole lookup is bounded by `PASEO_SHELL_ENV_TIMEOUT_MS` (default `30000`, the same variable and default as upstream); the first attempt gets half of it.
 - Each attempt runs in a new session (the stock `/usr/bin/perl` calls `setsid` and then execs the shell; without it, Bash job control still gives the attempt its own process group). On timeout the whole process group gets `SIGTERM` and then `SIGKILL`, so commands started by startup files do not outlive the attempt.
 - If all attempts fail, the launcher prints a `[paseo-rs launcher]` warning to stderr and keeps the inherited environment. It appends `$HOME/.local/bin`, `/opt/homebrew/bin`, `/opt/homebrew/sbin` and `/usr/local/bin` to `PATH` in that order, skipping missing directories and duplicates. The launcher then `exec`s `paseo-desktop` with all arguments unchanged.
-- An in-process daemon inherits the resulting environment. If the app connects to a daemon that was already running for the same home, that daemon keeps its own environment, as upstream does.
+- The daemon that the app starts inherits the resulting environment. If the app connects to a daemon that was already running for the same home, that daemon keeps its own environment, as upstream does.
 
 If `claude` is still not found, set `agents.providers.claude.command` in `$PASEO_HOME/config.json` to an array starting with the absolute path of `claude`, followed by any fixed arguments (see [Fake Claude CLI](#fake-claude-cli) for the format).
 
@@ -303,6 +302,7 @@ PATH when launched from Finder. Provider and launch overrides take precedence.
 The packaged macOS launcher exports `PASEO_SHELL_ENV_IMPORTED=1` after its
 probe, even on failure, so the desktop binary skips a second attempt. Direct
 launches without this marker run the probe in process.
+The app passes the result to the daemon that it starts.
 Set `PASEO_SKIP_SHELL_ENV=1` to skip the probe or `PASEO_SHELL_ENV_TIMEOUT_MS` to
 a positive total timeout in milliseconds (default 30000). Failure leaves the
 inherited environment in use. Headless snapshots, the standalone daemon and

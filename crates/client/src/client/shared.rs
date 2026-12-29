@@ -365,6 +365,7 @@ impl DaemonClient {
         };
         let server_info = self.server_info.clone();
         let request_timeout = self.request_timeout;
+        let drain_on_close = self.drain_on_close;
         let warning_sink = self.warning_sink.clone();
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -383,14 +384,13 @@ impl DaemonClient {
             state.clone(),
             stop_rx.clone(),
         ));
-        tokio::spawn(reader_task(
-            reader,
-            decoder,
-            route_reader,
-            writer_tx,
-            state,
-            stop_rx,
-        ));
+        tokio::spawn(async move {
+            let reader =
+                reader_task(reader, decoder, route_reader, writer_tx, state, stop_rx).await;
+            if drain_on_close {
+                transport::wait_for_peer_close(reader).await;
+            }
+        });
         Ok(SharedDaemonConnection { inner })
     }
 }
@@ -406,6 +406,7 @@ impl SharedDaemonConnection {
             warning_sink: self.inner.warning_sink.clone(),
             writer: None,
             reader: None,
+            drain_on_close: false,
             plugin_subscriptions: Default::default(),
             plugin_sequence: 0,
             pending_events: Default::default(),
@@ -576,7 +577,7 @@ async fn reader_task(
     writer: mpsc::UnboundedSender<WriteCommand>,
     state: Arc<SharedState>,
     mut stop: watch::Receiver<bool>,
-) {
+) -> DaemonReader {
     loop {
         let incoming = tokio::select! {
             biased;
@@ -641,6 +642,7 @@ async fn reader_task(
             }
         }
     }
+    reader
 }
 
 /// Hands a message to whom it concerns. Returns a subscription whose handle is already gone,

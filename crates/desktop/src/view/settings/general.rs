@@ -87,13 +87,50 @@ pub(super) fn general_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                         true,
                         t.surface2,
                         t.foreground,
-                        |state, _| state.onboarding = crate::state::Onboarding::Appearance,
+                        |state, _| state.open_onboarding(),
                     )),
                     t,
                 )],
                 t,
             )),
         )
+        .children(
+            state
+                .cli_install
+                .available()
+                .then(|| integrations_section(state, t)),
+        )
+}
+
+/// Installs the command that comes with the app (upstream `IntegrationsSection`).
+fn integrations_section(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let link = docs_link(
+        "settings-integrations-docs",
+        tr(lang, "CLIドキュメント"),
+        tr(lang, "CLIドキュメントを開く"),
+        "https://paseo.sh/docs/cli",
+        t,
+    );
+    let control = switch(
+        "settings-cli-install",
+        tr(lang, "Paseo CLI をインストール"),
+        state.cli_install.installed,
+        false,
+        t,
+        crate::cli_install::toggle,
+    );
+    let hint = tr(lang, "ターミナルからエージェントを制御し、スクリプトで操作");
+    linked_section("settings-integrations", tr(lang, "連携"), link, t).child(card(
+        "settings-integrations-card",
+        vec![setting_row(
+            tr(lang, "コマンドライン"),
+            Some(hint.to_owned()),
+            Some(control),
+            t,
+        )],
+        t,
+    ))
 }
 
 /// The schemes whose links open in another application without asking (upstream

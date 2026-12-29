@@ -2,6 +2,7 @@
 //! bundled provider suite.
 
 pub mod acp;
+mod antigravity;
 pub mod codex;
 pub mod common;
 mod extension_file;
@@ -9,6 +10,7 @@ mod extension_ui;
 pub mod import;
 mod live_turn;
 pub mod manifest;
+mod bridge_http;
 mod mcp_client;
 pub mod muse;
 pub mod omp;
@@ -19,15 +21,17 @@ pub mod session;
 pub mod stdio_rpc;
 mod stream;
 mod turn_metrics;
+mod vibe;
 
-pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog};
+pub use acp::{AcpAgentSession, AcpFlavor, discover_acp_catalog, probe_acp};
 pub use codex::{
-    CodexAgentSession, discover_codex_catalog, list_codex_commands, refresh_codex_prompts,
+    CodexAgentSession, discover_codex_catalog, encode_uri_component, list_codex_commands,
+    refresh_codex_prompts,
 };
 pub use import::{
     ImportListOptions, ImportableSession, ImportedSession, archive_native_session,
-    list_importable_sessions, read_importable_session, session_import_needs_cli,
-    shared_session_store, supports_session_import,
+    list_importable_sessions, omp_config_root, omp_profile_name, read_importable_session,
+    session_import_needs_cli, shared_session_store, supports_session_import,
 };
 pub use manifest::{
     ANTIGRAVITY_MODES, AUTO_ACCEPT, BuiltinModeDef, BuiltinProviderDef, CLAUDE_MODES, CODEX_MODES,
@@ -45,7 +49,8 @@ pub use omp::{OmpAgentSession, discover_omp_catalog};
 pub use opencode::v2::OpenCodeV2Session;
 pub use opencode::v2::service::opencode_service_fits;
 pub use opencode::{
-    OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands, read_legacy_mode,
+    OpenCodeAgentSession, discover_opencode_catalog, list_opencode_commands, opencode_server_url,
+    read_legacy_mode,
 };
 pub use pi::{PiAgentSession, discover_pi_catalog, pi_agent_dir};
 pub use plugin::{
@@ -53,6 +58,7 @@ pub use plugin::{
     PluginInput, archive_plugin_session, bare_session_id, list_plugin_commands,
     list_plugin_sessions, read_plugin_session,
 };
+pub use vibe::{check_vibe, vibe_version};
 pub use session::{
     ObservedAccountUsage, ObservedAccountWindow, ProviderCatalogData, ProviderLaunchSpec,
     ProviderSession, StoredPrompt, is_launch_wrap_unsupported, launch_wrap_unsupported,
@@ -73,7 +79,10 @@ pub fn lists_models_by_workspace(kind: ProviderKind) -> bool {
 pub fn lists_models_on_demand(kind: ProviderKind) -> bool {
     matches!(
         kind,
-        ProviderKind::Copilot | ProviderKind::Antigravity | ProviderKind::GenericAcp
+        ProviderKind::Copilot
+            | ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
+            | ProviderKind::GenericAcp
     )
 }
 
@@ -94,32 +103,15 @@ pub async fn discover_provider_catalog(
         ProviderKind::Codex => {
             discover_codex_catalog(&provider.id, &provider.command, &provider.env).await
         }
-        ProviderKind::Copilot => {
+        kind @ (ProviderKind::Copilot
+        | ProviderKind::Antigravity
+        | ProviderKind::MistralVibe
+        | ProviderKind::GenericAcp) => {
             discover_acp_catalog(
                 &provider.id,
                 &provider.command,
                 &provider.env,
-                AcpFlavor::Copilot,
-                cwd,
-            )
-            .await
-        }
-        ProviderKind::Antigravity => {
-            discover_acp_catalog(
-                &provider.id,
-                &provider.command,
-                &provider.env,
-                AcpFlavor::Antigravity,
-                cwd,
-            )
-            .await
-        }
-        ProviderKind::GenericAcp => {
-            discover_acp_catalog(
-                &provider.id,
-                &provider.command,
-                &provider.env,
-                AcpFlavor::Generic,
+                import::acp_flavor(kind),
                 cwd,
             )
             .await

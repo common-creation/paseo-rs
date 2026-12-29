@@ -27,6 +27,7 @@ fn tool(
         agent_only: matches!(name, "create_heartbeat" | "delete_heartbeat"),
         group: ToolGroup::Schedules,
         input_schema,
+        output_schema: super::output::schema(name),
     }
 }
 

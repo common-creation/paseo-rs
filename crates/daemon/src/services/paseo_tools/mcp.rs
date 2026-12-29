@@ -151,7 +151,6 @@ pub(crate) fn test_context() -> ToolContext {
         main_tcp: None,
         main_dual_stack: crate::services::network_tunnel::listeners::ipv6_wildcard_is_dual_stack(),
         password: Arc::new(PasswordStore::load(home.path(), None).unwrap()),
-        local_credential: String::new(),
         options: Default::default(),
         started_at: String::new(),
         server_info: Arc::new(
@@ -168,6 +167,7 @@ pub(crate) fn test_context() -> ToolContext {
             Default::default(),
             &launch,
         ),
+        usage: Default::default(),
         browser: Default::default(),
         hosts: crate::services::connected_hosts::ConnectedHostsService::new(
             home.path(),

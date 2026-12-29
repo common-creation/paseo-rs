@@ -507,7 +507,7 @@ mod tests {
             r#"[ "$1" = --version ] && [ "$PROBE" = ok ] || exit 1
 echo 'wrapper 1.0.0'
 sleep 3 &
-echo '2.1.326 (Claude Code)' >&2"#,
+echo '2.1.354 (Claude Code)' >&2"#,
             "wrapper",
         ]
         .map(String::from);
@@ -519,6 +519,6 @@ echo '2.1.326 (Claude Code)' >&2"#,
         .await
         .expect("probe waited for helper EOF")
         .unwrap();
-        assert_eq!(probe.version.as_deref(), Some("2.1.326"));
+        assert_eq!(probe.version.as_deref(), Some("2.1.354"));
     }
 }

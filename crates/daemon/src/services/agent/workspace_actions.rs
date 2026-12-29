@@ -209,21 +209,29 @@ pub(crate) fn contribute_status(
     }
 }
 
-/// What the foreground agents of each workspace wait on, and their active heartbeats
-/// (upstream sums `waitingOn` and `heartbeatCount` over them).
-pub(crate) fn workspace_work(storage: &AgentStorage) -> io::Result<HashMap<String, (u64, u64)>> {
-    let mut result: HashMap<String, (u64, u64)> = HashMap::new();
+/// What the foreground agents of a workspace wait on, their active heartbeats
+/// (upstream sums `waitingOn` and `heartbeatCount` over them), and when the last one changed.
+#[derive(Default)]
+pub(crate) struct WorkspaceWork {
+    pub(crate) waiting_on: u64,
+    pub(crate) heartbeats: u64,
+    pub(crate) updated_at: String,
+}
+
+pub(crate) fn workspace_work(storage: &AgentStorage) -> io::Result<HashMap<String, WorkspaceWork>> {
+    let mut result: HashMap<String, WorkspaceWork> = HashMap::new();
     for agent in storage.list_active()? {
         if !visible(&agent) || agent.background == Some(true) {
             continue;
         }
         let work = storage.work().get(&agent.id);
-        if let Some(workspace_id) = agent.workspace_id
-            && (work.waiting_on() > 0 || work.heartbeats() > 0)
-        {
+        if let Some(workspace_id) = agent.workspace_id {
             let total = result.entry(workspace_id).or_default();
-            total.0 += work.waiting_on();
-            total.1 += work.heartbeats();
+            total.waiting_on += work.waiting_on();
+            total.heartbeats += work.heartbeats();
+            if agent.updated_at > total.updated_at {
+                total.updated_at = agent.updated_at;
+            }
         }
     }
     Ok(result)
@@ -520,7 +528,7 @@ impl AgentService {
         Ok(())
     }
 
-    pub(super) async fn restore_for_refresh(&self, id: &str, stamp: String) -> Result<(), String> {
+    pub(super) async fn restore_archived(&self, id: &str, stamp: String) -> Result<(), String> {
         self.mutate_agent(None, id, Mutation::Restore(stamp))
             .await?;
         Ok(())
@@ -735,6 +743,41 @@ impl AgentService {
         }
     }
 
+    /// Brings an archived agent back and loads nothing. Its session opens when something needs it.
+    pub(crate) async fn unarchive_agent(
+        &self,
+        ctx: &SessionContext,
+        request_id: String,
+        agent_id: String,
+    ) {
+        let service = self.clone();
+        let id = agent_id.clone();
+        let result = caller::spawn(async move {
+            let record = lookup_agent_record(&service.inner, &id).await?;
+            let Some(record) = record.filter(|record| record.internal != Some(true)) else {
+                return Err(format!("Unknown agent '{id}'"));
+            };
+            match record.archived_at.into_option() {
+                Some(stamp) => service.restore_archived(&id, stamp).await,
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+        if let Err(error) = &result {
+            tracing::error!(%error, %agent_id, "Failed to unarchive agent");
+        }
+        ctx.send_session(SessionOutboundMessage::AgentUnarchiveResponse {
+            payload: Box::new(paseo_protocol::AgentUnarchiveResponsePayload {
+                request_id,
+                agent_id,
+                error: result.err().into(),
+            }),
+        })
+        .await;
+    }
+
     pub(crate) async fn update_agent(
         &self,
         ctx: &SessionContext,
@@ -867,21 +910,20 @@ impl AgentService {
     pub(crate) async fn retire_for_tool(&self, agent_id: &str) -> Result<(), String> {
         let lifecycle = agent_lifecycle_lock(self.inner.clone(), agent_id).await;
         let guard = lifecycle.lock().await;
-        self.retire_session_locked(agent_id).await;
-        let closed =
-            publish_terminal_status(self.inner.clone(), agent_id, Status::Closed, None).await;
+        let retired = self.retire_session_locked(agent_id).await;
+        let closed = retired.is_ok()
+            && publish_terminal_status(self.inner.clone(), agent_id, Status::Closed, None).await;
         drop(guard);
         release_agent_lifecycle_lock(self.inner.clone(), agent_id, &lifecycle).await;
+        retired?;
         closed
             .then_some(())
             .ok_or_else(|| format!("Failed to close agent {agent_id}"))
     }
 
-    async fn retire_session_locked(&self, agent_id: &str) {
+    /// The agent keeps a session that did not close, so that closing it can be retried.
+    async fn retire_session_locked(&self, agent_id: &str) -> Result<(), String> {
         let inner = &self.inner;
-        if let Some(ctx) = inner.paseo_mcp.get() {
-            ctx.plugin_tools.detach(agent_id).await;
-        }
         let session = inner
             .sessions
             .lock()
@@ -890,10 +932,17 @@ impl AgentService {
             .map(|s| (s.commands.clone(), s.generation, s.torn_down.clone()));
         if let Some((commands, generation, torn_down)) = session {
             // Let the actor finish pending writes before stamping the record.
-            let _ = commands.send(SessionCommand::Retire(None)).await;
+            let (respond, closed) = oneshot::channel();
+            let _ = commands.send(SessionCommand::Close { respond }).await;
+            // An actor that ends by itself does not answer.
+            closed.await.unwrap_or(Ok(()))?;
             wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
             plugin_events::closed(inner, agent_id).await;
         }
+        if let Some(ctx) = inner.paseo_mcp.get() {
+            ctx.plugin_tools.detach(agent_id).await;
+        }
+        Ok(())
     }
 
     async fn mutate_workspace_agent(
@@ -940,6 +989,7 @@ impl AgentService {
         let mut active = false;
         if matches!(mutation, Mutation::Archive(..) | Mutation::Delete) {
             active = subscriptions::closing(inner, agent_id).await;
+            self.retire_session_locked(agent_id).await?;
             if let Some(watches) = inner
                 .paseo_mcp
                 .get()
@@ -947,7 +997,6 @@ impl AgentService {
             {
                 watches.remove_agent(agent_id).await;
             }
-            self.retire_session_locked(agent_id).await;
             if matches!(mutation, Mutation::Delete) {
                 return self.delete_stopped_agent(agent_id, active).await;
             }
@@ -974,7 +1023,7 @@ impl AgentService {
         let publish_status = workspace_id.is_none()
             && matches!(
                 mutation,
-                Mutation::Archive(..) | Mutation::ClearAgent { .. }
+                Mutation::Archive(..) | Mutation::Restore(_) | Mutation::ClearAgent { .. }
             );
         let workspace_id = workspace_id.map(str::to_owned);
         let (updated, outcome) = caller::spawn_blocking(move || {

@@ -168,6 +168,53 @@ async fn launch_discovery_execution_and_http_scope() {
     f.shutdown().await;
 }
 
+/// Pi is told its tools when it starts, before the new agent is saved.
+#[tokio::test]
+async fn a_new_pi_agent_starts_with_the_plugin_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = tempfile::tempdir().unwrap();
+    let pi = bin.path().join("pi");
+    fs::write(
+        &pi,
+        r#"#!/usr/bin/env python3
+import json, sys
+if "--extension" in sys.argv:
+    with open(sys.argv[sys.argv.index("--extension") + 1]) as extension, open("extension.mjs", "w") as copy:
+        copy.write(extension.read())
+for line in sys.stdin:
+    message = json.loads(line)
+    data = {"sessionId": "pi-1"} if message["type"] == "get_state" else {}
+    print(json.dumps({"type": "response", "id": message["id"], "command": message["type"],
+                      "success": True, "data": data}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true,
+        "agents":{"providers":{"pi":{"command":[pi]}}}})))
+    .await;
+    install(&mut f, "agent-test", SOURCE).await;
+    let request = json!({"type":"agent.create.request",
+        "config":{"provider":"pi","cwd":f.cwd.path()}});
+    let reply = f.client.request(request, "agent.create.response").await;
+    assert!(reply["error"].is_null(), "{reply}");
+    let extension = fs::read_to_string(f.cwd.path().join("extension.mjs")).unwrap();
+    let config = extension
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("const paseoToolsConfig = "))
+        .unwrap();
+    let config: Value = serde_json::from_str(config.trim_end_matches(';')).unwrap();
+    let tools = config["tools"].as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"echo_note"), "{names:?}");
+    assert!(names.contains(&"list_agents"), "{names:?}");
+    f.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_tool_named_like_a_paseo_tool_fails_the_launch() {
     let mut f = Fixture::new(Some(json!({"version":1, "pluginsEnabled":true}))).await;

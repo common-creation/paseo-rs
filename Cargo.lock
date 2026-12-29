@@ -4977,13 +4977,19 @@ name = "paseo-agent"
 version = "0.1.0"
 dependencies = [
  "jsonschema",
+ "paseo-core",
  "paseo-protocol",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 
@@ -5070,6 +5076,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "image",
+ "jsonschema",
  "notify",
  "paseo-agent",
  "paseo-client",
@@ -5098,6 +5105,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -5111,6 +5119,11 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
  "paseo-client",
  "paseo-core",
  "paseo-plugin-compiler",
@@ -5230,6 +5243,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "snow",
  "tempfile",
  "tokio",

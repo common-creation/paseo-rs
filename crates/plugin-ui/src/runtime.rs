@@ -137,6 +137,12 @@ pub(crate) enum WorkerCommand {
     Composers(Arc<crate::PluginComposers>),
     SidebarView(Option<String>),
     Entities(Arc<crate::PluginEntities>),
+    LayoutsChanged,
+    ResolvePanel {
+        panel_id: String,
+        params: crate::PanelParams,
+        respond: Sender<Result<Option<crate::ResolvedPanel>, String>>,
+    },
     SetLocale {
         locale: String,
         respond: Sender<()>,
@@ -170,7 +176,37 @@ pub struct PluginUiRuntime {
     accepting_control: AtomicBool,
 }
 
+/// Asks a plugin about its panels from the thread of another one.
+#[derive(Clone)]
+pub struct PanelResolver(Sender<WorkerCommand>);
+
+impl PanelResolver {
+    /// What the panel makes of `params`, or nothing without the panel or an answer in time. An
+    /// error is the one its `identity` or its schema threw.
+    pub fn resolve(
+        &self,
+        panel_id: &str,
+        params: &crate::PanelParams,
+        wait: std::time::Duration,
+    ) -> Result<Option<crate::ResolvedPanel>, String> {
+        let (respond, response) = channel();
+        let command = WorkerCommand::ResolvePanel {
+            panel_id: panel_id.to_owned(),
+            params: params.clone(),
+            respond,
+        };
+        if self.0.send(command).is_err() {
+            return Ok(None);
+        }
+        response.recv_timeout(wait).unwrap_or(Ok(None))
+    }
+}
+
 impl PluginUiRuntime {
+    pub fn panel_resolver(&self) -> PanelResolver {
+        PanelResolver(self.commands.clone())
+    }
+
     /// Compile-time client graphs normally enter here. Only the client entry
     /// and its compiler-resolved graph are used; the server graph is untouched.
     pub fn start(
@@ -256,6 +292,13 @@ impl PluginUiRuntime {
 
     pub fn diagnostics(&self) -> Vec<PluginUiDiagnostic> {
         lock_shared(&self.shared).diagnostics.clone()
+    }
+
+    /// Drops the diagnostics of what works by now.
+    pub fn forget_diagnostics(&self, settled: impl Fn(&PluginUiDiagnostic) -> bool) {
+        lock_shared(&self.shared)
+            .diagnostics
+            .retain(|diagnostic| !settled(diagnostic));
     }
 
     /// Drains owned events since the previous call. This polling API is
@@ -507,6 +550,11 @@ impl PluginUiRuntime {
     /// What the sidebar shows, for `client.sidebarView`: `<plugin>/<view>`, or the workspace list.
     pub fn set_sidebar_view(&self, selection: Option<&str>) -> Result<(), PluginError> {
         self.send_control(WorkerCommand::SidebarView(selection.map(str::to_owned)))
+    }
+
+    /// The host arranged a workspace whose layout the plugin read.
+    pub fn layouts_changed(&self) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::LayoutsChanged)
     }
 
     /// Publishes the composers the plugin reaches. Components that read them render again, like
@@ -846,6 +894,19 @@ fn worker_main(
             WorkerCommand::Entities(entities) => {
                 worker.set_entities(entities);
             }
+            WorkerCommand::LayoutsChanged => worker.layouts_changed(),
+            WorkerCommand::ResolvePanel {
+                panel_id,
+                params,
+                respond,
+            } => {
+                let resolved =
+                    crate::workspace_layout::resolve_for(&panel_id, &params, &mut worker.context);
+                let _ = respond.send(resolved.map_err(|error| {
+                    let message = |message: String| PluginError::job("panel params", message);
+                    js_error_as_plugin("panel params", &error, message).to_string()
+                }));
+            }
             WorkerCommand::SidebarView(selection) => {
                 worker.set_sidebar_view(selection.as_deref());
             }
@@ -1053,7 +1114,7 @@ impl ClientWorker {
             record_error(
                 &self.state,
                 PluginUiDiagnosticKind::Render,
-                "workspace panel render",
+                PANEL_RENDER,
                 error,
             );
         }
@@ -1254,6 +1315,7 @@ impl ClientWorker {
                             || (instance.input.workspace_id == input.workspace_id
                                 && instance.input.agent_id == input.agent_id
                                 && instance.input.location == input.location
+                                && instance.input.tab.instance == input.tab.instance
                                 && file_tab(&instance.input) == file_tab(&input)))
                         && timeline.as_ref().is_none_or(|(item, _)| {
                             instance.timeline.as_ref().is_some_and(|(old, _)| {
@@ -1341,7 +1403,7 @@ impl ClientWorker {
             let (component, revision_input, panel_id, timeline, composer) = {
                 let Some(instance) = state.instances.get_mut(&instance_id) else {
                     return Err(PluginError::job(
-                        "workspace panel render",
+                        PANEL_RENDER,
                         format!("component instance {instance_id} is unavailable"),
                     ));
                 };
@@ -1394,6 +1456,9 @@ impl ClientWorker {
             if let Some(file) = &input.file {
                 crate::file_panel::extend_props(&props, file, instance_id, context)?;
             }
+            if kind == Some(crate::host::RegistrationKind::WorkspacePanel) {
+                crate::workspace_layout::extend_props(&props, &panel_id, &input, context)?;
+            }
             Ok(props)
         });
         let call_result = props.and_then(|props| {
@@ -1403,15 +1468,15 @@ impl ClientWorker {
         let mut event_handlers = BTreeMap::new();
         let render_result = (|| {
             let value = call_result.map_err(|error| {
-                js_error_as_plugin("workspace panel render", &error, |message| {
-                    PluginError::job("workspace panel render", message)
+                js_error_as_plugin(PANEL_RENDER, &error, |message| {
+                    PluginError::job(PANEL_RENDER, message)
                 })
             })?;
-            pump_jobs(&mut self.context, &self.executor, "workspace panel render")?;
+            pump_jobs(&mut self.context, &self.executor, PANEL_RENDER)?;
             neutralize_root(value, instance_id, &mut self.context, &mut event_handlers).map_err(
                 |error| {
-                    js_error_as_plugin("neutral UI conversion", &error, |message| {
-                        PluginError::job("neutral UI conversion", message)
+                    js_error_as_plugin(PANEL_CONVERSION, &error, |message| {
+                        PluginError::job(PANEL_CONVERSION, message)
                     })
                 },
             )
@@ -1465,7 +1530,7 @@ impl ClientWorker {
                 .retain(|(id, path), _| *id != instance_id || pressables.contains(path));
             let Some(instance) = state.instances.get_mut(&instance_id) else {
                 return Err(PluginError::job(
-                    "workspace panel render",
+                    PANEL_RENDER,
                     format!("component instance {instance_id} is unavailable"),
                 ));
             };
@@ -1624,8 +1689,8 @@ impl ClientWorker {
         Ok(())
     }
 
-    /// A row badge or pill item that starts failing disappears, and the host hears of a sidebar
-    /// view; other surfaces keep their last tree.
+    /// A row badge or pill item that starts failing disappears. The host hears of the others,
+    /// which keep their last tree.
     fn clear_failed_item(&mut self, instance_id: u64, error: &PluginError) {
         let mut state = self.state.0.borrow_mut();
         let state = &mut *state;
@@ -1655,6 +1720,12 @@ impl ClientWorker {
                 .workspace_row_badge_items
                 .contains_key(&instance.registration_id)
         {
+            let message = error.to_string();
+            let event = PluginUiEvent::PanelRenderFailed {
+                instance_id,
+                message,
+            };
+            emit_event(&state.shared, event);
             return;
         }
         let tree = NeutralUiTree {
@@ -2062,6 +2133,19 @@ impl ClientWorker {
         self.render_dirty_instances(false);
     }
 
+    fn layouts_changed(&mut self) {
+        const PHASE: &str = "workspace layout change";
+        let told = crate::workspace_layout::changed(&mut self.context)
+            .map_err(|error| {
+                js_error_as_plugin(PHASE, &error, |message| PluginError::job(PHASE, message))
+            })
+            .and_then(|()| pump_jobs(&mut self.context, &self.executor, PHASE));
+        if let Err(error) = told {
+            record_error(&self.state, PluginUiDiagnosticKind::Job, PHASE, &error);
+        }
+        self.render_dirty_instances(false);
+    }
+
     fn open_notification(&mut self, opened: &crate::PluginNotificationOpened) {
         const PHASE: &str = "notification open";
         let context = &mut self.context;
@@ -2366,9 +2450,9 @@ fn command_context(
             properties.push(("agent", agent));
             agent_id = Some(id.clone());
         }
-        let layout = crate::host::create_workspace_layout_handle(id, context)?;
+        let layout = crate::workspace_layout::handle(id, context)?;
         properties.push(("workspace", workspace));
-        properties.push(("workspaceLayout", layout.into()));
+        properties.push(("workspaceLayout", layout));
     }
     let paseo = HostStateHandle::get(context)?
         .0
@@ -2860,7 +2944,8 @@ fn create_panel_props(
         input.agent_id.as_deref().unwrap_or(""),
         input.location
     );
-    let tab_id = file_tab(input).unwrap_or(&tab_id);
+    let layout_id = Some(input.tab.id.as_str()).filter(|id| !id.is_empty());
+    let tab_id = file_tab(input).or(layout_id).unwrap_or(&tab_id);
     let tab = crate::file_panel::tab(tab_id, input.tab_state.as_ref(), instance_id, context)?;
     let mut props = ObjectInitializer::new(context);
     if !input.workspace_id.is_empty() {
@@ -3402,6 +3487,18 @@ fn runtime_limit_error(phase: impl Into<String>, error: &JsError) -> Option<Plug
         limit_name,
         format!("{limit}; configured {budget}"),
     ))
+}
+
+const PANEL_RENDER: &str = "workspace panel render";
+const PANEL_CONVERSION: &str = "neutral UI conversion";
+
+/// Whether a component could not be drawn, rather than its event handler having failed.
+pub fn is_render_error(error: &PluginError) -> bool {
+    matches!(
+        error,
+        PluginError::Job { phase, .. } | PluginError::ExecutionLimit { phase, .. }
+            if phase == PANEL_RENDER || phase == PANEL_CONVERSION
+    )
 }
 
 fn js_error_as_plugin(

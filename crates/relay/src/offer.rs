@@ -7,6 +7,7 @@ use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use url::Url;
 
 pub const DEFAULT_RELAY_ENDPOINT: &str = "relay.paseo.sh:443";
@@ -277,6 +278,36 @@ impl Offer {
         url
     }
 
+    /// The daemon's key for people to compare (upstream `formatDaemonKeyFingerprint`): its own
+    /// characters in groups of four, of a long key only the first and last eight.
+    pub fn key_fingerprint(&self) -> String {
+        let key = self.daemon_public_key_b64.chars();
+        let key: Vec<char> = key.filter(char::is_ascii_alphanumeric).collect();
+        let group = |part: &[char]| {
+            let groups: Vec<String> = part.chunks(4).map(|four| four.iter().collect()).collect();
+            groups.join(" ")
+        };
+        if key.len() <= 16 {
+            return group(&key);
+        }
+        format!("{} … {}", group(&key[..8]), group(&key[key.len() - 8..]))
+    }
+
+    /// Tells keys apart without giving them away: a key is part of what lets one in.
+    pub fn key_hash(&self) -> String {
+        hash(&[self.daemon_public_key_b64.trim()])
+    }
+
+    /// The same for the whole way to the daemon (upstream `relayHostConnectionEquals`).
+    pub fn connection_hash(&self) -> String {
+        hash(&[
+            &self.relay.endpoint,
+            if self.use_tls() { "tls" } else { "" },
+            self.daemon_public_key_b64.trim(),
+            self.relay.route_id.as_deref().unwrap_or_default(),
+        ])
+    }
+
     fn use_tls(&self) -> bool {
         // Offers from before `useTls` were for the hosted relay.
         self.relay
@@ -290,6 +321,10 @@ impl Offer {
         socket_url(&self.relay.endpoint, self.use_tls(), name, "client", None)
             .expect("the endpoint was checked")
     }
+}
+
+fn hash(parts: &[&str]) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(json!(parts).to_string()))
 }
 
 pub(crate) fn percent_decode(text: &str) -> Option<String> {
@@ -324,6 +359,38 @@ mod tests {
             protected: true,
             invite: None,
         }
+    }
+
+    #[test]
+    fn keys_and_ways_to_a_daemon_are_compared_without_showing_them() {
+        let own = offer();
+        assert_eq!(own.key_fingerprint(), "q83v ASNF … vASN FZ4k");
+        let changed = |change: fn(&mut Offer)| {
+            let mut other = offer();
+            change(&mut other);
+            (
+                other.key_hash() == own.key_hash(),
+                other.connection_hash() == own.connection_hash(),
+            )
+        };
+        assert_eq!(changed(|_| {}), (true, true));
+        assert_eq!(changed(|own| own.relay.use_tls = None), (true, true));
+        assert_eq!(changed(|own| own.invite = Some("i".into())), (true, true));
+        assert_eq!(
+            changed(|own| own.relay.use_tls = Some(false)),
+            (true, false)
+        );
+        assert_eq!(
+            changed(|own| own.relay.endpoint = "other:443".into()),
+            (true, false)
+        );
+        assert_eq!(
+            changed(|own| own.daemon_public_key_b64 = "short".into()),
+            (false, false)
+        );
+        let mut short = offer();
+        short.daemon_public_key_b64 = "ab+cdefg/h=".into();
+        assert_eq!(short.key_fingerprint(), "abcd efgh");
     }
 
     fn read(input: &str) -> Option<(Offer, Option<String>)> {

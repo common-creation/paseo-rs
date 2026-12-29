@@ -8,6 +8,7 @@ use rune::{
 };
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, context_menu};
 
+use super::workspace_card::with_card;
 use super::{Chrome, ScrollBarExt, icon_button};
 use crate::command_center::{self, CommandTab};
 use crate::i18n::{Lang, tr, tr_en, trf};
@@ -16,8 +17,8 @@ use crate::preferences::{
     WorkspaceTitleSource,
 };
 use crate::sidebar_actions::{
-    self, PINNED_GROUP, new_workspace_in, open_history, open_host_workspace, open_hosts,
-    open_row_menu, open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
+    self, PINNED_GROUP, new_workspace_in, open_host_workspace, open_hosts, open_row_menu,
+    open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
 use crate::sidebar_layout::{
@@ -27,7 +28,7 @@ use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
     PullRequestHint, StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count,
     effective_status, format_pct, identity_color_index, pinned_usage, project_initial,
-    usage_reset_label,
+    usage_reset_text,
 };
 use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
 use crate::sidebar_project_menu as project_menu;
@@ -106,7 +107,7 @@ fn separator(t: &Theme) -> El {
 }
 
 /// The sidebar toggle next to the traffic lights (upstream `WindowSidebarMenuToggle`).
-pub(super) fn sidebar_toggle(state: &State, t: &Theme) -> El {
+pub(crate) fn sidebar_toggle(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let label = if state.sidebar_open {
         tr(lang, "サイドバーを閉じる")
@@ -1072,7 +1073,7 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
     }
 
     let pending = &state.history_controls.recovery.restoring;
-    for ws in &state.sidebar_archived {
+    for ws in state.sidebar_archived.iter().take(3) {
         let id = ws.workspace_id.clone();
         let label = if pending.as_ref().is_some_and(|(target, _)| target == &id) {
             tr(lang, "アーカイブを解除中")
@@ -1146,10 +1147,7 @@ fn recently_archived(state: &State, t: &Theme) -> Option<El> {
                 false,
                 t,
             )
-            .on_press(|state: &mut State| {
-                state.history_controls.query = rune::TextEdit::new("");
-                open_history(state);
-            }),
+            .on_press_tx(crate::command_center::open_archived),
         ),
     )
 }
@@ -1858,7 +1856,8 @@ fn workspace_row(
         && if selecting {
             archive::selected(state, &workspace.id)
         } else {
-            workspace.id == state.selected_workspace
+            // An archived workspace has no row of its own.
+            workspace.id == state.selected_workspace && state.page != Page::ArchivedWorkspace
         };
     let busy = current && archive::row_busy(state, workspace);
     let bucket = effective_status(workspace);
@@ -1946,7 +1945,8 @@ fn workspace_row(
     let rename = current
         .then(|| sidebar_rows::rename_field(state, workspace, t, kit))
         .flatten();
-    let actions = current && !selecting && !busy && rename.is_none();
+    let renaming = rename.is_some();
+    let actions = current && !selecting && !busy && !renaming;
     let menu_open = current
         && state
             .row_menu
@@ -2113,7 +2113,7 @@ fn workspace_row(
         .child(if busy { slot.opacity(0.5) } else { slot })
         .child(if busy { content.opacity(0.5) } else { content });
     if busy {
-        return entry.child(
+        let entry = entry.child(
             el().key(format!("{row_key}-archiving"))
                 .label(tr(lang, "アーカイブ中..."))
                 .pin(None, Some(8.0), Some(8.0), None)
@@ -2122,6 +2122,7 @@ fn workspace_row(
                 .fill(backdrop)
                 .child(rune_kit::Loader::new().size(14.0).build(kit)),
         );
+        return with_card(state, workspace, host, &row_key, entry, true, t, kit, layer);
     }
     if actions {
         if shortcut.is_none() {
@@ -2145,7 +2146,11 @@ fn workspace_row(
             entry = drop_target(entry.drag_payload(target.clone()), target, cx);
         }
     }
-    let entry = entry.on_press_tx(move |state: &mut State, tx| {
+    // Upstream opens a row as the mouse goes down, and selects on the click.
+    if !archive::selecting(state) {
+        entry = entry.press_on_down();
+    }
+    let mut entry = entry.on_press_tx(move |state: &mut State, tx| {
         let mods = tx.mods();
         let shift =
             mods.shift && (archive::selecting(state) || !(mods.ctrl || mods.cmd || mods.logo));
@@ -2158,14 +2163,16 @@ fn workspace_row(
         }
     });
     if current {
-        entry.on_secondary_press(
+        entry = entry.on_secondary_press(
             move |state: &mut State, point: PointerPress, _tx: &mut Tx| {
                 open_row_menu(state, &secondary_id, Some(point));
             },
-        )
-    } else {
-        entry
+        );
     }
+    let no_card = selecting || renaming || menu_open || state.sidebar_drop.is_some();
+    with_card(
+        state, workspace, host, &row_key, entry, no_card, t, kit, layer,
+    )
 }
 
 /// The row's "…" (upstream kebab): over the trailing slot while the row is hovered.
@@ -2413,6 +2420,30 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         return None;
     }
     let sources = pinned_usage(&state.usage_reports, &state.settings.usage, lang);
+    let line = || {
+        row()
+            .key("sidebar-usage-row")
+            .role("button")
+            .focusable(true)
+            .w_full()
+            .min_h(28.0)
+            .px(8.0)
+            .py(4.0)
+            .center_y()
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .hover_fill(t.surface_sidebar_hover)
+            .on_press(toggle_usage_popover)
+    };
+    if state.usage_pending() {
+        // As many lines as the item had last, so its values land without moving the footer.
+        let lines = (0..state.usage_lines).map(|_| usage_skeleton(t));
+        return Some(
+            line()
+                .label(tr(lang, "使用状況"))
+                .child(col().key("sidebar-usage-skeleton").gap(4.0).children(lines)),
+        );
+    }
     if sources.is_empty() {
         return Some(
             nav_row(
@@ -2422,7 +2453,11 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
                 false,
                 t,
             )
-            .on_press(toggle_usage_popover),
+            .on_press(toggle_usage_popover)
+            .on_layout_tx(|state: &mut State, _, tx| {
+                state.remember_usage_lines(1);
+                tx.live_only();
+            }),
         );
     }
     let summary = sources
@@ -2435,20 +2470,12 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let mut line = row()
-        .key("sidebar-usage-row")
-        .role("button")
+    let mut line = line()
         .label(trf(lang, "使用状況: {0}", &[&summary]))
-        .focusable(true)
-        .w_full()
-        .min_h(28.0)
-        .px(8.0)
-        .py(4.0)
-        .center_y()
-        .radius(8.0)
-        .clip_rounded(8.0)
-        .hover_fill(t.surface_sidebar_hover)
-        .on_press(toggle_usage_popover);
+        .on_layout_tx(|state: &mut State, [_, _, _, height], tx| {
+            state.remember_usage_lines(if height > 36.0 { 2 } else { 1 });
+            tx.live_only();
+        });
     // The footer and row each have 8 pt horizontal padding.
     let available = rune::memo::layout_with("sidebar-footer", |r| r[2])
         .unwrap_or_else(|| state.visible_sidebar_width())
@@ -2473,6 +2500,33 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         push_usage_source(&mut line, state, index == 0, source, layout, t);
     }
     Some(line)
+}
+
+/// Upstream `UsageSummarySkeletonLine`: in place of a line, two accounts with a meter each.
+fn usage_skeleton(t: &Theme) -> El {
+    let shape = |width: f32, height: f32, radius: f32| {
+        el().size(width, height)
+            .radius(radius)
+            .fill(t.surface3)
+            .sequence(rune::Sequence::new(super::PULSE).repeating().fps(30.0))
+    };
+    let source = || {
+        row()
+            .center_y()
+            .child(shape(
+                metrics::ICON_SM,
+                metrics::ICON_SM,
+                metrics::ICON_SM / 2.0,
+            ))
+            .child(shape(36.0, 4.0, 2.0).ml(6.0))
+            .child(shape(24.0, 10.0, 4.0).ml(METER_GAP))
+    };
+    row()
+        .h(16.0)
+        .center_y()
+        .gap(12.0)
+        .child(source())
+        .child(source())
 }
 
 fn usage_pin_button(lang: Lang, key: String, pin: UsagePin, pins: &[UsagePin], t: &Theme) -> El {
@@ -2538,7 +2592,7 @@ fn usage_metric(
     if let Some(pct) = percent {
         item.push_child(meter(pct, tone_color(tone, t), t).w_full());
     }
-    if let Some(label) = reset.and_then(|r| usage_reset_label(r, now, lang)) {
+    if let Some(label) = reset.and_then(|r| usage_reset_text(r, now, lang)) {
         item.push_child(
             text(label)
                 .font(type_scale::sm())
@@ -3042,7 +3096,8 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         let rows = col().key(key).w_full().px(8.0).py(6.0).mb(1.0).gap(4.0);
         rows.children(children)
     };
-    if let Some(callout) = super::update::callout(state, t) {
+    let callout = super::update::callout(state, t);
+    if let Some(callout) = callout.or_else(|| crate::worktree_callout::view(state, t)) {
         footer.push_child(callout);
     }
     if !item_rows.is_empty() {
@@ -3054,9 +3109,8 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     footer.child(icons_line)
 }
 
-/// Upstream `SidebarHelpMenu`: the 問題を報告 links (Discord, GitHub issue) and the app's name
-/// and version. Upstream's ヘルプ section (keyboard shortcuts, 新着情報, 診断を実行) and the hosts'
-/// daemon versions are not offered (see issues #172–#178).
+/// Upstream `SidebarHelpMenu`: the ヘルプ dialogs, the 問題を報告 links and the versions of the app
+/// and of the hosts' daemons.
 fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::Help);
@@ -3107,9 +3161,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new(tr(lang, "新着情報"))
                 .key("sidebar-help-changelog")
                 .icon(&icons::GIFT)
-                .on_select(|state: &mut State| {
-                    sidebar_actions::open_help_link(state, sidebar_actions::CHANGELOG_URL);
-                }),
+                .on_select(crate::changelog::open),
         )
         .item(
             MenuItem::new(tr(lang, "診断を実行"))
@@ -3164,7 +3216,6 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
 
 fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     use super::settings::host;
-    use paseo_protocol::HostStatus;
 
     let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::Hosts);
@@ -3184,30 +3235,8 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             .build(kit)
             .key("sidebar-host-search")
             .w_full();
-        let status = match state.connection {
-            ConnectionStatus::Connected { .. } => HostStatus::Online,
-            ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
-            ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
-        };
         let query = state.sidebar_host_search.text.trim().to_lowercase();
-        let options = std::iter::once(None)
-            .chain(
-                state
-                    .connected_hosts
-                    .iter()
-                    .filter(|h| !h.server_id.is_null())
-                    .map(Some),
-            )
-            .filter_map(|h| {
-                host::option(
-                    state,
-                    h,
-                    status,
-                    t,
-                    &query,
-                    sidebar_actions::open_host_settings,
-                )
-            });
+        let options = host::options(state, t, &query, None, sidebar_actions::open_host_settings);
         picker = picker.child(search).child(
             col()
                 .w_full()
@@ -3246,7 +3275,7 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit, layer)
 }
 
-pub(super) fn connection_status(state: &State, t: &Theme) -> El {
+pub(crate) fn connection_status(state: &State, t: &Theme) -> El {
     host_button(state, t).on_press(sidebar_actions::manage_hosts)
 }
 

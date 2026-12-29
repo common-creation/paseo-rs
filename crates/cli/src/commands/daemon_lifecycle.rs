@@ -535,7 +535,9 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
             // Shutdown removes the lock before startup republishes the listener.
             let listen = match &target {
                 DaemonTarget::Instance { home } => {
-                    let Some(address) = live_lock(home)?.and_then(|lock| lock.listen) else {
+                    let lock = live_lock(home)?;
+                    let address = lock.as_ref().and_then(paseo_client::connect_address);
+                    let Some(address) = address.map(str::to_owned) else {
                         sleep(POLL).await;
                         continue;
                     };
@@ -732,16 +734,10 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             .ok_or_else(|| {
                 CliError::new("INVALID_PID", "Refusing to stop invalid supervisor PID")
             })?;
-        if record.desktop_managed == Some(true) {
-            return Err(CliError::new(
-                "DESKTOP_MANAGED_DAEMON",
-                "The daemon runs inside the Paseo.rs desktop app. Quit the app to stop it. The daemon shares the app's process, so signalling it would terminate the app.",
-            ));
-        }
-        if keep_terminals {
-            let listen = record
-                .listen
-                .as_deref()
+        // An older app runs the daemon inside its own process, which a signal would end. Asked, such
+        // a daemon refuses.
+        if keep_terminals || record.desktop_managed == Some(true) {
+            let listen = paseo_client::connect_address(record)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     CliError::new(
@@ -757,7 +753,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 &crate::home::normalize_host_target(listen)?,
                 &home,
                 &format!("home {}", home.display()),
-                true,
+                keep_terminals,
                 deadline,
                 Some((home.as_path(), record)),
             )
@@ -801,6 +797,14 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             tokio::task::spawn_blocking(move || paseo_daemon::close_leftover_terminals(&home))
                 .await
                 .unwrap_or_default();
+        let (unconfirmed, retired): (Vec<_>, Vec<_>) =
+            unconfirmed.into_iter().partition(|terminal| terminal.kept);
+        for terminal in retired {
+            eprintln!(
+                "Warning: pid {} may be a terminal that still runs: {}",
+                terminal.pid, terminal.detail
+            );
+        }
         confirm_terminal_cleanup(Some(&json!(unconfirmed)), global)?;
     }
     let action = if lock.is_some() {
@@ -849,6 +853,7 @@ mod tests {
             hostname: "localhost".into(),
             uid: 501.0,
             listen: Some("127.0.0.1:1".into()),
+            owner_endpoint: None,
             server_id: None,
             desktop_managed: None,
             heartbeat: None,

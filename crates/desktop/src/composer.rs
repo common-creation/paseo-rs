@@ -7,6 +7,8 @@
 //! "新しいエージェント" tab, or a workspace without agents) keeps its choices until the first
 //! message creates the agent with them.
 
+pub(crate) mod auto_attach;
+pub(crate) mod form_host;
 pub(crate) mod plugin;
 mod profiles;
 pub(crate) mod provider_switch;
@@ -37,7 +39,7 @@ use paseo_protocol::{
 };
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
-use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
+use crate::bridge::{BranchQuery, BranchReply, BridgeCommand, UploadSource};
 use crate::composer::plugin::ChangeReply;
 use crate::composer::provider_switch::SwitchEdits;
 use crate::i18n::{Lang, tr, trf};
@@ -51,6 +53,9 @@ use crate::state::{
 pub(crate) const FAILED_TO_CREATE_AGENT: &str = "エージェントの作成に失敗しました";
 /// Upstream ja `composer.errors.failedToSend`.
 pub(crate) const FAILED_TO_SEND: &str = "メッセージの送信に失敗しました";
+/// Upstream `sendConnectionLost`.
+pub(crate) const SEND_UNCONFIRMED: &str =
+    "接続が切断されました。Paseo はメッセージが送信されたことを確認できませんでした。";
 
 /// Default provider on a paseo-rs daemon.
 pub const PROVIDER_CLAUDE: &str = "claude";
@@ -101,6 +106,18 @@ pub struct ForkProject {
     pub branch: Option<String>,
 }
 
+impl From<crate::sidebar_model::ProjectInfo> for ForkProject {
+    fn from(project: crate::sidebar_model::ProjectInfo) -> Self {
+        Self {
+            id: project.id,
+            name: project.name,
+            checkout: project.root_path,
+            is_git: false,
+            branch: None,
+        }
+    }
+}
+
 impl From<&ProjectPlacement> for ForkProject {
     fn from(project: &ProjectPlacement) -> Self {
         Self {
@@ -134,8 +151,16 @@ pub struct WorktreeChoices {
     pub checkout: bool,
     pub selected_ref: Option<String>,
     pub default_ref: Option<String>,
-    pub pull_request: Option<(u64, Option<String>)>,
+    pub pull_request: Option<StartPullRequest>,
     pub branch_name: String,
+}
+
+/// The change request that a new workspace starts from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StartPullRequest {
+    pub forge: String,
+    pub number: u64,
+    pub project_path: Option<String>,
 }
 
 #[derive(Default)]
@@ -146,12 +171,17 @@ pub(crate) struct BranchInputs {
     pub prs: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
     pr_pending: bool,
     pr_attachment: Option<u64>,
+    /// The prompt named a change request after the start was last chosen: the workspace starts
+    /// from it (upstream `allowAutoPrSelection`).
+    auto_pr: bool,
     pub suggestions: BranchReply<Vec<String>>,
     pub validation: BranchReply<()>,
     default_pending: Option<BranchReply<Option<String>>>,
     suggestions_pending: bool,
     validation_pending: bool,
     pub checkout: bool,
+    /// The user wants a new branch from a change request, not to work on it directly.
+    pub pr_new_branch: bool,
 }
 
 pub(crate) fn default_base_ref(
@@ -211,9 +241,11 @@ impl NewWorkspaceForm {
         if self.has_no_project() {
             return WorkspaceCreateSource::ManagedDirectory {};
         }
-        let ref_name = self
-            .resolved_ref()
-            .and_then(|name| NonEmptyString::new(name).ok());
+        let ref_name = match &self.worktree.pull_request {
+            Some(_) => self.worktree.selected_ref.clone(),
+            None => self.resolved_ref(),
+        }
+        .and_then(|name| NonEmptyString::new(name).ok());
         let ForkProject { id, checkout, .. } = self.project;
         let project_id = (!id.is_empty() && !id.starts_with('/')).then_some(id);
         match self.isolation {
@@ -239,13 +271,18 @@ impl NewWorkspaceForm {
                     ref_name,
                     base_branch: None,
                     branch_name,
-                    github_pr_number: choices.pull_request.as_ref().map(|pr| pr.0),
-                    checkout_source: choices.pull_request.map(|(number, project_path)| {
+                    // Hosts without `checkout_source` know GitHub's only.
+                    github_pr_number: choices
+                        .pull_request
+                        .as_ref()
+                        .filter(|pr| pr.forge == "github")
+                        .map(|pr| pr.number),
+                    checkout_source: choices.pull_request.map(|pr| {
                         paseo_protocol::ChangeRequestCheckoutSource {
                             kind: paseo_protocol::ChangeRequestKindLiteral,
-                            forge: Some("github".into()),
-                            number,
-                            project_path,
+                            forge: Some(pr.forge),
+                            number: pr.number,
+                            project_path: pr.project_path,
                         }
                     }),
                     worktree_slug: None,
@@ -455,6 +492,16 @@ pub enum AttachmentKind {
         subtitle: Option<String>,
     },
     Image(ComposerImage),
+    /// An element of a browser tab's page, which goes with its picture.
+    BrowserElement {
+        value: Box<AgentAttachment>,
+        screenshot: Option<ComposerImage>,
+        /// Where the page shows its number.
+        url: String,
+        selector: String,
+        /// The same for each time the element was attached with the same comment.
+        identity: String,
+    },
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
         path: PathBuf,
@@ -552,6 +599,10 @@ impl SendDispatch {
 
     pub(crate) fn withdrawn(&self) -> bool {
         self.state.load(Ordering::Relaxed) == Self::WITHDRAWN
+    }
+
+    fn dispatched(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == Self::DISPATCHED
     }
 
     pub(crate) fn try_dispatch(&self) -> bool {
@@ -937,11 +988,6 @@ pub(crate) fn choose_workspace_isolation(
         && form.project.is_git
     {
         form.isolation = isolation;
-        if isolation == WorkspaceIsolation::Directory && form.worktree.pull_request.is_some() {
-            form.worktree.selected_ref = None;
-            form.worktree.checkout = false;
-            clear_workspace_pr(state, key);
-        }
         state.compose.branches.entry(key.clone()).or_default();
         request_default_base(state, key);
     }
@@ -981,10 +1027,33 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     } else {
         state.projects.iter().find(|p| p.id == id)
     };
-    let Some(project) = project else {
+    let Some(project) = project.cloned() else {
         return;
     };
-    let is_git = !project.non_git && project_is_git(state, id);
+    let unplaced = form_host::is_unplaced(state, key);
+    let Some(form) = workspace_form_mut(state, key) else {
+        return;
+    };
+    let chosen = if id.is_empty() {
+        form.has_no_project()
+    } else {
+        form.project.id == id
+    };
+    if chosen && !unplaced || state.compose.creating.contains_key(key) {
+        return;
+    }
+    if unplaced {
+        state.compose.unplaced = None;
+    }
+    set_form_project(state, key, &project);
+}
+
+fn set_form_project(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    project: &crate::sidebar_model::ProjectInfo,
+) {
+    let is_git = !project.non_git && project_is_git(state, &project.id);
     let Some(setup) = state
         .compose
         .drafts
@@ -996,14 +1065,6 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     let Some(form) = setup.new_workspace.as_mut() else {
         return;
     };
-    let chosen = if id.is_empty() {
-        form.has_no_project()
-    } else {
-        form.project.id == id
-    };
-    if chosen || state.compose.creating.contains_key(key) {
-        return;
-    }
     setup.cwd.clone_from(&project.root_path);
     form.project = ForkProject {
         id: project.id.clone(),
@@ -1018,10 +1079,15 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
     form.worktree = WorktreeChoices::default();
     form.metadata.clear();
     clear_workspace_pr(state, key);
-    state
-        .compose
-        .branches
-        .insert(key.clone(), BranchInputs::default());
+    // Those of the other repository, whoever attached them.
+    if let Some(list) = state.compose.attachments.get_mut(key) {
+        list.retain(|a| !auto_attach::reference(a).is_some_and(|own| own.change_request));
+    }
+    let inputs = state.compose.branches.entry(key.clone()).or_default();
+    *inputs = BranchInputs {
+        pr_new_branch: inputs.pr_new_branch,
+        ..Default::default()
+    };
     request_default_base(state, key);
 }
 
@@ -1043,12 +1109,10 @@ pub(crate) fn clear_workspace_pr(state: &mut State, key: &ComposerDraftKey) {
     if let Some(form) = workspace_form_mut(state, key) {
         form.worktree.pull_request = None;
     }
-    if let Some(id) = state
-        .compose
-        .branches
-        .get_mut(key)
-        .and_then(|inputs| inputs.pr_attachment.take())
-        && let Some(list) = state.compose.attachments.get_mut(key)
+    if let Some(id) = state.compose.branches.get_mut(key).and_then(|inputs| {
+        inputs.auto_pr = false;
+        inputs.pr_attachment.take()
+    }) && let Some(list) = state.compose.attachments.get_mut(key)
     {
         list.retain(|attachment| attachment.id != id);
     }
@@ -1061,12 +1125,10 @@ pub(crate) fn choose_workspace_pr(
     checkout: bool,
 ) {
     clear_workspace_pr(state, key);
-    let Some(form) = workspace_form_mut(state, key) else {
+    start_from_pr(state, key, &item, checkout);
+    if workspace_form_mut(state, key).is_none() || auto_attach::attached(state, key, &item) {
         return;
-    };
-    form.worktree.selected_ref = item.head_ref_name.as_value().cloned();
-    form.worktree.pull_request = Some((item.number, item.project_path.clone()));
-    form.worktree.checkout = checkout;
+    }
     attach_forge(state, key, item);
     state
         .compose
@@ -1074,6 +1136,23 @@ pub(crate) fn choose_workspace_pr(
         .entry(key.clone())
         .or_default()
         .pr_attachment = state.compose.attachments[key].last().map(|a| a.id);
+}
+
+fn start_from_pr(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    item: &paseo_protocol::ForgeSearchItem,
+    checkout: bool,
+) {
+    if let Some(form) = workspace_form_mut(state, key) {
+        form.worktree.selected_ref = item.head_ref_name.as_value().cloned();
+        form.worktree.pull_request = Some(StartPullRequest {
+            forge: item.forge.clone().unwrap_or_else(|| "github".into()),
+            number: item.number,
+            project_path: item.project_path.clone().filter(|path| !path.is_empty()),
+        });
+        form.worktree.checkout = checkout;
+    }
 }
 
 pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate: bool) {
@@ -1372,7 +1451,9 @@ pub(crate) fn prompt_display<'a>(
                     AgentAttachment::UploadedFile { role: None, .. }
                 )
             }
-            AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => false,
+            AttachmentKind::Image(_)
+            | AttachmentKind::BrowserElement { .. }
+            | AttachmentKind::WorkspaceFile { .. } => false,
         })
     {
         let names = attachments
@@ -1581,7 +1662,10 @@ pub struct ComposerStore {
     pub(crate) pane_toolbar_press: Option<u64>,
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
+    pub(crate) auto_attach: auto_attach::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
+    /// The picked page elements waiting for a message, by workspace. Its chats show copies.
+    pub(crate) browser_elements: Vec<(String, ComposerAttachment)>,
     /// The choices of new agents, and under an agent's own key those of the provider its next
     /// message moves it to (see [`provider_switch`]).
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
@@ -1596,6 +1680,7 @@ pub struct ComposerStore {
     /// The profiles of every host whose config was read.
     pub(crate) host_profiles: BTreeMap<String, Vec<paseo_core::config::AgentProfile>>,
     pub(crate) branches: BTreeMap<ComposerDraftKey, BranchInputs>,
+    pub(crate) unplaced: Option<form_host::Unplaced>,
     /// Optimistic control changes per agent id.
     pub overlays: BTreeMap<String, ConfigOverlay>,
     catalogs: Vec<ProviderCatalog>,
@@ -1672,9 +1757,12 @@ impl Default for ComposerStore {
             fullscreen: false,
             fullscreen_owners: BTreeSet::new(),
             completion: Default::default(),
+            auto_attach: Default::default(),
             attachments: BTreeMap::new(),
+            browser_elements: Vec::new(),
             drafts: BTreeMap::new(),
             branches: BTreeMap::new(),
+            unplaced: None,
             overlays: BTreeMap::new(),
             catalogs: Vec::new(),
             catalog_key: None,
@@ -1764,7 +1852,7 @@ impl ComposerStore {
         self.waker.clone()
     }
 
-    fn next_attachment_id(&mut self) -> u64 {
+    pub(crate) fn next_attachment_id(&mut self) -> u64 {
         let id = self.next_attachment_id;
         self.next_attachment_id += 1;
         id
@@ -1791,7 +1879,9 @@ impl ComposerStore {
     pub(crate) fn reset_for_live(&mut self) {
         self.fullscreen_owners.clear();
         self.completion = Default::default();
+        self.auto_attach = Default::default();
         self.attachments.clear();
+        self.browser_elements.clear();
         self.drafts.clear();
         self.sent_switches.clear();
         self.switch_edits.clear();
@@ -1838,6 +1928,7 @@ impl ComposerStore {
         self.drop_attachments(key);
         self.drafts.remove(key);
         self.branches.remove(key);
+        self.auto_attach.forget(key);
         self.creation_ids.remove(key);
         self.resends.remove(key);
         self.restored.remove(key);
@@ -1850,7 +1941,11 @@ impl ComposerStore {
         }
     }
 
-    fn record_attachments(&mut self, message_id: String, mut attachments: Vec<ComposerAttachment>) {
+    pub(crate) fn record_attachments(
+        &mut self,
+        message_id: String,
+        mut attachments: Vec<ComposerAttachment>,
+    ) {
         self.drop_thumbnails(&attachments);
         // Timeline images have their own thumbnails. Keep local chip metadata,
         // including the plugin source id that never went over the wire.
@@ -1858,9 +1953,40 @@ impl ComposerStore {
             !matches!(attachment.kind, AttachmentKind::Image(_))
                 && attachment.restored_image_path().is_none()
         });
+        for attachment in &mut attachments {
+            if let AttachmentKind::BrowserElement { screenshot, .. } = &mut attachment.kind {
+                *screenshot = None;
+            }
+        }
         if !attachments.is_empty() {
             self.recorded_attachments.insert(message_id, attachments);
         }
+    }
+
+    /// Takes what `key`'s message leaves with.
+    pub(crate) fn take_attachments(&mut self, key: &ComposerDraftKey) -> Vec<ComposerAttachment> {
+        let taken = self.attachments.remove(key).unwrap_or_default();
+        for attachment in &taken {
+            self.drop_browser_element(attachment);
+        }
+        taken
+    }
+
+    /// An element one chat sent or dropped leaves the others as well, however often it was
+    /// attached (upstream `removeWorkspaceAttachmentsMatching`).
+    fn drop_browser_element(&mut self, attachment: &ComposerAttachment) {
+        let AttachmentKind::BrowserElement { identity, .. } = &attachment.kind else {
+            return;
+        };
+        let other = |shown: &ComposerAttachment| {
+            !matches!(&shown.kind, AttachmentKind::BrowserElement { identity: of, .. }
+                if of == identity)
+        };
+        self.browser_elements.retain(|(_, element)| other(element));
+        self.attachments.retain(|_, attachments| {
+            attachments.retain(other);
+            !attachments.is_empty()
+        });
     }
 
     pub(crate) fn drop_attachments(&mut self, key: &ComposerDraftKey) {
@@ -2254,10 +2380,10 @@ fn model_label(lang: Lang, model: Option<&ModelChoice>, id: Option<&str>, loadin
 /// A new workspace searches its source checkout until the new one exists.
 pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
-    // Forge search is not routed to remote hosts yet; never search the local workspace for a
-    // remote agent's composer (#581).
     if key.is_remote() {
-        return None;
+        let config = &state.remote_view_of(&key)?.session.config;
+        let is_git = config.project.as_ref().is_none_or(|project| project.is_git);
+        return Some(config.cwd.as_str()).filter(|cwd| is_git && !cwd.trim().is_empty());
     }
     let workspace = state.selected_workspace();
     let (cwd, is_git) = if key.is_draft() {
@@ -2575,25 +2701,18 @@ fn agent_controls_view(
         thinking,
         thinking_id,
     } = live_selection(config, catalog, overlay);
-    let modes = if config.modes.is_empty() {
-        catalog
-            .map(|catalog| catalog.modes.clone())
-            .unwrap_or_default()
-    } else {
-        let mut modes = config.modes.clone();
-        for mode in &mut modes {
-            if mode.is_unattended.is_none()
-                && let Some(definition) =
-                    catalog.and_then(|c| c.modes.iter().find(|m| m.id == mode.id))
-            {
-                mode.is_unattended = definition.is_unattended;
-                if definition.color_tier.is_some() {
-                    mode.color_tier.clone_from(&definition.color_tier);
-                }
+    // Only what the agent itself offers (upstream `useLiveAgentModeControl`).
+    let mut modes = config.modes.clone();
+    for mode in &mut modes {
+        if mode.is_unattended.is_none()
+            && let Some(definition) = catalog.and_then(|c| c.modes.iter().find(|m| m.id == mode.id))
+        {
+            mode.is_unattended = definition.is_unattended;
+            if definition.color_tier.is_some() {
+                mode.color_tier.clone_from(&definition.color_tier);
             }
         }
-        modes
-    };
+    }
     let mode_id = overlay
         .and_then(|overlay| overlay.mode.as_ref())
         .map(|(_, mode)| mode.clone())
@@ -3802,6 +3921,10 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     state.compose.cancelling.clear();
     state.compose.cancelling_remote.clear();
     state.compose.completion = Default::default();
+    state.compose.auto_attach.disconnected();
+    if state.open_menu == Some(ShellMenu::ComposerResources) {
+        crate::state::set_open_menu(state, None);
+    }
     state
         .compose
         .retry_images
@@ -3832,8 +3955,9 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     // (several to one composer all come back, oldest first). An accepted send's pending row
     // goes: the next connection reads the timeline again.
     let pending: Vec<u64> = state.compose.pending_sends.keys().copied().collect();
+    let mut unconfirmed = false;
     for send_id in pending {
-        restore_pending_send(state, send_id);
+        unconfirmed |= restore_pending_send(state, send_id);
     }
     for attachments in state.compose.attachments.values_mut() {
         for attachment in attachments.iter_mut() {
@@ -3858,6 +3982,11 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
                 "デーモンとの接続が切れました: {0}",
                 &[reason],
             ),
+        });
+    } else if unconfirmed {
+        state.visible_error = Some(VisibleError {
+            title: tr(state.settings.lang(), FAILED_TO_SEND).to_owned(),
+            message: tr(state.settings.lang(), SEND_UNCONFIRMED).to_owned(),
         });
     } else if reverted {
         state.visible_error = Some(VisibleError {
@@ -3959,12 +4088,54 @@ fn file_name(path: &Path) -> String {
 pub(crate) fn accepts_files(state: &State) -> bool {
     state
         .selected_composer_key()
-        .is_some_and(|key| !state.compose.creating.contains_key(&key))
+        .is_some_and(|key| accepts_files_for(state, &key))
 }
 
-/// Whether an unfocused pane's composer owner takes files now.
+/// Whether an unfocused pane's composer owner takes files now. As upstream's, it does not while
+/// one is uploading.
 pub(crate) fn accepts_files_for(state: &State, key: &ComposerDraftKey) -> bool {
+    let uploading = |attachment: &ComposerAttachment| {
+        matches!(
+            &attachment.kind,
+            AttachmentKind::File {
+                status: UploadStatus::Uploading(_),
+                ..
+            }
+        )
+    };
+    let attachments = state.compose.attachments.get(key);
     !state.compose.creating.contains_key(key)
+        && !attachments.is_some_and(|items| items.iter().any(uploading))
+}
+
+/// A file of a workspace on its way to a chat (upstream `WorkspaceFileDragPayload`).
+#[derive(Clone, Debug)]
+pub(crate) struct DraggedFile {
+    pub(crate) workspace: String,
+    /// The path its attachment has.
+    pub(crate) path: String,
+}
+
+impl DraggedFile {
+    /// Whether the composer takes it: a chat of its own workspace does, a form for a new
+    /// workspace does not.
+    pub(crate) fn fits(&self, state: &State, key: &ComposerDraftKey) -> bool {
+        let form = || {
+            let layout = state.workspace_tabs.get(&self.workspace);
+            let mut tabs = layout
+                .into_iter()
+                .flat_map(|layout| layout.panes())
+                .flat_map(|(pane, _)| &pane.slots);
+            tabs.any(|tab| {
+                matches!(tab, WorkspaceTabSlot::Other(WorkspaceTab::NewWorkspace { id })
+                    if ComposerDraftKey::draft_tab(&self.workspace, *id) == *key)
+            })
+        };
+        !key.is_remote()
+            && key.workspace_id == self.workspace
+            && accepts_files_for(state, key)
+            && !form()
+    }
 }
 
 /// Adds picked, dropped or pasted files to the selected composer.
@@ -4220,7 +4391,11 @@ pub(crate) fn sync_review_attachment(
     push_attachment(state, &key, attachment);
 }
 
-fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: ComposerAttachment) {
+pub(crate) fn push_attachment(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    attachment: ComposerAttachment,
+) {
     state
         .compose
         .attachments
@@ -4242,13 +4417,13 @@ fn start_upload(
         Some(server_id) => BridgeCommand::UploadRemoteFile {
             server_id: server_id.to_owned(),
             attachment_id: attempt,
-            path: path.to_path_buf(),
+            source: UploadSource::File(path.to_path_buf()),
             file_name: name.to_owned(),
             mime_type: mime_type.to_owned(),
         },
         None => BridgeCommand::UploadFile {
             attachment_id: attempt,
-            path: path.to_path_buf(),
+            source: UploadSource::File(path.to_path_buf()),
             file_name: name.to_owned(),
             mime_type: mime_type.to_owned(),
         },
@@ -4535,12 +4710,14 @@ pub(crate) fn remove_attachment(state: &mut State, id: u64) {
             continue;
         }
         if let Some(index) = attachments.iter().position(|a| a.id == id) {
-            removed = Some(attachments.remove(index));
+            removed = Some((key.clone(), attachments.remove(index)));
         }
     }
-    let Some(removed) = removed else {
+    let Some((owner, removed)) = removed else {
         return;
     };
+    state.compose.drop_browser_element(&removed);
+    state.compose.auto_attach.removed(owner, &removed);
     state
         .compose
         .attachments
@@ -4551,6 +4728,9 @@ pub(crate) fn remove_attachment(state: &mut State, id: u64) {
 
 /// The daemon answered an upload.
 pub(crate) fn upload_finished(state: &mut State, id: u64, result: Result<UploadedFile, String>) {
+    if crate::terminal_files::upload_finished(state, id, &result) {
+        return;
+    }
     for attachment in state.compose.attachments.values_mut().flatten() {
         if let AttachmentKind::File { status, .. } = &mut attachment.kind
             && *status == UploadStatus::Uploading(id)
@@ -4721,6 +4901,12 @@ pub(crate) fn outgoing_attachments(
                 ));
             }
             AttachmentKind::Image(image) => images.push(image.clone()),
+            AttachmentKind::BrowserElement {
+                value, screenshot, ..
+            } => {
+                images.extend(screenshot.clone());
+                ready.push((**value).clone());
+            }
             AttachmentKind::File {
                 status: UploadStatus::Uploaded(file),
                 ..
@@ -4737,7 +4923,11 @@ pub(crate) fn can_send(state: &State) -> bool {
     let Some(key) = state.selected_composer_key() else {
         return false;
     };
-    if !state.is_connected() || state.compose.creating.contains_key(&key) {
+    if !state.is_connected()
+        || state.compose.creating.contains_key(&key)
+        || form_host::is_unplaced(state, &key)
+        || state.is_rewinding(&key)
+    {
         return false;
     }
     if key.is_remote() {
@@ -4767,6 +4957,7 @@ pub(crate) fn can_send(state: &State) -> bool {
     {
         let inputs = state.compose.branches.get(&key);
         if form.worktree.selected_ref.is_none()
+            && form.worktree.pull_request.is_none()
             && (form.worktree.checkout || inputs.is_some_and(|i| i.default_pending.is_some()))
         {
             return false;
@@ -4777,6 +4968,9 @@ pub(crate) fn can_send(state: &State) -> bool {
         {
             return false;
         }
+    }
+    if auto_attach::is_resolving(state, &key) {
+        return false;
     }
     let attachments = state.compose.attachments.get(&key);
     if attachments.is_some_and(|attachments| {
@@ -5007,7 +5201,7 @@ fn send_message(
             // Cleared at once, as upstream does, but kept until the daemon accepts the message
             // so a failed send can put it back. Only direct sends show a pending row. The
             // attachments leave the composer before it is cleared, keeping their thumbnails.
-            let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
+            let attachments = state.compose.take_attachments(&key);
             state.clear_composer_draft(&key);
             state.compose.restored.remove(&key);
             if switch.is_some() {
@@ -5155,7 +5349,7 @@ fn create_agent(
         if sent {
             // Upstream's draft tab clears on submit: the prompt shows as the pending message,
             // and the text and attachments go back should the creation fail.
-            let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
+            let attachments = state.compose.take_attachments(&key);
             state.clear_composer_draft(&key);
             state.compose.restored.remove(&key);
             state.compose.creating.insert(
@@ -5339,6 +5533,8 @@ fn finish_creation(
     agent_id: &str,
 ) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
+    let page = state.timeline_pages.entry(agent_id.to_owned());
+    page.or_default().created = true;
     let creation = state.compose.creating.remove(&key);
     let tab_closed = creation
         .as_ref()
@@ -5477,7 +5673,7 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
             .or_default();
         let tab = WorkspaceTabSlot::Other(state.compose.draft_tab(key, id));
         if !layout.panes().any(|(p, _)| p.slots.contains(&tab)) {
-            layout.focused_mut().slots.push(tab);
+            layout.main_mut().slots.push(tab);
         }
         true
     } else {
@@ -5497,6 +5693,12 @@ pub(crate) fn can_withdraw(state: &State) -> bool {
                     && send.dispatch.state.load(Ordering::Relaxed) == SendDispatch::PENDING
             })
     })
+}
+
+/// Whether a message is on its way to the agent.
+pub(crate) fn sending(state: &State, agent_id: &str) -> bool {
+    let mut sends = state.compose.pending_sends.values();
+    sends.any(|send| send.agent_id == agent_id && !send.queued)
 }
 
 /// Let the bridge finish any current upload and report withdrawals in lane order.
@@ -5649,18 +5851,35 @@ pub(crate) enum Lightbox {
     Decoding(Image),
     Ready(Image),
     Zoomed(Image, crate::view::zoom_geometry::Transform),
+    /// A Mermaid diagram over the whole window, which a streaming reply extends.
+    Diagram(Rc<std::cell::RefCell<Diagram>>),
+}
+
+pub(crate) struct Diagram {
+    pub(crate) source: String,
+    pub(crate) transform: crate::view::zoom_geometry::Transform,
+}
+
+impl Diagram {
+    pub(crate) fn shared(source: String) -> Rc<std::cell::RefCell<Self>> {
+        let transform = crate::view::zoom_geometry::FIT;
+        Rc::new(std::cell::RefCell::new(Self { source, transform }))
+    }
 }
 
 impl Lightbox {
     pub(crate) fn transform(&self) -> crate::view::zoom_geometry::Transform {
         match self {
             Self::Zoomed(_, transform) => *transform,
+            Self::Diagram(diagram) => diagram.borrow().transform,
             _ => crate::view::zoom_geometry::FIT,
         }
     }
 
     pub(crate) fn set_transform(&mut self, transform: crate::view::zoom_geometry::Transform) {
-        if let Self::Ready(image) | Self::Zoomed(image, _) = self {
+        if let Self::Diagram(diagram) = self {
+            diagram.borrow_mut().transform = transform;
+        } else if let Self::Ready(image) | Self::Zoomed(image, _) = self {
             *self = if transform == crate::view::zoom_geometry::FIT {
                 Self::Ready(image.clone())
             } else {
@@ -5872,9 +6091,10 @@ fn load_message_thumbnails_at(
 }
 
 /// Puts a sent message's text and attachments back into its composer (see [`put_back`]).
-fn restore_pending_send(state: &mut State, send_id: u64) {
+/// Whether the message that goes back into its composer may have reached the daemon.
+fn restore_pending_send(state: &mut State, send_id: u64) -> bool {
     let Some(pending) = state.compose.pending_sends.remove(&send_id) else {
-        return;
+        return false;
     };
     if pending.queued
         && let Some(queue) = state.queues.get_mut(&pending.agent_id)
@@ -5889,8 +6109,9 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
             provider_switch::delivered(state, &pending.key, pending.queued);
         }
         state.compose.drop_thumbnails(&pending.attachments);
-        return;
+        return false;
     }
+    let unanswered = pending.dispatch.dispatched();
     if pending.switch.is_some() {
         state.compose.sent_switches.remove(&pending.key);
     }
@@ -5918,6 +6139,7 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
             },
         );
     }
+    unanswered
 }
 
 /// Restore in lane order. Only withdrawals may precede newer user input.

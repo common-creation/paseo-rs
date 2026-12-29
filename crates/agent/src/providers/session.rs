@@ -24,9 +24,7 @@ use crate::translator::ObservedUsageWindow;
 use super::acp::{AcpAgentSession, AcpFlavor};
 use super::codex::CodexAgentSession;
 use super::common::rewrite_event_provider;
-use super::manifest::{
-    ProviderKind, acp_option_controls, codex_option_controls, opencode_option_controls,
-};
+use super::manifest::{ProviderKind, codex_option_controls, opencode_option_controls};
 use super::muse::MuseAgentSession;
 use super::omp::OmpAgentSession;
 use super::opencode;
@@ -144,7 +142,10 @@ pub async fn list_session_commands(
 ) -> Result<Vec<AgentSlashCommand>, String> {
     let waits = matches!(
         spec.kind,
-        ProviderKind::GenericAcp | ProviderKind::Copilot | ProviderKind::Antigravity
+        ProviderKind::GenericAcp
+            | ProviderKind::Copilot
+            | ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
     );
     let mut session = ProviderSession::start_non_claude(spec).await?;
     let mut commands = session.list_commands();
@@ -204,6 +205,9 @@ impl ProviderSession {
             )),
             ProviderKind::Antigravity => Ok(Self::Acp(
                 AcpAgentSession::start(spec, AcpFlavor::Antigravity).await?,
+            )),
+            ProviderKind::MistralVibe => Ok(Self::Acp(
+                AcpAgentSession::start(spec, AcpFlavor::MistralVibe).await?,
             )),
             ProviderKind::GenericAcp => Ok(Self::Acp(
                 AcpAgentSession::start(spec, AcpFlavor::Generic).await?,
@@ -317,7 +321,7 @@ impl ProviderSession {
         match self {
             Self::Codex(_) => codex_option_controls(),
             Self::OpenCode(_) | Self::OpenCode2(_) => opencode_option_controls(),
-            Self::Acp(_) => acp_option_controls(),
+            Self::Acp(s) => s.option_controls(),
             _ => Vec::new(),
         }
     }
@@ -466,7 +470,7 @@ impl ProviderSession {
     /// Whether the provider can take a prompt into a running turn. It can still refuse one.
     pub fn can_steer(&self) -> bool {
         match self {
-            Self::Acp(_) => false,
+            Self::Acp(s) => s.can_steer(),
             Self::Plugin(s) => s.can_steer(),
             _ => true,
         }
@@ -488,12 +492,7 @@ impl ProviderSession {
             Self::Plugin(s) => s.steer(input).await,
             Self::OpenCode2(s) => s.steer(input).await,
             Self::OpenCode(s) => s.steer(&input).await,
-            Self::Acp(_) => Err(ClaudeError::CannotSteer {
-                reason: format!(
-                    "Provider '{}' does not support steering",
-                    self.provider_id()
-                ),
-            }),
+            Self::Acp(s) => s.steer(input).await,
         }
     }
 
@@ -630,6 +629,14 @@ impl ProviderSession {
         }
     }
 
+    /// Has the history of [`Self::take_child_history`] read now, for a caller that lacks it.
+    /// Most providers read it without being asked.
+    pub fn read_child_history(&self) {
+        if let Self::Codex(s) = self {
+            s.read_child_history();
+        }
+    }
+
     /// What the subagents of a resumed session did before, once it is read.
     pub fn take_child_history(&mut self) -> Option<UnboundedReceiver<Vec<ChildHistoryEntry>>> {
         match self {
@@ -637,6 +644,7 @@ impl ProviderSession {
             Self::Omp(s) => s.take_child_history(),
             Self::OpenCode(s) => s.take_child_history(),
             Self::OpenCode2(s) => s.take_child_history(),
+            Self::Plugin(s) => s.take_child_history(),
             _ => None,
         }
     }
@@ -783,6 +791,14 @@ impl ProviderSession {
     pub fn expire_pending_interrupts(&mut self) {
         if let Self::Claude { inner, .. } = self {
             inner.expire_pending_interrupts();
+        }
+    }
+
+    /// Why the last attempt to close the session failed, when it stays to be closed again.
+    pub fn close_failure(&self) -> Option<String> {
+        match self {
+            Self::Plugin(s) => s.close_failure(),
+            _ => None,
         }
     }
 

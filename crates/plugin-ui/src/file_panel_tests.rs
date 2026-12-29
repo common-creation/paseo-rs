@@ -170,7 +170,7 @@ const PANEL: &str = r#"
                 : state.status === "error" ? state.error.name : "...";
             return `${workspaceId} ${params.path}${line} ${file.name} ${file.extension} ${file.mimeType} ${tab.state ?? "-"} ${body}`;
         };
-        client.addFilePanel({id: "notes", title: "Notes", icon: "File",
+        client.addFilePanel({id: "notes", title: "Notes", icon: "File", minWidth: 400,
             files: {extensions: ["notes"], filenames: ["NOTES"]}, Component});
         const command = (id, onSelect) => client.addCommandCenterItem({ context: "workspace", id, title: id, onSelect});
         command("save", async () => {
@@ -205,6 +205,7 @@ fn a_file_panel_reads_writes_and_follows_its_file() {
     );
     assert_eq!(panel.extensions, ["notes"]);
     assert_eq!(panel.filenames, ["NOTES"]);
+    assert_eq!(panel.min_width, Some(400));
 
     runtime
         .render_file_panel("notes", file_input("t", Some((3, 4))))

@@ -17,7 +17,8 @@ pub fn supports_project_add(features: &BTreeSet<String>) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AddProjectAction {
     Add(String),
-    Recent,
+    /// The folders one provider worked in, or every provider when it names none.
+    Recent(Option<String>),
     Directories(String),
     Create {
         parent_path: String,
@@ -34,7 +35,10 @@ impl AddProjectAction {
     pub(crate) fn request(self, id: &str) -> Result<SessionInboundMessage, String> {
         Ok(match self {
             Self::Add(path) => paseo_client::project_add_request(id, &path),
-            Self::Recent => paseo_client::project_suggestions_request(id, None, None, None),
+            Self::Recent(provider) => {
+                let providers = provider.map(|provider| vec![provider]);
+                paseo_client::project_suggestions_request(id, providers, None, None)
+            }
             Self::Directories(query) => paseo_client::directory_suggestions_request(
                 id,
                 &query,

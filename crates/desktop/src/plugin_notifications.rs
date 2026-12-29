@@ -71,7 +71,8 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) -> bool {
     let can_run = on && state.plugin_allowed(plugin_id);
     if can_run {
         let mut plugins = state.plugin_runtime_snapshots.iter();
-        let started = plugins.any(|plugin| plugin.plugin_id == *plugin_id && plugin.started());
+        let started = !state.is_plugin_held(plugin_id)
+            && plugins.any(|plugin| plugin.plugin_id == *plugin_id && plugin.started());
         let data = opened.target.data.as_ref();
         let command = started.then(|| BridgeCommand::OpenPluginNotification {
             plugin_id: plugin_id.clone(),

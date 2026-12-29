@@ -31,6 +31,12 @@ struct ChangesPreferences {
         skip_serializing_if = "std::ops::Not::not"
     )]
     hide_whitespace: bool,
+    #[serde(
+        default,
+        rename = "wrapLines",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    wrap_lines: bool,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -50,6 +56,7 @@ const EXTERNAL_PROTOCOLS_KEY: &str = "@paseo:external-protocols";
 const PANEL_STATE_KEY: &str = "panel-state";
 pub(crate) const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
 pub(crate) const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
+const USAGE_LINES_KEY: &str = "usage-summary-lines";
 const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
 pub(crate) const WINDOW_SIZE_KEY: &str = "@paseo:window-size";
 
@@ -104,6 +111,17 @@ impl PreferenceStore {
     pub(crate) fn toggle_whitespace(&mut self) {
         let mut changes = self.changes_preferences();
         changes.hide_whitespace = !changes.hide_whitespace;
+        self.set(CHANGES_KEY, json!(changes));
+    }
+
+    /// Whether the long lines of a diff wrap, instead of scrolling sideways.
+    pub(crate) fn wraps_diffs(&self) -> bool {
+        self.changes_preferences().wrap_lines
+    }
+
+    pub(crate) fn toggle_diff_wrapping(&mut self) {
+        let mut changes = self.changes_preferences();
+        changes.wrap_lines = !changes.wrap_lines;
         self.set(CHANGES_KEY, json!(changes));
     }
 
@@ -636,6 +654,18 @@ impl PreferenceStore {
         );
     }
 
+    /// How many lines the sidebar's usage had last.
+    pub(crate) fn usage_lines(&self) -> u8 {
+        match self.persisted_state(USAGE_LINES_KEY)["lines"].as_u64() {
+            Some(2) => 2,
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn set_usage_lines(&mut self, lines: u8) {
+        self.update_persisted_state(USAGE_LINES_KEY, 0, json!({ "lines": lines }));
+    }
+
     pub(crate) fn set_sidebar_grouping(&mut self, grouping: Grouping) {
         self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "groupMode": grouping }));
     }
@@ -1118,6 +1148,8 @@ pub struct AppSettings {
     pub auto_expand_reasoning: bool,
     pub vim_keybindings: bool,
     pub(crate) update_mode: UpdateMode,
+    /// Leaves the daemon that the app started running when the app quits.
+    pub(crate) keep_daemon_running: bool,
     pub notifications: NotificationPrefs,
     pub usage: UsagePrefs,
     pub workspace_title_source: WorkspaceTitleSource,
@@ -1195,6 +1227,7 @@ impl AppSettings {
             auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
             vim_keybindings: v["vimKeybindings"].as_bool().unwrap_or(false),
             update_mode: UpdateMode::parse(&v["updateMode"]),
+            keep_daemon_running: v["daemon"]["keepRunningAfterQuit"] == true,
             notifications: NotificationPrefs::parse(&v["notifications"]),
             usage: UsagePrefs::parse(&v["usage"]),
             workspace_title_source: WorkspaceTitleSource::parse(&v["workspaceTitleSource"]),
@@ -1249,6 +1282,7 @@ impl AppSettings {
             "autoExpandReasoning": self.auto_expand_reasoning,
             "vimKeybindings": self.vim_keybindings,
             "updateMode": self.update_mode.as_str(),
+            "daemon": { "keepRunningAfterQuit": self.keep_daemon_running },
             "notifications": self.notifications.to_json(),
             "usage": self.usage.to_json(),
             "workspaceTitleSource": self.workspace_title_source.as_str(),
@@ -1406,6 +1440,9 @@ mod tests {
         );
         prefs.toggle_whitespace();
         assert!(!prefs.hides_whitespace());
+        assert!(prefs.wraps_diffs());
+        prefs.toggle_diff_wrapping();
+        assert!(!prefs.wraps_diffs());
     }
 
     #[test]

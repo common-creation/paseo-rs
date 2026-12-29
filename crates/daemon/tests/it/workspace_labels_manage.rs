@@ -208,3 +208,42 @@ async fn catch_up_removes_cached_labels_recolored_before_delete_or_rename() {
     );
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_stored_color_of_a_newer_version_becomes_violet() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let created = client.request(
+        json!({"type":"workspace.create.request","source":{"kind":"directory","path":dir.path()}}),
+        "workspace.create.response",
+    ).await;
+    let id = &created["workspace"]["id"];
+    let assign = json!({"type":"workspace.label.assignment.set.request","workspaceId":id,
+        "label":{"name":"New","color":"red"},"assigned":true});
+    let assigned = "workspace.label.assignment.set.response";
+    client.request(assign, assigned).await;
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    let catalog = home.path().join("projects/workspace-labels.json");
+    assert!(catalog.exists());
+    let stored =
+        json!([{"name":"New","color":"chartreuse"},{"name":"Bare"},{"name":"Kept","color":"teal"}]);
+    std::fs::write(catalog, stored.to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let request = json!({"type":"workspace.label.list.request"});
+    let listed = client.request(request, LIST).await;
+    let expected = json!([{"name":"New","color":"violet"},{"name":"Bare","color":"violet"},
+        {"name":"Kept","color":"teal"}]);
+    assert_eq!(listed["labels"], expected, "{listed}");
+    let fetch = json!({"type":"fetch_workspace_request","workspaceId":id});
+    let fetched = client.request(fetch, "fetch_workspace_response").await;
+    assert_eq!(fetched["workspace"]["labels"], json!(["New"]));
+    let update = json!({"type":"workspace.label.update.request","name":"New","color":"sky"});
+    let updated = client.request(update, UPDATE).await;
+    assert_eq!(updated["label"], json!({"name":"New","color":"sky"}));
+    daemon.shutdown().await.unwrap();
+}

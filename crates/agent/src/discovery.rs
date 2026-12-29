@@ -83,7 +83,7 @@ async fn discover(
     field: &str,
     sources: &str,
 ) -> Result<Vec<Value>, ClaudeError> {
-    // SDK 0.3.326 omits --mcp-config for an empty server map.
+    // SDK 0.3.354 omits --mcp-config for an empty server map.
     spec.args.extend(
         [
             "--tools=",

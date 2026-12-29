@@ -1,4 +1,4 @@
-//! What the sidebar, the header's split buttons, the 履歴 page and the 検索 overlay do. Live mode
+//! What the sidebar, the header's split buttons, and the 検索 overlay do. Live mode
 //! sends bridge commands and never mutates daemon-owned data optimistically; mock mode records
 //! the intent in `outgoing_actions` and applies it to the deterministic state.
 
@@ -9,11 +9,10 @@ use crate::i18n::{Lang, tr, trf};
 use crate::preferences::ServiceUrlBehavior;
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
-    AgentStatus, BranchStep, BranchSwitch, GitAction, GitActionState, GitActionStatus, GitRequest,
-    GitSummary, HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page,
-    PendingHostFile, PendingHostWorkspace, RowMenu, SettingsSection, ShellMenu, State,
-    VisibleError, Workspace, open_new_agent_tab, open_settings, select_agent,
-    select_settings_section, select_workspace,
+    BranchStep, BranchSwitch, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary,
+    HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page, PendingHostFile,
+    PendingHostWorkspace, RowMenu, SettingsSection, ShellMenu, State, VisibleError, Workspace,
+    open_new_agent_tab, open_settings, select_agent, select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
 
@@ -177,6 +176,8 @@ pub(crate) fn open_row_menu(state: &mut State, workspace_id: &str, point: Option
     }
     crate::sidebar_labels::close(state);
     state.open_menu = None;
+    // The menu takes the place of the row's card.
+    state.turn_overlay.dismiss();
     state.row_menu = Some(RowMenu {
         workspace_id: workspace_id.to_owned(),
         point,
@@ -476,38 +477,16 @@ pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
     });
 }
 
-pub(crate) fn open_history(state: &mut State) {
-    state.row_menu = None;
-    state.open_menu = None;
-    state.history_controls.reopening = None;
-    state.page = Page::History;
-    // The workspace view is hidden, so its remote subscription must stop too (#584).
-    state.close_remote_agent();
-    state.history_controls.due = None;
-    state.history_controls.next = None;
-    state.history = HistoryState::Loading;
-    request_history(state);
-}
-
-pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
-    // Invalidate even before the debounced request goes out.
-    state.history_controls.request = None;
-    state.history_controls.recovery.list = None;
-    state.history_controls.recovery.rows.clear();
-    state.history_controls.next = None;
-    state.history = HistoryState::Loading;
-    let delay = std::time::Duration::from_millis(200);
-    state.history_controls.due = Some(std::time::Instant::now() + delay);
-    tx.wake_after(delay);
-}
-
 pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
     if state.sidebar_archive_background != state.sidebar_layout.show_background {
         request_sidebar_archives(state);
     }
     state.poll_setup()
         | crate::view::add_project::poll(state, tx)
+        | state.poll_onboarding(tx)
         | poll_recovery(state)
+        | crate::archived_workspace::poll(state, tx)
+        | crate::command_center::archived::poll_head(state)
         | poll_history_requests(state, tx)
 }
 
@@ -531,44 +510,11 @@ fn poll_history_requests(state: &mut State, tx: &mut Tx) -> bool {
             tx.wake_after(remaining);
         }
     }
-    let Some(due) = state.history_controls.due else {
-        return expired;
-    };
-    let delay = due.saturating_duration_since(std::time::Instant::now());
-    if !delay.is_zero() {
-        tx.wake_after(delay);
-        return expired;
-    }
-    state.history_controls.due = None;
-    if state.page != Page::History {
-        return expired;
-    }
-    request_history(state);
-    true
-}
-
-pub(crate) fn load_more(state: &mut State) {
-    if state.history_controls.next.is_some() && state.history_controls.request.is_none() {
-        request_history(state);
-    }
+    expired
 }
 
 pub(crate) fn archives_supported(state: &State) -> bool {
     state.host_supports("workspaceRecovery") && state.host_supports("workspaceArchiveList")
-}
-
-pub(crate) fn recoverable_entry<'a>(state: &State, entry: &'a HistoryEntry) -> Option<&'a str> {
-    let id = entry.workspace_id.as_deref()?;
-    (state.host_supports("workspaceRecovery")
-        && !state.workspaces.iter().any(|ws| ws.id == id)
-        && ((entry.archived && entry.has_workspace_placement)
-            || state
-                .history_controls
-                .recovery
-                .rows
-                .iter()
-                .any(|ws| ws.workspace_id == id)))
-    .then_some(id)
 }
 
 // ServerInfo arrives immediately before Connected on every handshake. Queue the
@@ -588,26 +534,6 @@ pub(crate) fn request_sidebar_archives(state: &mut State) {
     ) {
         state.sidebar_archive_background = state.sidebar_layout.show_background;
         state.sidebar_archive_request = Some(rx);
-    }
-}
-
-pub(crate) fn request_archives(state: &mut State) {
-    if state.page != Page::History || !state.live_mode || !archives_supported(state) {
-        return;
-    }
-    let query = state.history_controls.query.text.trim();
-    let (reply, rx) = crate::bridge::ProjectReply::channel();
-    if state.is_connected()
-        && send(
-            state,
-            BridgeCommand::ListArchivedWorkspaces {
-                query: (!query.is_empty()).then(|| query.to_owned()),
-                include_background: None,
-                reply,
-            },
-        )
-    {
-        state.history_controls.recovery.list = Some(rx);
     }
 }
 
@@ -663,22 +589,7 @@ fn poll_recovery(state: &mut State) -> bool {
                     .cmp(&sidebar_model::iso_millis(&a.archived_at))
                     .then_with(|| a.workspace_id.cmp(&b.workspace_id))
             });
-            rows.truncate(3);
             state.sidebar_archived = rows;
-        }
-        changed = true;
-    }
-    if let Some(result) = state
-        .history_controls
-        .recovery
-        .list
-        .as_ref()
-        .and_then(|rx| received(lang, rx))
-    {
-        state.history_controls.recovery.list = None;
-        match result {
-            Ok(rows) => state.history_controls.recovery.rows = rows,
-            Err(message) => crate::sidebar_archive::toast(state, message),
         }
         changed = true;
     }
@@ -690,16 +601,11 @@ fn poll_recovery(state: &mut State) -> bool {
         match result {
             Ok(()) => {
                 crate::sidebar_archive::release_for_history(state, &id);
-                state
-                    .history_controls
-                    .recovery
-                    .rows
-                    .retain(|ws| ws.workspace_id != id);
                 state.sidebar_archived.retain(|ws| ws.workspace_id != id);
                 request_sidebar_archives(state);
-                state.history_controls.recovery.awaiting_directory = Some(id);
-                request_archives(state);
             }
+            Err(message)
+                if crate::archived_workspace::restore_failed(state, &id, tr(lang, &message)) => {}
             Err(message) if message == "ワークスペースを復元できませんでした" => {
                 crate::sidebar_archive::toast(
                     state,
@@ -710,71 +616,17 @@ fn poll_recovery(state: &mut State) -> bool {
         }
         changed = true;
     }
-    if let Some(id) = &state.history_controls.recovery.awaiting_directory
-        && state
-            .workspaces
-            .iter()
-            .any(|ws| &ws.id == id && ws.archiving_at.is_none())
-    {
-        let id = id.clone();
-        state.history_controls.recovery.awaiting_directory = None;
-        if state.page == Page::History {
-            state.page = Page::Workspace;
-            select_workspace(state, &id);
-        }
-        changed = true;
-    }
     changed
 }
 
-#[test]
-fn history_recovery_availability() {
-    let mut state = State::default();
-    let mut entry = mock_history(&state)
-        .into_iter()
-        .find(|e| e.archived)
-        .unwrap();
-    entry.workspace_id = Some("old".into());
-    entry.has_workspace_placement = true;
-    assert_eq!(recoverable_entry(&state, &entry), None);
-    state.server_info = Some(crate::state::ServerInfoView {
-        features: ["workspaceRecovery".into()].into(),
-        ..Default::default()
-    });
-    assert!(!archives_supported(&state));
-    assert_eq!(recoverable_entry(&state, &entry), Some("old"));
-    entry.archived = false;
-    assert_eq!(recoverable_entry(&state, &entry), None);
-    entry.archived = true;
-    entry.workspace_id = Some(state.workspaces[0].id.clone());
-    assert_eq!(recoverable_entry(&state, &entry), None);
-}
-
-fn request_history(state: &mut State) {
-    if state.history_controls.next.is_none() {
-        request_archives(state);
-    }
-    let controls = &state.history_controls;
-    let search = controls.query.text.trim();
-    if !state.live_mode {
-        let mut entries = mock_history(state);
-        let needle = search.to_lowercase();
-        entries.retain(|e| e.title.to_lowercase().contains(&needle));
-        state
-            .outgoing_actions
-            .push(MockOutgoingAction::HistoryRequested);
-        state.history = HistoryState::Loaded(entries);
-        return;
-    }
-    let payload = crate::bridge::HistoryQuery::new(search, controls.next.clone(), None);
-    let id = payload.request_id.clone();
-    state.history_controls.request = Some(id.clone());
-    if !state.is_connected() || !send(state, BridgeCommand::FetchHistoryPage(payload)) {
-        history_failed(
-            state,
-            &id,
-            tr(state.settings.lang(), "デーモンに接続されていません").into(),
-        );
+impl State {
+    /// The scripts under the menu of a compact header.
+    pub(crate) fn show_header_scripts(&mut self, open: bool) {
+        if open && !self.header_scripts_open {
+            let workspace = self.selected_workspace.clone();
+            self.setup_action(crate::bridge::SetupCommand::List(workspace));
+        }
+        self.header_scripts_open = open;
     }
 }
 
@@ -803,56 +655,6 @@ pub(crate) fn archived_menu(state: &mut State, workspace: &str, open: bool) {
             &id,
             tr(state.settings.lang(), "デーモンに接続されていません").into(),
         );
-    }
-}
-
-fn mock_history(state: &State) -> Vec<HistoryEntry> {
-    let mut entries: Vec<HistoryEntry> = state
-        .visible_workspaces()
-        .flat_map(|workspace| {
-            workspace
-                .agents
-                .iter()
-                .filter(|a| state.sidebar_layout.show_background || !a.background)
-                .map(move |agent| HistoryEntry {
-                    archive: None,
-                    has_workspace_placement: true,
-                    agent_id: agent.id.clone(),
-                    workspace_id: Some(workspace.id.clone()),
-                    title: agent.title.clone(),
-                    provider: agent.provider.clone(),
-                    status_label: history_status_label(state.settings.lang(), agent.status)
-                        .to_owned(),
-                    archived: false,
-                    cwd: workspace.path.clone(),
-                    updated: agent.activity_at.clone(),
-                })
-        })
-        .collect();
-    entries.push(HistoryEntry {
-        archive: None,
-        has_workspace_placement: false,
-        agent_id: "agent-archived".to_owned(),
-        workspace_id: None,
-        title: "Investigate bookmarks pagination".to_owned(),
-        provider: "Claude Code".to_owned(),
-        status_label: tr(state.settings.lang(), "クローズ").to_owned(),
-        archived: true,
-        cwd: "/workspaces/awayuki-desktop".to_owned(),
-        updated: "2026-12-01T08:00:00Z".to_owned(),
-    });
-    entries.sort_by(|left, right| {
-        sidebar_model::iso_millis(&right.updated).cmp(&sidebar_model::iso_millis(&left.updated))
-    });
-    entries
-}
-
-/// Upstream ja `agentList.status.*` for a desktop agent status.
-pub(crate) fn history_status_label(lang: Lang, status: AgentStatus) -> &'static str {
-    match status {
-        AgentStatus::Idle => tr(lang, "アイドル"),
-        AgentStatus::Streaming | AgentStatus::WaitingForPermission => tr(lang, "実行中"),
-        AgentStatus::Error => tr(lang, "エラー"),
     }
 }
 
@@ -892,24 +694,6 @@ pub(crate) fn finish_history(
                 .take(5)
                 .collect(),
         );
-        return;
-    }
-    if controls.request.as_deref() != Some(id) {
-        return;
-    }
-    controls.request = None;
-    controls.next = next;
-    if !matches!(state.history, HistoryState::Loaded(_)) {
-        state.history = HistoryState::Loaded(Vec::new());
-    }
-    if let HistoryState::Loaded(rows) = &mut state.history {
-        let mut seen: std::collections::HashSet<_> =
-            rows.iter().map(|e| e.agent_id.clone()).collect();
-        rows.extend(
-            entries
-                .into_iter()
-                .filter(|e| seen.insert(e.agent_id.clone())),
-        );
     }
 }
 
@@ -927,16 +711,6 @@ pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
     if controls.archived_request.as_deref() == Some(id) {
         controls.archived_request = None;
         controls.archived = HistoryState::Failed(message);
-    } else if controls.request.as_deref() == Some(id) {
-        controls.request = None;
-        if controls.next.is_some() {
-            state.visible_error = Some(VisibleError {
-                title: tr(state.settings.lang(), "履歴を読み込めませんでした").into(),
-                message,
-            });
-        } else {
-            state.history = HistoryState::Failed(message);
-        }
     } else if let Some(open) = controls.reopening.as_mut().filter(|r| r.request_id == id) {
         // Upstream can publish the unarchive before rejecting refresh.
         if matches!(open.phase, HistoryPhase::Refreshing) && message.contains("lacks persistence") {
@@ -997,29 +771,9 @@ fn history_workspace_missing(state: &mut State) {
     });
 }
 
-pub(crate) fn open_history_entry(state: &mut State, agent_id: &str, archived: bool) {
+pub(crate) fn reopen_agent(state: &mut State, agent_id: &str) {
     state.history_controls.reopening = None;
-    if !archived {
-        if !select_listed(state, agent_id) {
-            state.visible_error = Some(VisibleError {
-                title: tr(state.settings.lang(), "エージェントを開けませんでした").into(),
-                message: tr(
-                    state.settings.lang(),
-                    "このエージェントはサイドバーに表示されていないため開けません",
-                )
-                .into(),
-            });
-        }
-        return;
-    }
-    let entry = match &state.history {
-        HistoryState::Loaded(entries) if state.page == Page::History => {
-            entries.iter().find(|entry| entry.agent_id == agent_id)
-        }
-        _ => None,
-    };
-    let entry = entry.cloned();
-    restore_history_agent(state, agent_id, entry.as_ref());
+    restore_history_agent(state, agent_id, None);
 }
 
 pub(crate) fn restore_history_entry(state: &mut State, entry: &HistoryEntry) {
@@ -1052,7 +806,7 @@ fn restore_history_agent(state: &mut State, agent_id: &str, entry: Option<&Histo
         HistoryPhase::Restoring { workspace_id, .. } => {
             crate::sidebar_archive::restore_for_history(state, workspace_id)
         }
-        _ => refresh_history_agent(state, &id, agent_id),
+        _ => unarchive_agent(state, &id, agent_id),
     };
     state.history_controls.reopening = Some(crate::state::HistoryOpen {
         request_id: id.clone(),
@@ -1079,11 +833,11 @@ fn history_workspace_archived(state: &mut State) {
     });
 }
 
-fn refresh_history_agent(state: &State, id: &str, agent: &str) -> bool {
+fn unarchive_agent(state: &State, id: &str, agent: &str) -> bool {
     state.is_connected()
         && send(
             state,
-            BridgeCommand::RefreshHistoryAgent {
+            BridgeCommand::UnarchiveAgent {
                 request_id: id.into(),
                 agent_id: agent.into(),
             },
@@ -1142,7 +896,7 @@ pub(crate) fn reconcile_history_open(state: &mut State, ack: Option<&str>) {
         let agent = open.agent_id.clone();
         let id = open.request_id.clone();
         open.phase = HistoryPhase::Refreshing;
-        if !select_listed(state, &agent) && !refresh_history_agent(state, &id, &agent) {
+        if !select_listed(state, &agent) && !unarchive_agent(state, &id, &agent) {
             history_failed(
                 state,
                 &id,
@@ -1822,6 +1576,69 @@ pub(crate) fn choose_editor(state: &mut State, editor_id: &str) {
     }
 }
 
+/// The workspace's directory from the repository's root, empty for the root itself and `None`
+/// outside it (upstream `resolveEffectiveWorktreeRelativeCwd`).
+fn directory_in_repository(git: &crate::state::GitSummary, workspace: &str) -> Option<String> {
+    use paseo_protocol::OptionalNullable;
+    match &git.worktree_relative_cwd {
+        OptionalNullable::Value(directory) => Some(directory.clone()),
+        OptionalNullable::Null => None,
+        OptionalNullable::Missing => Some(
+            git.repo_root
+                .as_deref()
+                .and_then(|root| file_links::relative_to(root, std::path::Path::new(workspace)))
+                .filter(|relative| relative != ".")
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// Where a file of the working diff is, which Git names from the repository's root.
+pub(crate) struct DiffFile {
+    /// The repository's root, or the workspace's directory while that is not known.
+    pub root: String,
+    pub absolute: String,
+    /// From the workspace's directory, `None` for a file outside it.
+    pub in_workspace: Option<String>,
+}
+
+impl DiffFile {
+    /// The path the file's tab and attachments have.
+    pub(crate) fn target(&self) -> &str {
+        self.in_workspace.as_deref().unwrap_or(&self.absolute)
+    }
+}
+
+/// Upstream `resolveWorktreeDiffFilePaths`.
+pub(crate) fn diff_file(workspace: &crate::state::Workspace, path: &str) -> DiffFile {
+    let git = workspace.git.as_ref();
+    let root = git
+        .and_then(|git| git.repo_root.as_deref())
+        .unwrap_or(&workspace.path);
+    let directory = git.map_or_else(
+        || Some(String::new()),
+        |git| directory_in_repository(git, &workspace.path),
+    );
+    let windows = [root, &workspace.path]
+        .into_iter()
+        .any(file_links::is_windows_absolute_path);
+    let in_workspace = directory.and_then(|directory| {
+        if directory.is_empty() {
+            return Some(path.to_owned());
+        }
+        let (head, rest) = path.split_at_checked(directory.len())?;
+        let same = head == directory || windows && head.eq_ignore_ascii_case(&directory);
+        rest.strip_prefix('/')
+            .filter(|rest| same && !rest.is_empty())
+            .map(str::to_owned)
+    });
+    DiffFile {
+        root: root.to_owned(),
+        absolute: file_links::entry_path(root, path),
+        in_workspace,
+    }
+}
+
 /// A file's path from the repository's root (upstream `resolveWorktreeRepoRelativeFilePath`),
 /// which the workspace may reach through a symlink.
 fn path_in_repository(
@@ -1829,17 +1646,8 @@ fn path_in_repository(
     workspace: &str,
     file: &std::path::Path,
 ) -> Option<String> {
-    use paseo_protocol::OptionalNullable;
     let root = git.repo_root.as_deref()?;
-    let directory = match &git.worktree_relative_cwd {
-        OptionalNullable::Value(directory) => Some(directory.clone()),
-        OptionalNullable::Null => None,
-        OptionalNullable::Missing => Some(
-            file_links::relative_to(root, std::path::Path::new(workspace))
-                .filter(|relative| relative != ".")
-                .unwrap_or_default(),
-        ),
-    };
+    let directory = directory_in_repository(git, workspace);
     match (directory, file_links::relative_to(workspace, file)) {
         (Some(directory), Some(relative)) if directory.is_empty() => Some(relative),
         (Some(directory), Some(relative)) => Some(format!("{directory}/{relative}")),
@@ -2009,8 +1817,7 @@ pub(crate) fn poll_editor_launches(state: &mut State) -> bool {
     true
 }
 
-// Upstream changelog/internal/changelog-source.ts fetches main/CHANGELOG.md.
-// Use the rendered public page linked by changelog-sheet.tsx for browser viewing.
+/// Upstream `changelog-sheet.tsx` `WEBSITE_CHANGELOG_URL`.
 pub(crate) const CHANGELOG_URL: &str = "https://paseo.sh/changelog";
 /// Upstream `sidebar-help-menu.tsx` `DISCORD_URL`.
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/jz8T2uahpH";
@@ -2076,7 +1883,7 @@ pub(crate) fn open_plugin_agent(state: &mut State, server_id: &str, agent_id: &s
     state.sync_settings_screen();
 }
 
-fn open_sidebar_link(
+pub(crate) fn open_sidebar_link(
     state: &mut State,
     url: &str,
     open: fn(crate::i18n::Lang, &str) -> Result<(), String>,
@@ -3082,7 +2889,7 @@ pub(crate) fn open_file_external(state: &mut State, path: String, cwd: Option<&s
 }
 
 /// Opens a path in the given editor. The file manager shows where it is.
-fn open_file_in(
+pub(crate) fn open_file_in(
     state: &mut State,
     editor_id: Option<String>,
     path: String,
@@ -3149,6 +2956,9 @@ pub(crate) fn open_hosts(state: &mut State) {
     let open = state.open_menu == Some(ShellMenu::Hosts);
     state.sidebar_host_search = rune::TextEdit::new("");
     crate::state::set_open_menu(state, (!open).then_some(ShellMenu::Hosts));
+    if !open {
+        crate::host_route::measure(state);
+    }
 }
 
 pub(crate) fn manage_hosts(state: &mut State) {
@@ -3592,7 +3402,7 @@ mod timeline_link_tests {
             })
             .unwrap();
         poll(&mut state);
-        assert!(state.explorer_open);
+        assert!(state.explorer_open());
         assert_eq!(
             state.explorer_model().unwrap().selected.as_deref(),
             Some("docs/api.v2")
@@ -3639,7 +3449,7 @@ mod timeline_link_tests {
         let mut state = State::default();
         state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
         open_timeline_link(&mut state, None, "docs/api.v2");
-        assert!(state.explorer_open);
+        assert!(state.explorer_open());
         assert_eq!(
             state.explorer_model().unwrap().selected.as_deref(),
             Some("docs/api.v2")
@@ -3687,7 +3497,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert_eq!(state.active_tab, ActiveTab::Agent);
 
         // A suffix lookup waiting on the daemon is discarded the same way.
@@ -3760,7 +3570,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
     }
 
     #[test]
@@ -3802,7 +3612,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert_eq!(state.active_tab, ActiveTab::Agent);
     }
 
@@ -3918,7 +3728,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         // A directory outside the workspace is not revealed in the explorer and opens no tab.
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert!(state.file_tab("/opt/docs/api.v2").is_none());
         assert_eq!(state.active_tab, ActiveTab::Agent);
 
@@ -3981,7 +3791,7 @@ mod timeline_link_tests {
             })
             .unwrap();
         poll(&mut state);
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert!(state.file_tab("docs/api.v2").is_none());
     }
 
@@ -4312,7 +4122,7 @@ mod timeline_link_tests {
             .unwrap();
         poll(&mut state);
         assert!(state.file_tab("docs/api.v2").is_none());
-        assert!(!state.explorer_open);
+        assert!(!state.explorer_open());
         assert_eq!(state.active_tab, ActiveTab::Agent);
         assert!(state.visible_error.is_none());
     }

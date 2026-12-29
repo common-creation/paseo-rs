@@ -188,6 +188,13 @@ pub type BridgeWaker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Debug)]
 pub struct ProjectReply<T>(Arc<Sender<T>>);
 
+/// How an archived workspace would come back, and when it was archived if the host says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceInspection {
+    pub state: paseo_protocol::WorkspaceRecoveryState,
+    pub archived_at: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoveProjectError {
     /// The host changed nothing, because these workspaces have something to lose.
@@ -291,6 +298,8 @@ pub struct HistoryQuery {
     pub workspace_id: Option<String>,
     /// Rows per page, instead of the default for the kind of query.
     pub limit: Option<u32>,
+    /// Lists background agents too, as for a background workspace.
+    pub include_background: bool,
 }
 
 impl HistoryQuery {
@@ -303,6 +312,7 @@ impl HistoryQuery {
             archived_only: workspace_id.is_some(),
             workspace_id,
             limit: None,
+            include_background: false,
         }
     }
 }
@@ -313,6 +323,13 @@ pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
 #[derive(Clone, PartialEq)]
 pub enum BranchQuery {
     DefaultBase {
+        cwd: String,
+        reply: BranchReply<Option<String>>,
+    },
+    /// The address of the checkout's remote.
+    RemoteUrl {
+        /// The host of the checkout, when it is not the displayed one.
+        server_id: Option<String>,
         cwd: String,
         reply: BranchReply<Option<String>>,
     },
@@ -344,7 +361,7 @@ impl BranchQuery {
             Self::PullRequests { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
-            Self::DefaultBase { reply, .. } => {
+            Self::DefaultBase { reply, .. } | Self::RemoteUrl { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
             Self::ExactRefs { reply, .. } | Self::Suggestions { reply, .. } => {
@@ -607,6 +624,23 @@ async fn probe_diagnostics_host(
     events
 }
 
+/// Times a ping on the host's own connection, so that nothing the window is doing holds it up.
+async fn measure_host_latency(connector: &ComposerConnector, server_id: &str) -> Option<Duration> {
+    let mut client = host_client(connector, server_id).await.ok()?;
+    let request_id = new_request_id();
+    let ping = SessionInboundMessage::Ping {
+        request_id: request_id.clone(),
+        client_sent_at: None,
+    };
+    let started = time::Instant::now();
+    let answer = client
+        .request_with_timeout(ping, &request_id, PING_TIMEOUT)
+        .await;
+    let latency = started.elapsed();
+    client.completed();
+    matches!(answer, Ok(SessionOutboundMessage::Pong { .. })).then_some(latency)
+}
+
 fn diagnostics_error(lang: &LangHandle, error: paseo_client::ClientError) -> String {
     match error {
         paseo_client::ClientError::Timeout { .. } => {
@@ -667,6 +701,17 @@ pub struct MarkdownImageRequest {
     pub(crate) reply: ProjectReply<Option<Vec<u8>>>,
 }
 
+/// What the lists and diffs of commits ask the host for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitRead {
+    List,
+    /// What a commit changed in one file.
+    File {
+        sha: String,
+        path: String,
+    },
+}
+
 /// What the pull request tab asks a forge for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PullRequestRead {
@@ -691,6 +736,22 @@ pub enum PullRequestRead {
         /// How long to wait before asking.
         after: Duration,
     },
+}
+
+/// What an upload sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadSource {
+    /// A file of this machine, read when the upload starts.
+    File(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+/// Another way to a registered host. It can hold a password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostConnectionChange {
+    pub connection: String,
+    /// The host may be another daemon than before, which must not get the saved password.
+    pub replace_identity: bool,
 }
 
 /// Commands sent by the UI thread to the daemon bridge.
@@ -725,6 +786,12 @@ pub enum BridgeCommand {
         workspace: String,
         cwd: String,
         read: PullRequestRead,
+        generation: u64,
+    },
+    ExplorerCommits {
+        workspace: String,
+        cwd: String,
+        read: CommitRead,
         generation: u64,
     },
     ExplorerList {
@@ -816,6 +883,11 @@ pub enum BridgeCommand {
         include_background: Option<bool>,
         reply: ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
     },
+    /// Asks how an archived workspace would come back.
+    InspectWorkspaceRecovery {
+        workspace_id: String,
+        reply: ProjectReply<Result<WorkspaceInspection, String>>,
+    },
     RecoverWorkspace {
         workspace_id: String,
         reply: ProjectReply<Result<(), String>>,
@@ -826,6 +898,10 @@ pub enum BridgeCommand {
         server_id: String,
         request_id: String,
         supported: bool,
+    },
+    /// Times one round trip to a host, answered with `HostLatency`.
+    MeasureLatency {
+        server_id: String,
     },
     Track(TrackCommand),
     Terminal(TerminalCommand),
@@ -864,10 +940,13 @@ pub enum BridgeCommand {
         registration_id: String,
         enabled: Option<bool>,
         label: Option<String>,
+        connection: Option<HostConnectionChange>,
     },
     RemoveConnectedHost {
         server_id: String,
         registration_id: String,
+        /// Only this way to the host.
+        route: Option<String>,
     },
     HostProjectRename {
         server_id: String,
@@ -968,6 +1047,11 @@ pub enum BridgeCommand {
         account_id: String,
         revision: String,
     },
+    /// Reads or changes Paseo's skills on a host.
+    HostSkills {
+        server_id: String,
+        action: crate::state::SkillsAction,
+    },
     SetHostTailscale {
         server_id: String,
         enabled: bool,
@@ -989,6 +1073,17 @@ pub enum BridgeCommand {
     RefreshHostProvider {
         server_id: String,
         provider: String,
+    },
+    FetchProviderReport {
+        server_id: String,
+        provider: String,
+        request_id: String,
+    },
+    /// Writes the command that resumes a session outside Paseo, with its provider's settings.
+    ResumeCommand {
+        server_id: String,
+        provider: String,
+        session_id: String,
     },
     PatchHostProviders {
         server_id: String,
@@ -1118,6 +1213,7 @@ pub enum BridgeCommand {
         workspace_id: String,
         workspace_name: String,
         open_panels: crate::state::OpenPluginPanels,
+        panel_tabs: crate::state::PluginPanelTabs,
     },
     /// Dispatch one event against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
@@ -1126,6 +1222,14 @@ pub enum BridgeCommand {
         revision: u64,
         handler_id: u64,
         payload: Option<serde_json::Value>,
+    },
+    /// Mounts one plugin panel anew after its render failed.
+    RetryPluginPanel {
+        plugin_id: String,
+        panel_id: String,
+        agent_id: Option<String>,
+        instance: paseo_plugin_ui::PanelInstance,
+        location: String,
     },
     SelectPluginCommand {
         plugin_id: String,
@@ -1170,6 +1274,8 @@ pub enum BridgeCommand {
     /// The composer plugins draw pills above.
     PluginComposer(crate::plugin_composer::ComposerMount),
     /// The plugin panel's tab was closed in the Explorer.
+    /// The layout of a workspace that plugins read is another one now.
+    PluginLayoutsChanged,
     PluginPanelTabClosed {
         plugin_id: String,
         tab: paseo_plugin_ui::PluginPanelTab,
@@ -1283,7 +1389,7 @@ pub enum BridgeCommand {
     UploadRemoteFile {
         server_id: String,
         attachment_id: u64,
-        path: PathBuf,
+        source: UploadSource,
         file_name: String,
         mime_type: String,
     },
@@ -1338,7 +1444,12 @@ pub enum BridgeCommand {
     },
     /// A correlated page or workspace archive read.
     FetchHistoryPage(HistoryQuery),
-    RefreshHistoryAgent {
+    /// Reload an agent.
+    RefreshAgent {
+        request_id: String,
+        agent_id: String,
+    },
+    UnarchiveAgent {
         request_id: String,
         agent_id: String,
     },
@@ -1392,7 +1503,7 @@ pub enum BridgeCommand {
     /// Upload a file for a composer attachment (`file.upload.request` and binary frames).
     UploadFile {
         attachment_id: u64,
-        path: PathBuf,
+        source: UploadSource,
         file_name: String,
         mime_type: String,
     },
@@ -1529,6 +1640,15 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("revision", revision)
                 .field("handler_id", handler_id)
                 .finish(),
+            Self::RetryPluginPanel {
+                plugin_id,
+                panel_id,
+                ..
+            } => formatter
+                .debug_struct("RetryPluginPanel")
+                .field("plugin_id", plugin_id)
+                .field("panel_id", panel_id)
+                .finish(),
             Self::SelectPluginCommand {
                 plugin_id, item_id, ..
             } => formatter
@@ -1558,6 +1678,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("PluginFilePanels")
                 .field(mounts)
                 .finish(),
+            Self::PluginLayoutsChanged => formatter.write_str("PluginLayoutsChanged"),
             Self::PluginPanelTabClosed { plugin_id, tab } => formatter
                 .debug_struct("PluginPanelTabClosed")
                 .field("plugin_id", plugin_id)
@@ -1618,10 +1739,14 @@ impl std::fmt::Debug for BridgeCommand {
             | BridgeCommand::ExplorerDuplicate { .. }
             | BridgeCommand::ExplorerDiscard { .. }
             | BridgeCommand::ExplorerPullRequest { .. }
+            | BridgeCommand::ExplorerCommits { .. }
             | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
             Self::FetchArchivedTimeline { .. } => formatter.write_str("FetchArchivedTimeline"),
             Self::ListArchivedWorkspaces { .. } => formatter.write_str("ListArchivedWorkspaces"),
+            Self::InspectWorkspaceRecovery { .. } => {
+                formatter.write_str("InspectWorkspaceRecovery")
+            }
             Self::RecoverWorkspace { .. } => formatter.write_str("RecoverWorkspace"),
             Self::ListImportSessions { generation, .. } => formatter
                 .debug_struct("ListImportSessions")
@@ -1663,6 +1788,9 @@ impl std::fmt::Debug for BridgeCommand {
             Self::SaveHostProfile { .. } => formatter.write_str("SaveHostProfile"),
             Self::FetchAccountAvatar { .. } => formatter.write_str("FetchAccountAvatar"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
+            Self::HostSkills { action, .. } => {
+                formatter.debug_tuple("HostSkills").field(action).finish()
+            }
             Self::HostProjectRename { .. } => formatter.write_str("HostProjectRename"),
             Self::HostProjectInspect { .. } => formatter.write_str("HostProjectInspect"),
             Self::HostProjectRemove { .. } => formatter.write_str("HostProjectRemove"),
@@ -1683,6 +1811,8 @@ impl std::fmt::Debug for BridgeCommand {
                 formatter.write_str("FetchHostProviderControls")
             }
             Self::RefreshHostProvider { .. } => formatter.write_str("RefreshHostProvider"),
+            Self::FetchProviderReport { .. } => formatter.write_str("FetchProviderReport"),
+            Self::ResumeCommand { .. } => formatter.write_str("ResumeCommand"),
             Self::AddConnectedHost { .. } => formatter.write_str("AddConnectedHost"),
             Self::UpdateConnectedHost { .. } => formatter.write_str("UpdateConnectedHost"),
             Self::RemoveConnectedHost { .. } => formatter.write_str("RemoveConnectedHost"),
@@ -1800,8 +1930,10 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("mode", mode)
                 .field("request_id", request_id)
                 .finish(),
-            Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
+            Self::RefreshAgent { .. } => formatter.write_str("RefreshAgent"),
+            Self::UnarchiveAgent { .. } => formatter.write_str("UnarchiveAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
+            Self::MeasureLatency { .. } => formatter.write_str("MeasureLatency(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
             Self::FetchHistory | Self::FetchHistoryPage(_) => formatter.write_str("FetchHistory"),
             Self::RefreshUsage { force } => formatter
@@ -2186,6 +2318,9 @@ pub enum ExplorerReply {
     /// None when the daemon does not know timelines.
     Timeline(Option<Box<paseo_protocol::PullRequestTimelineResponse>>),
     Check(Box<paseo_protocol::CheckDetails>),
+    Commits(crate::commits::CommitList),
+    /// None for a file without text to compare.
+    CommitFile(Option<Box<paseo_protocol::ParsedDiffFile>>),
 }
 fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
     match command {
@@ -2195,6 +2330,11 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
             ..
         }
         | BridgeCommand::ExplorerPullRequest {
+            workspace,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerCommits {
             workspace,
             generation,
             ..
@@ -2979,6 +3119,33 @@ pub(crate) async fn execute_explorer(
                 Ok(Check(Box::new(details)))
             }
         },
+        BridgeCommand::ExplorerCommits { cwd, read, .. } => {
+            let id = new_request_id();
+            let request = match read {
+                CommitRead::List => paseo_client::checkout_commits_list_request(&id, cwd),
+                CommitRead::File { sha, path } => {
+                    paseo_client::checkout_commit_file_diff_request(&id, cwd, sha, path)
+                }
+            };
+            match client.request(request, &id).await.map_err(failure)? {
+                SessionOutboundMessage::CheckoutCommitsListResponse { payload } => {
+                    match payload.error.0 {
+                        Some(error) => Err(error.message),
+                        None => Ok(Commits(crate::commits::CommitList {
+                            base: payload.base_ref.0,
+                            commits: payload.commits,
+                        })),
+                    }
+                }
+                SessionOutboundMessage::CheckoutCommitFileDiffResponse { payload } => {
+                    match payload.error.0 {
+                        Some(error) => Err(error.message),
+                        None => Ok(CommitFile(payload.file.0.map(Box::new))),
+                    }
+                }
+                _ => Err("差分を取得できませんでした".into()),
+            }
+        }
         BridgeCommand::ExplorerDiscard {
             cwd,
             path,
@@ -3060,7 +3227,6 @@ pub enum BridgeEvent {
         generation: u64,
         result: Result<ExplorerReply, String>,
     },
-    ForgeSupported(bool),
     AttachmentResults(String, Result<Items, String>),
     QueueSupported(bool),
     QueueSnapshot {
@@ -3257,6 +3423,11 @@ pub enum BridgeEvent {
         entries: Result<Vec<crate::state::HostProviderView>, String>,
         config: Result<serde_json::Value, String>,
     },
+    ProviderReport {
+        request_id: String,
+        text: String,
+    },
+    ResumeCommand(Option<String>),
     ConnectedHosts {
         server_id: String,
         result: Result<paseo_protocol::HostDirectory, String>,
@@ -3274,6 +3445,11 @@ pub enum BridgeEvent {
     ActivityLog {
         server_id: String,
         payload: Box<paseo_protocol::session::ActivityLogPayload>,
+    },
+    /// `None` when the host did not answer in time.
+    HostLatency {
+        server_id: String,
+        latency: Option<Duration>,
     },
     DiagnosticsLatency {
         server_id: String,
@@ -3466,6 +3642,7 @@ pub enum BridgeEvent {
     },
     /// A plugin changes a composer or the New workspace screen.
     PluginComposerCall(Box<crate::plugin_composers::PluginComposerCall>),
+    PluginLayoutCall(Box<crate::state::plugin_layout::PluginLayoutCall>),
     /// A file panel changed how its tab is labelled.
     PluginFileTab(crate::file_panels::FileTabUpdate),
     OpenPluginPanel {
@@ -3475,6 +3652,7 @@ pub enum BridgeEvent {
         agent_id: Option<String>,
         agent_panel: bool,
         location: String,
+        launch: paseo_plugin_ui::PanelLaunch,
     },
     OpenPluginAgent {
         agent_id: String,
@@ -3618,6 +3796,8 @@ pub enum BridgeEvent {
     },
     HistoryRefreshed {
         request_id: String,
+        /// The provider's history no longer matches the agent's, which stays as it was.
+        diverged: bool,
     },
     HistoryFailed {
         request_id: String,
@@ -3626,6 +3806,8 @@ pub enum BridgeEvent {
     /// Every usage report read on this connection so far.
     UsageReports {
         reports: Vec<UsageReportView>,
+        /// Whether the list ended, rather than being one report after another.
+        complete: bool,
     },
     UsageFailed {
         message: String,
@@ -3754,6 +3936,9 @@ pub enum BridgeEvent {
 }
 
 /// Desktop bridge configuration. Tests pass an explicit temporary home; production uses
+/// How long blocking work may hold up the end of the bridge once the daemon has stopped.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// `PASEO_HOME` with the CLI's raw path semantics.
 #[derive(Clone, Debug)]
 pub struct BridgeOptions {
@@ -3767,8 +3952,14 @@ pub struct BridgeOptions {
     /// them. Tests against a daemon they did not start turn this off, so the host never
     /// fetches the user's real Claude usage.
     pub usage_reports: bool,
-    /// Starts the in-app daemon with the host's integrations.
+    /// Starts the daemon with the host's integrations.
     pub daemon_launcher: Arc<dyn DaemonLauncher>,
+    /// Whether the daemon that this bridge started goes on when the bridge stops. The app sets
+    /// it when it quits.
+    pub keep_daemon: Arc<AtomicBool>,
+    /// The version of the daemon that the launcher starts. One of another version that an earlier
+    /// start of the app left running is replaced. `None` leaves every daemon alone.
+    pub daemon_version: Option<String>,
 }
 
 impl BridgeOptions {
@@ -3789,9 +3980,13 @@ impl Default for BridgeOptions {
             connect_timeout: Duration::from_secs(5),
             reconnect_initial: Duration::from_millis(250),
             reconnect_max: Duration::from_secs(5),
-            daemon_shutdown_timeout: Duration::from_secs(2),
+            daemon_shutdown_timeout: Duration::from_secs(15),
             usage_reports: true,
             daemon_launcher: daemon_host::default_launcher(),
+            keep_daemon: Arc::default(),
+            // Unlike upstream's, a development build shares the home of the installed app and must
+            // not take its daemon.
+            daemon_version: (!cfg!(debug_assertions)).then(|| env!("CARGO_PKG_VERSION").into()),
         }
     }
 }
@@ -3884,7 +4079,9 @@ pub(crate) fn spawn_for_window(
                 .build();
             match runtime {
                 Ok(runtime) => {
-                    let runtime_shutdown_timeout = options.daemon_shutdown_timeout;
+                    let runtime_shutdown_timeout = options
+                        .daemon_shutdown_timeout
+                        .min(RUNTIME_SHUTDOWN_TIMEOUT);
                     runtime.block_on(run_bridge(
                         options,
                         waker,
@@ -5239,6 +5436,8 @@ enum ControlEvent {
 enum ControlFailureKind {
     Operation,
     Protocol,
+    /// The connection went away before the daemon answered a sent message.
+    SendUnconfirmed,
 }
 
 impl ControlEvent {
@@ -5285,7 +5484,20 @@ fn agent_failure_event(
                 &[message, agent_id],
             ),
         },
+        ControlFailureKind::SendUnconfirmed => BridgeEvent::Error {
+            title: tr(lang, crate::composer::FAILED_TO_SEND).to_owned(),
+            message: message.to_owned(),
+        },
     }
+}
+
+/// Upstream `describeSendError`: what to say when the connection was lost under a sent message.
+fn send_connection_lost(lang: Lang, error: &paseo_client::ClientError) -> Option<&'static str> {
+    matches!(
+        error,
+        paseo_client::ClientError::Closed { .. } | paseo_client::ClientError::Connect { .. }
+    )
+    .then(|| tr(lang, crate::composer::SEND_UNCONFIRMED))
 }
 
 /// Reads of agent timelines, run by [`timeline_loop`].
@@ -5330,6 +5542,11 @@ pub(crate) enum ControlCommand {
         Option<String>,
         Option<bool>,
         ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
+        BridgeWaker,
+    ),
+    InspectRecovery(
+        String,
+        ProjectReply<Result<WorkspaceInspection, String>>,
         BridgeWaker,
     ),
     RecoverWorkspace(String, ProjectReply<Result<(), String>>, BridgeWaker),
@@ -5453,7 +5670,7 @@ enum ComposerCommand {
     },
     UploadFile {
         attachment_id: u64,
-        path: PathBuf,
+        source: UploadSource,
         file_name: String,
         mime_type: String,
     },
@@ -5479,6 +5696,8 @@ enum ComposerLane {
     // Provider discovery may launch a process. File searches should not wait for it.
     DirectorySuggestions,
     AttachmentSearch,
+    /// By its request: an address does not wait for the others of a prompt.
+    LinkedAttachment(String),
     ListCommands,
     Images,
     Uploads,
@@ -5497,6 +5716,9 @@ impl ComposerCommand {
                 draft_id: request.draft_id.clone(),
             },
             Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
+            Self::SearchAttachments(search) if search.is_linked() => {
+                ComposerLane::LinkedAttachment(search.id().to_owned())
+            }
             Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
             Self::ListCommands(_) => ComposerLane::ListCommands,
             Self::FetchMessageImage { .. } | Self::FetchMarkdownImage(..) => ComposerLane::Images,
@@ -5809,6 +6031,9 @@ impl ConnectFailure {
             ConnectFailureKind::Startup => {
                 trf(lang, "デーモンの起動に失敗しました: {0}", &[&self.message])
             }
+            ConnectFailureKind::Stopped if self.message.is_empty() => {
+                tr(lang, "デーモンが停止しました").to_owned()
+            }
             ConnectFailureKind::Stopped => {
                 trf(lang, "デーモンが停止しました: {0}", &[&self.message])
             }
@@ -5973,8 +6198,11 @@ struct DaemonLifecycle {
     owned: Option<Box<dyn OwnedDaemon>>,
     restart_listen: Option<String>,
     suppress_start_until: Option<time::Instant>,
-    /// Why the owned daemon stopped itself. Like upstream's supervisor, it is not started again.
+    /// Why the owned daemon stopped, or empty when someone asked it to. Like upstream's
+    /// supervisor, it is not started again.
     stopped: Option<String>,
+    /// The version of the daemon that already ran was looked at.
+    version_checked: bool,
 }
 
 /// What the owned daemon asks of this process.
@@ -5988,7 +6216,9 @@ impl DaemonLifecycle {
         match &self.owned {
             Some(handle) => tokio::select! {
                 biased;
-                reason = handle.wait_fatal() => OwnedDaemonRequest::Stopped(reason),
+                reason = handle.wait_stopped() => {
+                    OwnedDaemonRequest::Stopped(reason.unwrap_or_default())
+                }
                 () = handle.wait_restart_request() => OwnedDaemonRequest::Restart,
             },
             None => std::future::pending().await,
@@ -6002,6 +6232,7 @@ impl DaemonLifecycle {
                 if let Some(handle) = self.owned.take() {
                     let _ = handle.shutdown().await;
                 }
+                crate::app_log::note(&format!("the daemon stopped: {reason}"));
                 self.stopped = Some(reason);
             }
         }
@@ -6183,11 +6414,6 @@ async fn run_bridge(
         emit(
             &events,
             &waker,
-            BridgeEvent::ForgeSupported(session.events_client.supports_forge_search()),
-        );
-        emit(
-            &events,
-            &waker,
             BridgeEvent::QueueSupported(session.events_client.supports_agent_message_queue()),
         );
         let endpoint = session.endpoint.clone();
@@ -6209,7 +6435,6 @@ async fn run_bridge(
             &prepared_sends,
         )
         .await;
-        emit(&events, &waker, BridgeEvent::ForgeSupported(false));
         emit(&events, &waker, BridgeEvent::QueueSupported(false));
         match exit {
             LoopExit::Shutdown => break,
@@ -6268,10 +6493,23 @@ async fn run_bridge(
     }
 
     if let Some(handle) = cache.daemon.owned.take() {
-        if crate::updates::flow::is_replaced() {
+        let replaced = crate::updates::flow::is_replaced();
+        if replaced {
             handle.keep_terminals();
         }
-        let _ = time::timeout(options.daemon_shutdown_timeout, handle.shutdown()).await;
+        let keep = options.keep_daemon.load(Ordering::SeqCst) && !replaced;
+        let end = if keep {
+            handle.leave_running()
+        } else {
+            handle.shutdown()
+        };
+        let ended = time::timeout(options.daemon_shutdown_timeout, end).await;
+        crate::app_log::note(&match ended {
+            Ok(Ok(())) if keep => "left the daemon running".to_owned(),
+            Ok(Ok(())) => "stopped the daemon".to_owned(),
+            Ok(Err(error)) => format!("could not stop the daemon: {error}"),
+            Err(_) => "the daemon did not stop in time".to_owned(),
+        });
     }
 }
 
@@ -6508,6 +6746,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::ExplorerDuplicate { .. }
                 | BridgeCommand::ExplorerDiscard { .. }
 | BridgeCommand::ExplorerPullRequest { .. }
+            | BridgeCommand::ExplorerCommits { .. }
             | BridgeCommand::ExplorerDelete { .. }),
             ) => {
                 let _ = emit(
@@ -6810,11 +7049,14 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchHostDevices { .. }
                 | BridgeCommand::SaveHostProfile { .. }
                 | BridgeCommand::SetHostTailscale { .. }
+                | BridgeCommand::HostSkills { .. }
                 | BridgeCommand::McpServer { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
                 | BridgeCommand::FetchHostProviderControls { .. }
                 | BridgeCommand::RefreshHostProvider { .. }
+                | BridgeCommand::FetchProviderReport { .. }
+                | BridgeCommand::ResumeCommand { .. }
                 | BridgeCommand::AddConnectedHost { .. }
                 | BridgeCommand::UpdateConnectedHost { .. }
                 | BridgeCommand::RemoveConnectedHost { .. }
@@ -6865,6 +7107,10 @@ fn drain_disconnected_commands(
                             result: Err(message),
                         }
                     }
+                    BridgeCommand::HostSkills { server_id, action } => BridgeEvent::HostDevices {
+                        server_id,
+                        part: crate::state::DevicePart::Skills(action, Err(message)),
+                    },
                     BridgeCommand::SetHostTailscale {
                         server_id, enabled, ..
                     } => BridgeEvent::HostDevices {
@@ -6979,6 +7225,21 @@ fn drain_disconnected_commands(
                         entries: Err(message.clone()),
                         config: Err(message),
                     },
+                    BridgeCommand::FetchProviderReport { request_id, .. } => {
+                        BridgeEvent::ProviderReport {
+                            request_id,
+                            text: message,
+                        }
+                    }
+                    BridgeCommand::ResumeCommand {
+                        provider,
+                        session_id,
+                        ..
+                    } => BridgeEvent::ResumeCommand(crate::tab_menu::resume_command(
+                        &provider,
+                        &session_id,
+                        &Value::Null,
+                    )),
                     BridgeCommand::RefreshHostProvider { server_id, .. }
                     | BridgeCommand::PatchHostProviders { server_id, .. } => {
                         BridgeEvent::HostProviderChange {
@@ -7007,6 +7268,10 @@ fn drain_disconnected_commands(
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
+            Ok(BridgeCommand::InspectWorkspaceRecovery { reply, .. }) => {
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
+                waker();
+            }
             Ok(BridgeCommand::RecoverWorkspace { reply, .. }) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
@@ -7016,7 +7281,7 @@ fn drain_disconnected_commands(
                 waker();
             }
             // ConnectionChanged already cancelled any in-flight probe in the UI.
-            Ok(BridgeCommand::CollectDiagnostics { .. }) => {}
+            Ok(BridgeCommand::CollectDiagnostics { .. } | BridgeCommand::MeasureLatency { .. }) => {}
             Ok(BridgeCommand::SearchFiles { reply, .. }) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
@@ -7126,7 +7391,9 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::TransformTimeline(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
+            | Ok(BridgeCommand::PluginLayoutsChanged)
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
+            | Ok(BridgeCommand::RetryPluginPanel { .. })
             | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::RunPluginSlashCommand { .. })
             | Ok(BridgeCommand::OpenPluginNotification { .. })
@@ -7146,7 +7413,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::WatchMcpServers(_) | BridgeCommand::Authentication(_))
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
-            | Ok(BridgeCommand::RefreshHistoryAgent { .. })
+            | Ok(BridgeCommand::RefreshAgent { .. })
+            | Ok(BridgeCommand::UnarchiveAgent { .. })
             | Ok(BridgeCommand::RefreshUsage { .. })
             // The UI drops its agent usage reads when the connection does.
             | Ok(BridgeCommand::RefreshAgentUsage { .. })
@@ -7202,11 +7470,88 @@ async fn wait_backoff(
     }
 }
 
-async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<String>, String> {
+/// The daemon of this machine.
+struct LocalDaemon {
+    /// Where this app connects: as the owner where the daemon offers that.
+    connect: String,
+    listen: String,
+    /// The process and start of one that the desktop app left running.
+    left_running: Option<(u64, String)>,
+}
+
+impl LocalDaemon {
+    fn owned(daemon: &dyn crate::daemon_host::OwnedDaemon) -> Self {
+        let listen = daemon.listen_address();
+        Self {
+            connect: daemon.owner_endpoint().unwrap_or_else(|| listen.clone()),
+            listen,
+            left_running: None,
+        }
+    }
+}
+
+/// Stops the daemon that the desktop app left running when its version is not the one of this app,
+/// as upstream does, and tells whether it is gone. Terminals go on where they can. A daemon that
+/// refuses, such as one inside an older app that still runs, stays.
+async fn stop_other_version(options: &BridgeOptions, running: &LocalDaemon) -> bool {
+    let (Some(instance), Some(bundled)) = (&running.left_running, &options.daemon_version) else {
+        return false;
+    };
+    let identity = desktop_identity();
+    let connected = DaemonClient::connect(
+        &running.connect,
+        &options.home,
+        options.connect_timeout,
+        &identity,
+    );
+    let Ok(client) = connected.await else {
+        return false;
+    };
+    let info = client.server_info();
+    let version = info.version.as_deref().unwrap_or_default().trim();
+    let version = version.trim_start_matches(['v', 'V']).to_owned();
+    if version.is_empty() || version == *bundled {
+        client.close().await;
+        return false;
+    }
+    crate::app_log::note(&format!(
+        "replacing the daemon v{version} (PID {}) with v{bundled}",
+        instance.0
+    ));
+    let keep_terminals = cfg!(unix) && paseo_client::supports_terminal_keep(info);
+    if let Err(error) = daemon_host::stop(client, keep_terminals).await {
+        crate::app_log::note(&format!("the daemon goes on: {error}"));
+        return false;
+    }
+    let gone = async {
+        loop {
+            let home = options.home.clone();
+            let lock = tokio::task::spawn_blocking(move || read_running_lock(&home).ok()).await;
+            let same =
+                |lock: paseo_core::pid_lock::PidLockInfo| (lock.pid, lock.started_at) == *instance;
+            if !lock.ok().flatten().is_some_and(same) {
+                break;
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    time::timeout(options.daemon_shutdown_timeout, gone)
+        .await
+        .is_ok()
+}
+
+async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<LocalDaemon>, String> {
     let result = tokio::task::spawn_blocking(move || match read_running_lock(&home) {
         Ok(info) => match info.listen {
             Some(listen) => normalize_host_target(&listen)
-                .map(Some)
+                .map(|listen| {
+                    let managed = info.desktop_managed == Some(true);
+                    Some(LocalDaemon {
+                        connect: info.owner_endpoint.unwrap_or_else(|| listen.clone()),
+                        listen,
+                        left_running: managed.then_some((info.pid, info.started_at)),
+                    })
+                })
                 .map_err(|error| error.message),
             None => Ok(None),
         },
@@ -7228,7 +7573,7 @@ async fn wait_for_published_listen(
     lang: &LangHandle,
     home: PathBuf,
     timeout: Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<LocalDaemon>, String> {
     let deadline = time::Instant::now() + timeout;
     loop {
         if let Some(listen) = published_listen(lang, home.clone()).await? {
@@ -7253,23 +7598,27 @@ fn configured_listen(lang: Lang, home: &std::path::Path) -> Result<String, Strin
     Ok(paseo_core::config::resolve_managed_listen_address(&config))
 }
 
-/// Returns the actual listen address and whether it belongs to a daemon on this Mac.
+/// The daemon of this Mac, started if need be.
 async fn resolve_endpoint(
     lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
-) -> Result<(String, bool), ConnectFailure> {
-    if let Some(handle) = daemon.owned.as_ref() {
+) -> Result<LocalDaemon, ConnectFailure> {
+    if let Some(handle) = daemon.owned.as_deref() {
         // Launched by this desktop process, so it always runs on this Mac.
-        return Ok((handle.listen_address(), true));
+        return Ok(LocalDaemon::owned(handle));
     }
 
     let home = options.home.clone();
     match published_listen(lang, home.clone()).await {
         // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
-        Ok(Some(listen)) => {
+        Ok(Some(running)) => {
             daemon.stopped = None;
-            return Ok((listen, true));
+            let check =
+                options.auto_start_daemon && !std::mem::replace(&mut daemon.version_checked, true);
+            if !(check && stop_other_version(options, &running).await) {
+                return Ok(running);
+            }
         }
         Ok(None) => {}
         Err(message) => return Err(ConnectFailure::unreachable(message)),
@@ -7306,16 +7655,17 @@ async fn resolve_endpoint(
         .await
     {
         Ok(handle) => {
-            let endpoint = handle.listen_address();
+            let started = LocalDaemon::owned(handle.as_ref());
+            crate::app_log::note(&format!("started the daemon on {}", started.listen));
             daemon.owned = Some(handle);
             daemon.restart_listen = None;
             // Started by this desktop process, so it runs on this Mac.
-            Ok((endpoint, true))
+            Ok(started)
         }
         Err(DaemonStartError::AlreadyRunning) => {
             match wait_for_published_listen(lang, home, options.connect_timeout).await {
                 // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
-                Ok(Some(listen)) => Ok((listen, true)),
+                Ok(Some(running)) => Ok(running),
                 Ok(None) => Err(ConnectFailure::unreachable(tr(
                     lang.get(),
                     "別のプロセスがデーモンを起動中です。まだ接続できません",
@@ -7339,9 +7689,13 @@ async fn establish_session(
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
-    let (endpoint, local_daemon) = resolve_endpoint(lang, options, daemon).await?;
+    let LocalDaemon {
+        connect: endpoint,
+        listen,
+        ..
+    } = resolve_endpoint(lang, options, daemon).await?;
     // Keep query credentials out of connection events and server identity.
-    let display_endpoint = paseo_client::describe_target(&endpoint);
+    let display_endpoint = paseo_client::describe_target(&listen);
     let _ = emit(
         events,
         waker,
@@ -7419,7 +7773,7 @@ async fn establish_session(
     Ok(Box::new(ConnectedSession {
         composer_connector,
         connect_listen: ConnectListen::new(endpoint),
-        local_daemon: local_daemon && host.is_none(),
+        local_daemon: host.is_none(),
         host,
         endpoint: display_endpoint,
         home: options.home.clone(),
@@ -7479,6 +7833,10 @@ fn provider_config(mut config: paseo_protocol::MutableDaemonConfig) -> serde_jso
 
 fn connected_host_error(lang: Lang, error: paseo_client::ClientError) -> String {
     let (code, message) = client_error_parts(lang, error);
+    // The daemon says these in English about the invitation of a link.
+    if let Some((_, text)) = code.as_deref().and_then(crate::view::refusal_copy) {
+        return tr(lang, text).to_owned();
+    }
     daemon_error_message(code, message)
 }
 
@@ -7505,6 +7863,9 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             request_id,
             ask,
         } => mcp_server::ask(connector, server_id, request_id, ask).await,
+        BridgeCommand::HostSkills { server_id, action } => {
+            host_devices::skills(connector, server_id, action).await
+        }
         BridgeCommand::SetHostTailscale {
             server_id,
             enabled,
@@ -7642,6 +8003,7 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 label,
                 metadata: None,
                 source_key: None,
+                merge: Some(true),
             };
             let result = async {
                 manager_client(connector, &server_id)
@@ -7659,9 +8021,16 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             registration_id,
             enabled,
             label,
+            connection,
         } => {
+            let replace = connection
+                .as_ref()
+                .is_some_and(|change| change.replace_identity);
             let patch = paseo_protocol::HostsUpdatePatch {
                 enabled,
+                pairing: connection.is_some().then_some(true),
+                connection: connection.map(|change| change.connection),
+                replace_identity: replace.then_some(true),
                 label: label
                     .map(paseo_protocol::OptionalNullable::Value)
                     .unwrap_or_default(),
@@ -7681,14 +8050,24 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::RemoveConnectedHost {
             server_id,
             registration_id,
+            route,
         } => {
             let result = async {
-                manager_client(connector, &server_id)
-                    .await?
-                    .hosts_remove(&registration_id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| connected_host_error(connector.lang.get(), e))
+                let mut client = manager_client(connector, &server_id).await?;
+                match route {
+                    Some(_) => {
+                        let patch = paseo_protocol::HostsUpdatePatch {
+                            remove_route: route,
+                            ..Default::default()
+                        };
+                        client
+                            .hosts_update(&registration_id, patch)
+                            .await
+                            .map(|_| ())
+                    }
+                    None => client.hosts_remove(&registration_id).await.map(|_| ()),
+                }
+                .map_err(|e| connected_host_error(connector.lang.get(), e))
             }
             .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
@@ -7721,6 +8100,36 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 entries,
                 config,
             }
+        }
+        BridgeCommand::FetchProviderReport {
+            server_id,
+            provider,
+            request_id,
+        } => {
+            let text = provider_report(connector, &server_id, &provider)
+                .await
+                .unwrap_or_else(|error| error);
+            BridgeEvent::ProviderReport { request_id, text }
+        }
+        BridgeCommand::ResumeCommand {
+            server_id,
+            provider,
+            session_id,
+        } => {
+            // Upstream also writes the plain command while it has no config.
+            let providers = match host_client(connector, &server_id).await {
+                Ok(mut client) => {
+                    let config = client.get_daemon_config().await;
+                    client.completed();
+                    config.map(provider_config).unwrap_or_default()
+                }
+                Err(_) => Value::Null,
+            };
+            BridgeEvent::ResumeCommand(crate::tab_menu::resume_command(
+                &provider,
+                &session_id,
+                &providers,
+            ))
         }
         BridgeCommand::PatchHostProviders { server_id, patch } => {
             let removed = patch.extra.contains_key("removeProviders");
@@ -7779,6 +8188,28 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
     }
 }
 
+/// The daemon runs the provider for this, for up to two minutes, and then lists its models again.
+const PROVIDER_REPORT_TIMEOUT: Duration = Duration::from_secs(180);
+
+async fn provider_report(
+    connector: &ComposerConnector,
+    server_id: &str,
+    provider: &str,
+) -> Result<String, String> {
+    let id = new_request_id();
+    let mut client = host_client(connector, server_id).await?;
+    let request = DaemonClient::provider_diagnostic_request(&id, provider);
+    let response = client
+        .request_with_timeout(request, &id, PROVIDER_REPORT_TIMEOUT)
+        .await
+        .map_err(|error| error.to_string())?;
+    client.completed();
+    match response {
+        SessionOutboundMessage::ProviderDiagnosticResponse { payload } => Ok(payload.diagnostic),
+        _ => Err(tr(connector.lang.get(), "診断レポートを取得できませんでした").to_owned()),
+    }
+}
+
 async fn host_providers(
     lang: &LangHandle,
     client: &mut DaemonClient,
@@ -7804,6 +8235,8 @@ async fn host_providers(
                         .collect(),
                     description: entry.description,
                     authentication: entry.authentication,
+                    docs_url: entry.docs_url,
+                    checked_at: entry.fetched_at,
                 })
                 .collect()
         })
@@ -8294,6 +8727,7 @@ async fn run_connected(
             waker,
             BridgeEvent::UsageReports {
                 reports: Vec::new(),
+                complete: true,
             },
         );
     }
@@ -9511,6 +9945,7 @@ async fn run_connected(
                                     | BridgeCommand::ExplorerDuplicate { .. }
                                     | BridgeCommand::ExplorerDiscard { .. }
         | BridgeCommand::ExplorerPullRequest { .. }
+                    | BridgeCommand::ExplorerCommits { .. }
                     | BridgeCommand::ExplorerDelete { .. })) => {
                                     queue_control_request(
                                         lang.get(),
@@ -9533,11 +9968,12 @@ async fn run_connected(
                                     | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                                     | BridgeCommand::ArchiveHostAgents { .. } | BridgeCommand::DetachHostAgent { .. }
                                     | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. } | BridgeCommand::McpServer { .. }
+                                    | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::ChangeHostAccess { .. } | BridgeCommand::InviteToHost { .. } | BridgeCommand::SaveHostProfile { .. } | BridgeCommand::SetHostTailscale { .. } | BridgeCommand::HostSkills { .. } | BridgeCommand::McpServer { .. }
                                     | BridgeCommand::FetchHostProviders { .. }
                                     | BridgeCommand::FetchHostProviderControls { .. }
                                     | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
                                     | BridgeCommand::RemoveConnectedHost { .. }
+                                    | BridgeCommand::FetchProviderReport { .. } | BridgeCommand::ResumeCommand { .. }
                                     | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
                                     // A long update must not block the event stream or control socket.
                                     let connector = checkout_connector.clone();
@@ -9828,7 +10264,7 @@ async fn run_connected(
                                 }
                                 Ok(BridgeCommand::UploadFile {
                                     attachment_id,
-                                    path,
+                                    source,
                                     file_name,
                                     mime_type,
                                 }) => {
@@ -9837,7 +10273,7 @@ async fn run_connected(
                                         &composer_commands,
                                         ComposerCommand::UploadFile {
                                             attachment_id,
-                                            path,
+                                            source,
                                             file_name,
                                             mime_type,
                                         },
@@ -10030,12 +10466,16 @@ async fn run_connected(
                                     let command = PluginPanelCommand::TransformTimeline(request);
                                     plugin_hosts.send(Some(&server_id), command);
                                 }
+                                Ok(BridgeCommand::PluginLayoutsChanged) => {
+                                    plugin_hosts.show(PluginPanelCommand::LayoutsChanged);
+                                }
                                 Ok(BridgeCommand::PluginWorkspaceInput {
                                     theme,
                                     host_label,
                                     workspace_id,
                                     workspace_name,
                                     open_panels,
+                                    panel_tabs,
                                 }) => {
                                     // The UI replays this selection on reconnect and directory changes,
                                     // including workspaces without a selected agent or plugin panel.
@@ -10046,6 +10486,7 @@ async fn run_connected(
                                             workspace_id,
                                             workspace_name,
                                             open_panels,
+                                            panel_tabs,
                                         });
                                 }
                                 Ok(BridgeCommand::DispatchPluginUiEvent {
@@ -10061,6 +10502,13 @@ async fn run_connected(
                                         revision,
                                         handler_id,
                                         payload,
+                                    });
+                                }
+                                Ok(BridgeCommand::RetryPluginPanel { plugin_id, panel_id, agent_id, instance, location }) => {
+                                    plugin_hosts.send_to(&plugin_id, |plugin_id| PluginPanelCommand::RetryPanel {
+                                        plugin_id,
+                                        target: crate::state::PluginPanelTarget { panel_id, agent_id, instance },
+                                        location,
                                     });
                                 }
                                 Ok(BridgeCommand::RunPluginSlashCommand { plugin_id, name, args, target }) => {
@@ -10184,12 +10632,34 @@ async fn run_connected(
                                         waker();
                                     }
                                 }
+                                Ok(BridgeCommand::InspectWorkspaceRecovery { workspace_id, reply }) => {
+                                    if let Err(error) = control_commands.try_send(ControlCommand::InspectRecovery(workspace_id, reply, waker.clone()))
+                                        && let ControlCommand::InspectRecovery(_, reply, _) = error.into_inner() {
+                                        reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
+                                        waker();
+                                    }
+                                }
                                 Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
                                     if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
                                         && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
                                         reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
                                         waker();
                                     }
+                                }
+                                Ok(BridgeCommand::Branch(BranchQuery::RemoteUrl { server_id: Some(server_id), cwd, reply })) => {
+                                    let connector = checkout_connector.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let query = BranchQuery::RemoteUrl { server_id: None, cwd, reply };
+                                        match host_client(&connector, &server_id).await {
+                                            Ok(mut client) => {
+                                                bridge_composer::branch_query(&mut client, query, &connector.lang).await;
+                                                client.completed();
+                                            }
+                                            Err(message) => query.reject(&message),
+                                        }
+                                        waker();
+                                    });
                                 }
                                 Ok(BridgeCommand::Branch(query)) => {
                                     if let BranchQuery::PullRequests { query: text, reply, .. } = &query
@@ -10427,7 +10897,7 @@ async fn run_connected(
                                 Ok(BridgeCommand::UploadRemoteFile {
                                     server_id,
                                     attachment_id,
-                                    path,
+                                    source,
                                     file_name,
                                     mime_type,
                                 }) => {
@@ -10440,7 +10910,7 @@ async fn run_connected(
                                                 let event = bridge_composer::upload_file(
                                                     &mut client,
                                                     attachment_id,
-                                                    path,
+                                                    source,
                                                     file_name,
                                                     mime_type,
                                                     &connector.lang,
@@ -10703,7 +11173,14 @@ async fn run_connected(
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }
                                 }
-                                Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
+                                Ok(BridgeCommand::UnarchiveAgent { request_id, agent_id }) => {
+                                    let supported = events_client.supports_unarchive_agent();
+                                    let message = sidebar.unarchive_request(request_id, agent_id, supported);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::RefreshAgent { request_id, agent_id }) => {
                                     let message = sidebar.refresh_request(request_id, agent_id);
                                     if let Err(error) = events_client.send(message).await {
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
@@ -10750,6 +11227,19 @@ async fn run_connected(
                                             break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                         }
                                     }
+                                }
+                                Ok(BridgeCommand::MeasureLatency { server_id }) => {
+                                    let connector = checkout_connector.clone();
+                                    let events = events.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        let latency = measure_host_latency(&connector, &server_id).await;
+                                        let _ = emit(
+                                            &events,
+                                            &waker,
+                                            BridgeEvent::HostLatency { server_id, latency },
+                                        );
+                                    });
                                 }
                                 Ok(BridgeCommand::SearchFiles { request_id, cwd, query, reply }) => {
                                     let message = SessionInboundMessage::DirectorySuggestions(Box::new(
@@ -11744,12 +12234,23 @@ async fn run_composer_command(
         ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::directory_suggestions(&mut client, request).await,
         ))],
-        ComposerCommand::SearchAttachments(r) => vec![ControlEvent::Emit(Box::new(
-            BridgeEvent::AttachmentResults(
-                r.id().to_owned(),
-                search_attachments(lang, &mut client, r).await,
-            ),
-        ))],
+        ComposerCommand::SearchAttachments(search) => {
+            let id = search.id().to_owned();
+            let results = match search {
+                Search::At(server_id, search) => match host_client(&connector, &server_id).await {
+                    Ok(mut peer) => {
+                        let results = search_attachments(lang, &mut peer, *search).await;
+                        peer.completed();
+                        results
+                    }
+                    Err(message) => Err(message),
+                },
+                search => search_attachments(lang, &mut client, search).await,
+            };
+            vec![ControlEvent::Emit(Box::new(
+                BridgeEvent::AttachmentResults(id, results),
+            ))]
+        }
         ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::list_commands(&mut client, request).await,
         ))],
@@ -11809,14 +12310,14 @@ async fn run_composer_command(
         }
         ComposerCommand::UploadFile {
             attachment_id,
-            path,
+            source,
             file_name,
             mime_type,
         } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::upload_file(
                 &mut client,
                 attachment_id,
-                path,
+                source,
                 file_name,
                 mime_type,
                 lang,
@@ -12280,6 +12781,11 @@ async fn control_loop(
             }
             ControlCommand::ListArchivedWorkspaces(query, include_background, reply, wake) => {
                 reply.send(recovery::list(lang, &mut client, query, include_background).await);
+                wake();
+                Vec::new()
+            }
+            ControlCommand::InspectRecovery(workspace_id, reply, wake) => {
+                reply.send(recovery::inspect(lang, &mut client, &workspace_id).await);
                 wake();
                 Vec::new()
             }
@@ -12972,6 +13478,7 @@ async fn search_attachments(
     search: Search,
 ) -> Result<Items, String> {
     match search {
+        Search::At(..) => Err(tr(lang.get(), "ホストが接続されていません").into()),
         Search::Forge(request, forge, host) => {
             let response = client
                 .forge_search(request)
@@ -12995,6 +13502,11 @@ async fn search_attachments(
             }
             Ok(Items::Forge(response.items))
         }
+        Search::Linked(request) => client
+            .forge_search(request)
+            .await
+            .map(|response| Items::Forge(response.items))
+            .map_err(|error| error.to_string()),
         Search::Plugin {
             plugin_id,
             method,
@@ -14351,7 +14863,14 @@ fn send_prompt_response_event(
                 "プロンプトに対してデーモンから予期しない応答がありました",
             ),
         )),
-        Err(error) => Some(ControlEvent::agent_client_failed(agent_id, error)),
+        Err(error) => Some(match send_connection_lost(lang, &error) {
+            Some(message) => ControlEvent::Failed {
+                agent_id,
+                kind: ControlFailureKind::SendUnconfirmed,
+                message: message.to_owned(),
+            },
+            None => ControlEvent::agent_client_failed(agent_id, error),
+        }),
     }
 }
 
@@ -15433,6 +15952,7 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                 project_id: workspace.project_id.or_empty().to_owned(),
                 project_root_path: workspace.project_root_path.or_empty().to_owned(),
                 path: workspace.workspace_directory.clone(),
+                worktree_slug: workspace.worktree_slug.clone(),
                 title: facts.title,
                 branch: facts.branch,
                 kind: facts.kind,
@@ -15674,9 +16194,8 @@ fn localized_permission(
     workspace_id: &str,
     request: &paseo_protocol::AgentPermissionRequest,
 ) -> PendingPermission {
-    let summary = request
-        .title
-        .clone()
+    let summary = mcp_permission_title(request)
+        .or_else(|| request.title.clone())
         .or_else(|| request.description.clone())
         .unwrap_or_else(|| trf(lang, "{0} を許可しますか？", &[&request.name]));
     let detail = permission_action_detail(request)
@@ -15713,9 +16232,43 @@ fn localized_permission(
         plan,
         preview: permission_preview(lang, request),
         input,
+        description: request
+            .description
+            .as_deref()
+            .map(bounded_permission_detail)
+            .filter(|text| {
+                let shown = [&summary, &detail, &request.name];
+                !text.is_empty() && !shown.contains(&text)
+            }),
         summary,
         detail,
     }
+}
+
+/// Upstream `permissionRequestTitle`: a request for an MCP tool reads like its timeline row, so
+/// that the user sees which server asks.
+fn mcp_permission_title(request: &paseo_protocol::AgentPermissionRequest) -> Option<String> {
+    let mcp = request.mcp.clone()?;
+    let detail = request.detail.clone().unwrap_or(ToolCallDetail::Unknown {
+        input: serde_json::json!(request.input),
+        output: Value::Null,
+    });
+    let source = timeline::ToolSource {
+        detail,
+        json_previews: [None, None],
+        cwd: None,
+        metadata: Default::default(),
+        mcp: Some(mcp),
+        error: None,
+    };
+    let view = tool_display(
+        &request.id,
+        &request.name,
+        &source,
+        ToolStatus::Running,
+        None,
+    );
+    Some(view.display_name)
 }
 
 const MAX_PERMISSION_PREVIEW_BYTES: usize = 256 * 1024;
@@ -16371,6 +16924,7 @@ async fn remote_send_message(
         &connector.lang,
     )
     .await?;
+    let attachments = bridge_composer::known_attachments(&client, attachments);
     let attachments: Vec<AgentAttachment> = attachments.into_iter().chain(uploaded).collect();
     let request_id = new_request_id();
     let message = match switch {
@@ -16397,7 +16951,10 @@ async fn remote_send_message(
     let response = client
         .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
-        .map_err(|error| connected_host_error(lang, error));
+        .map_err(|error| match send_connection_lost(lang, &error) {
+            Some(message) => message.to_owned(),
+            None => connected_host_error(lang, error),
+        });
     client.completed();
     let result = match message_outcome(response?) {
         Some((accepted, error)) => {
@@ -16595,6 +17152,8 @@ fn timeline_entry(
                     id: image.id.clone(),
                     file_name: image.file_name.clone(),
                     path: image.path.clone(),
+                    mime_type: image.mime_type.clone(),
+                    size: image.size,
                 })
                 .collect();
             (
@@ -16844,6 +17403,29 @@ pub(crate) fn tool_display(
     )
 }
 
+/// What a search found, one section after another (upstream `buildSearchSections`).
+fn search_sections(
+    search: &paseo_protocol::SearchToolCallDetail,
+    content: Option<String>,
+) -> Option<String> {
+    let files = search.file_paths.as_ref().map(|paths| paths.join("\n"));
+    let pages = search.web_results.as_ref().map(|results| {
+        let pages = results.iter().map(|r| format!("{}\n{}", r.title, r.url));
+        pages.collect::<Vec<_>>().join("\n\n")
+    });
+    let notes = search.annotations.as_ref().map(|notes| notes.join("\n\n"));
+    let sections: Vec<_> = content
+        .into_iter()
+        .chain(
+            [files, pages, notes]
+                .into_iter()
+                .flatten()
+                .filter_map(|section| timeline::bounded_detail(&section)),
+        )
+        .collect();
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 fn tool_display_with_body(
     call_id: &str,
     name: &str,
@@ -16907,12 +17489,7 @@ fn tool_display_with_body(
             ToolKind::Search,
             "Search".to_owned(),
             text(&search.query),
-            bounded(&search.content).or_else(|| {
-                search
-                    .file_paths
-                    .as_ref()
-                    .and_then(|paths| timeline::bounded_detail(&paths.join("\n")))
-            }),
+            search_sections(search, bounded(&search.content)),
             None,
         ),
         ToolCallDetail::Fetch(fetch) => (
@@ -16948,7 +17525,7 @@ fn tool_display_with_body(
             label, text: body, ..
         } => (
             ToolKind::PlainText,
-            timeline::humanize_tool_name(name),
+            timeline::tool_name_label(name, source.mcp.as_ref()),
             optional(label),
             bounded(body),
             None,
@@ -16960,11 +17537,24 @@ fn tool_display_with_body(
             timeline::bounded_detail(plan),
             None,
         ),
+        ToolCallDetail::Unknown { input, .. }
+            if let Some(tool) = paseo_core::tool_display::paseo_tool(
+                name,
+                source
+                    .mcp
+                    .as_ref()
+                    .map(|mcp| (mcp.server.as_str(), mcp.tool.as_str())),
+            )
+            .filter(|tool| !tool.is_empty()) =>
+        {
+            let (label, about) = paseo_core::tool_display::paseo_tool_display(&tool, input);
+            (ToolKind::Unknown, label, text(&about), None, None)
+        }
         ToolCallDetail::Unknown { .. } => {
             let display_name = if name.trim().eq_ignore_ascii_case("thinking") {
                 "Thinking".to_owned()
             } else {
-                timeline::humanize_tool_name(name)
+                timeline::tool_name_label(name, source.mcp.as_ref())
             };
             (ToolKind::Unknown, display_name, None, None, None)
         }
@@ -17041,6 +17631,36 @@ mod permission_projection_tests {
     fn project(value: Value) -> PendingPermission {
         let request = serde_json::from_value(value).expect("permission request");
         permission_request_parts("agent", "workspace", &request)
+    }
+
+    #[test]
+    fn permission_for_an_mcp_tool_names_the_server_and_keeps_the_message() {
+        let request = |mcp: Value| {
+            let mut request = json!({
+                "id": "p", "provider": "codex", "name": "CodexMcpElicitation", "kind": "tool",
+                "title": "MCP approval: computer", "description": "Allow access to Finder?",
+                "input": {"mode": "form"},
+            });
+            if !mcp.is_null() {
+                request["mcp"] = mcp;
+            }
+            let shown = project(request);
+            (shown.summary, shown.description)
+        };
+        let message = Some("Allow access to Finder?".to_owned());
+        assert_eq!(
+            request(json!({"server": "computer", "tool": "open_app"})),
+            ("computer.open_app".to_owned(), message.clone())
+        );
+        assert_eq!(
+            request(Value::Null),
+            ("MCP approval: computer".to_owned(), message)
+        );
+        // What the card already says is not repeated.
+        let plain = project(json!({
+            "id": "p", "provider": "x", "name": "Edit", "kind": "tool", "description": "Edit",
+        }));
+        assert_eq!((plain.summary.as_str(), plain.description), ("Edit", None));
     }
 
     #[test]
@@ -17206,6 +17826,33 @@ mod tool_display_tests {
             &Value::Null,
         )
         .0
+    }
+
+    #[test]
+    fn mcp_rows_name_their_server_except_for_speech() {
+        let detail = ToolCallDetail::Unknown {
+            input: Value::Null,
+            output: Value::Null,
+        };
+        let label = |name: &str, server: &str, tool: &str| {
+            let mcp = paseo_protocol::McpToolIdentity {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            };
+            let input = ToolCallInput {
+                call_id: "c",
+                name,
+                detail: &detail,
+                metadata: None,
+                mcp: Some(&mcp),
+                cwd: None,
+            };
+            let (view, _) = tool_call_view(input, ToolCallStatus::Running, &Value::Null);
+            view.display_name
+        };
+        assert_eq!(label("mcp__docs__find", "docs", "find"), "docs.find");
+        assert_eq!(label("speak", "paseo", "speak"), "Speak");
+        assert_eq!(label("list_agents", "paseo", "list_agents"), "List agents");
     }
 
     #[test]
@@ -17405,6 +18052,26 @@ mod protocol_error_tests {
                 message: "Agent agent-1: daemon request request-1 timed out".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn a_connection_lost_under_a_prompt_leaves_it_unconfirmed() {
+        let message = "gone".to_owned();
+        for error in [
+            paseo_client::ClientError::Closed {
+                message: message.clone(),
+            },
+            paseo_client::ClientError::Connect { message },
+        ] {
+            assert_eq!(
+                prompt_failure_event(Err(error)),
+                BridgeEvent::Error {
+                    title: "Failed to send message".to_owned(),
+                    message: "Connection lost. Paseo could not confirm that your message was sent."
+                        .to_owned(),
+                }
+            );
+        }
     }
 
     #[test]
@@ -19801,7 +20468,7 @@ mod disconnected_command_tests {
         let sends = [
             BridgeCommand::UploadFile {
                 attachment_id: 7,
-                path: PathBuf::from("/tmp/report.pdf"),
+                source: UploadSource::File(PathBuf::from("/tmp/report.pdf")),
                 file_name: "report.pdf".to_owned(),
                 mime_type: "application/pdf".to_owned(),
             },

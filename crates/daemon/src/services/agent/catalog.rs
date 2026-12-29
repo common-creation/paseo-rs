@@ -22,13 +22,47 @@ use paseo_protocol::{
 
 use super::config::{claude_default_mode_id, claude_modes, fold_feature_values};
 use super::provider_snapshot::{CatalogRequest, Need, PluginEntry};
-use crate::services::provider_installation::{PluginInstallation, ProviderCommand};
+use crate::services::provider_installation::{
+    DiagnosedLaunch, DiagnosedProvider, PluginInstallation, ProviderCommand,
+};
 
 const CLAUDE_PROVIDER: &str = "claude";
 const CLAUDE_LABEL: &str = "Claude";
 const CLAUDE_DESCRIPTION: &str =
     "Anthropic's multi-tool assistant with MCP support, streaming, and deep reasoning";
 const CLAUDE_DOCS_URL: &str = "https://paseo.sh/docs/supported-providers/claude-code";
+
+/// Why an installed provider cannot run, for the ones that can tell. Upstream shows the first
+/// line of the reason.
+async fn check_provider(provider: &ResolvedProviderConfig) -> Result<(), String> {
+    if provider.kind != ProviderKind::MistralVibe {
+        return Ok(());
+    }
+    let checked = paseo_agent::providers::check_vibe(provider).await;
+    checked.map_err(|error| {
+        let line = error.lines().map(str::trim).find(|line| !line.is_empty());
+        line.unwrap_or(&error).to_owned()
+    })
+}
+
+/// The availability of an enabled provider other than Claude.
+async fn cli_availability(provider: &ResolvedProviderConfig) -> (bool, OptionalNullable<String>) {
+    match paseo_agent::providers::opencode_server_url(provider).await {
+        Some(Ok(_)) => return (true, OptionalNullable::Null),
+        Some(Err(error)) => return (false, OptionalNullable::Value(error)),
+        None => {}
+    }
+    let installed = provider
+        .program()
+        .is_some_and(|program| locate_executable(Path::new(program), &provider.env).is_ok());
+    if !installed {
+        return (false, OptionalNullable::Null);
+    }
+    match check_provider(provider).await {
+        Ok(()) => (true, OptionalNullable::Null),
+        Err(error) => (false, OptionalNullable::Value(error)),
+    }
+}
 
 fn unsupported_provider(provider: &str) -> String {
     format!("Provider '{provider}' is not supported by paseo-rs")
@@ -664,10 +698,27 @@ impl CatalogTarget {
             entry.error = Some("Empty provider command".to_owned());
             return entry;
         };
-        let Ok(executable) = locate_executable(Path::new(program), &resolved.env) else {
-            entry.status = ProviderStatus::Unavailable;
-            return entry;
+        let executable = match locate_executable(Path::new(program), &resolved.env) {
+            Ok(executable) => executable,
+            // What is wrong with the address of a server shows when it is asked for its models.
+            Err(_)
+                if paseo_agent::providers::opencode_server_url(resolved)
+                    .await
+                    .is_some() =>
+            {
+                PathBuf::from(program)
+            }
+            Err(_) => {
+                entry.status = ProviderStatus::Unavailable;
+                return entry;
+            }
         };
+
+        if let Err(error) = check_provider(resolved).await {
+            entry.status = ProviderStatus::Error;
+            entry.error = Some(error);
+            return entry;
+        }
 
         let cwd_path = self.cwd.as_deref().map(Path::new);
         let discover = async {
@@ -684,8 +735,13 @@ impl CatalogTarget {
             })
         };
         let listed = if paseo_agent::providers::lists_models_on_demand(resolved.kind) {
+            // What Vibe listed as a provider that the user set up says less about its modes.
+            let schema = match resolved.kind {
+                ProviderKind::MistralVibe => "acp:mistral-vibe/1",
+                _ => "acp:global/1",
+            };
             let key = serde_json::json!([
-                "acp:global/1",
+                schema,
                 executable,
                 resolved.args(),
                 resolved.env,
@@ -735,9 +791,6 @@ impl AgentService {
         &self,
         id: &str,
     ) -> Result<Option<PluginInstallation>, String> {
-        let Some(service) = self.inner.plugin.get().and_then(std::sync::Weak::upgrade) else {
-            return Ok(None);
-        };
         let providers = super::plugin_providers(&self.inner).await?;
         let Some(mut provider) = providers.into_iter().find(|found| found.config.id == id) else {
             return Ok(None);
@@ -745,6 +798,15 @@ impl AgentService {
         let Some(metadata) = provider.metadata.installation.take() else {
             return Ok(None);
         };
+        Ok(self.plugin_launch(provider, metadata).await)
+    }
+
+    async fn plugin_launch(
+        &self,
+        provider: super::PluginProvider,
+        metadata: paseo_plugin_runtime::PluginProviderInstallationMetadata,
+    ) -> Option<PluginInstallation> {
+        let service = self.inner.plugin.get()?.upgrade()?;
         // The links do not need a launch, so one that cannot happen only shows in the calls.
         let instance = provider.resolve_instance(&self.inner, &service).await;
         let launch = instance.map(|instance| {
@@ -756,12 +818,41 @@ impl AgentService {
             })
             .unwrap_or_default()
         });
-        Ok(Some(PluginInstallation {
+        Some(PluginInstallation {
             service,
             plugin_id: provider.plugin_id,
             metadata,
             provider_id: provider.metadata.id,
             launch,
+        })
+    }
+
+    /// A configured provider with what it runs, for a report. `None` for an unknown one.
+    pub(crate) async fn diagnosed_provider(
+        &self,
+        id: &str,
+    ) -> Result<Option<DiagnosedProvider>, String> {
+        let overrides = super::read_provider_overrides(&self.inner.paseo_home)?;
+        let providers = super::plugin_providers(&self.inner).await?;
+        if let Some(mut provider) = providers.into_iter().find(|found| found.config.id == id) {
+            let config = provider.config.clone();
+            let has_status = provider.metadata.has_status;
+            let metadata = provider.metadata.installation.take().unwrap_or_default();
+            let launch = self.plugin_launch(provider, metadata).await;
+            return Ok(launch.map(|launch| DiagnosedProvider {
+                overridden: super::configures_command(&overrides, &config),
+                config,
+                runs: DiagnosedLaunch::Plugin(Box::new(launch), has_status),
+            }));
+        }
+        let Some(config) = self.resolved_provider(id).await? else {
+            return Ok(None);
+        };
+        let command = self.installation_command(id).await?;
+        Ok(command.map(|command| DiagnosedProvider {
+            overridden: super::configures_command(&overrides, &config),
+            config,
+            runs: DiagnosedLaunch::Cli(command),
         }))
     }
 
@@ -808,17 +899,6 @@ impl AgentService {
             },
             provider,
         ))
-    }
-
-    pub(crate) async fn diagnostic_model_count(
-        &self,
-        executable: &Path,
-        provider: &ProviderOverride,
-        version: Option<&str>,
-    ) -> usize {
-        resolved_models(&self.inner, executable, provider, version)
-            .await
-            .len()
     }
 
     pub(crate) async fn resolved_provider(
@@ -871,13 +951,11 @@ impl AgentService {
                     error,
                 });
             } else {
-                let available = resolved
-                    .program()
-                    .is_some_and(|prog| locate_executable(Path::new(prog), &resolved.env).is_ok());
+                let (available, error) = cli_availability(&resolved).await;
                 out.push(paseo_protocol::DaemonStatusProvider {
                     provider: resolved.id,
                     available,
-                    error: OptionalNullable::Null,
+                    error,
                 });
             }
         }
@@ -1067,14 +1145,15 @@ impl AgentService {
                 if resolved.kind == ProviderKind::Claude && resolved.id == "claude" {
                     providers.push(self.inner.availability.get(&self.inner).await);
                 } else {
-                    let available = resolved.enabled
-                        && resolved.program().is_some_and(|prog| {
-                            locate_executable(Path::new(prog), &resolved.env).is_ok()
-                        });
+                    let (available, error) = if resolved.enabled {
+                        cli_availability(&resolved).await
+                    } else {
+                        (false, OptionalNullable::Null)
+                    };
                     providers.push(ProviderAvailability {
                         provider: resolved.id,
                         available,
-                        error: OptionalNullable::Null,
+                        error,
                     });
                 }
             }

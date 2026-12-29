@@ -414,6 +414,59 @@ async fn restart_reconciles_orphaned_prompt_and_missing_completed_agent() {
 }
 
 #[tokio::test]
+async fn retry_returns_the_agent_saved_before_a_restart() {
+    use sha2::{Digest, Sha256};
+
+    let Some(home) = home() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let request = create(dir.path(), "saved");
+    let created = client.request(request.clone(), CREATE).await;
+    assert_eq!(created["creation"]["phase"], "completed", "{created}");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+
+    // Recreate the on-disk boundary between saving the agent and publishing it.
+    let identity = Sha256::digest(br#"["agent","saved"]"#);
+    let file = home
+        .path()
+        .join("creations")
+        .join(format!("{identity:x}.json"));
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record["inFlight"] = json!("agent");
+    record["snapshot"]["phase"] = json!("accepted");
+    record["snapshot"]["revision"] = json!(0);
+    record["snapshot"].as_object_mut().unwrap().remove("agent");
+    let pending = serde_json::to_vec_pretty(&record).unwrap();
+
+    // A reconnect marks the receipt as unknown first. The retry still finds the agent.
+    for reconnect in [false, true] {
+        std::fs::write(&file, &pending).unwrap();
+        let daemon = start(home.path()).await;
+        let mut client = Client::connect(&daemon, None).await;
+        if reconnect {
+            let reply = client.request(observe("saved"), SUBSCRIBE).await;
+            assert_eq!(reply["snapshot"]["outcomeUnknown"], true, "{reply}");
+            assert_eq!(reply["snapshot"]["failedStage"], "agent");
+        }
+        let retried = client.request(request.clone(), CREATE).await;
+        assert_eq!(retried["error"], Value::Null, "{retried}");
+        assert_eq!(retried["agent"]["id"], created["agent"]["id"]);
+        let creation = &retried["creation"];
+        assert_eq!(creation["phase"], "completed");
+        assert_eq!(creation["workspaceId"], created["creation"]["workspaceId"]);
+        for field in ["errorCode", "failedStage", "outcomeUnknown"] {
+            assert!(creation.get(field).is_none(), "{field}: {retried}");
+        }
+        drop(client);
+        daemon.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn caller_prompt_is_an_agent_message() {
     let Some(home) = home() else {
         return;

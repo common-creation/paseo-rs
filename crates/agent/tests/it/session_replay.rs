@@ -138,6 +138,51 @@ fn legacy_inline_sidechains_link_by_result_and_ignore_orphans() {
     );
 }
 
+/// An auto-mode child ends on `SubagentHandback`, and its session can end before Claude writes the
+/// notification that says so.
+#[test]
+fn delivered_handback_completes_a_finished_child_without_a_notification() {
+    let status = |finished: bool, failed: bool, after: Option<Value>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut answer = result("back", json!("ok"));
+        answer["message"]["content"][0]["is_error"] = json!(failed);
+        let mut rows = vec![
+            call("back", "SubagentHandback", json!({"message":"report"})),
+            answer,
+        ];
+        rows.extend(after);
+        for row in &mut rows {
+            row["isSidechain"] = json!(true);
+            row["agentId"] = json!("child");
+        }
+        write(dir.path(), "subagents/agent-child.jsonl", &rows);
+        write(
+            dir.path(),
+            "subagents/agent-child.meta.json",
+            &[json!({"toolUseId":"task","agentType":"Explore","finished":finished})],
+        );
+        let children = replay(dir.path(), &[call("task", "Agent", json!({}))]);
+        children["task"].states.last().unwrap().status
+    };
+    let text = |kind: &str, text: &str| json!({"type":kind,"message":{"content":[{"type":"text","text":text}]}});
+    assert_eq!(status(true, false, None), Status::Completed);
+    assert_eq!(status(false, false, None), Status::Running);
+    assert_eq!(status(true, true, None), Status::Running);
+    // Work after the handback means that the child went on.
+    assert_eq!(
+        status(true, false, Some(text("assistant", "more"))),
+        Status::Running
+    );
+    assert_eq!(
+        status(
+            true,
+            false,
+            Some(text("user", "[Request interrupted by user]"))
+        ),
+        Status::Canceled
+    );
+}
+
 #[test]
 fn sidecars_link_descendants_only_under_their_declaring_parent() {
     let dir = tempfile::tempdir().unwrap();

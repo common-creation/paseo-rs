@@ -190,6 +190,30 @@ pub(super) async fn connect_with_hello_message(addr: SocketAddr, hello: Value) -
     client
 }
 
+/// A port that leads to where the owner of the daemon connects.
+pub(super) async fn owner_addr(handle: &DaemonHandle) -> SocketAddr {
+    let endpoint = handle.owner_endpoint().expect("an owner endpoint").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            #[cfg(unix)]
+            let daemon = tokio::net::UnixStream::connect(&endpoint).await;
+            #[cfg(windows)]
+            let daemon = tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint);
+            let Ok(mut daemon) = daemon else { return };
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+            });
+        }
+    });
+    addr
+}
+
+pub(super) async fn connect_as_owner(handle: &DaemonHandle, hello: Value) -> ClientWebSocket {
+    connect_with_hello_message(owner_addr(handle).await, hello).await
+}
+
 pub(super) async fn connect_with_hello(addr: SocketAddr) -> ClientWebSocket {
     connect_with_hello_message(addr, valid_hello()).await
 }

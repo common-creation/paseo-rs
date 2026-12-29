@@ -3,7 +3,7 @@
 use rune::{Color, El, col, el, icon, row, text};
 
 use super::sidebar::meter;
-use crate::i18n::{tr, trf};
+use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::sidebar_actions::open_help_link;
 use crate::state::State;
@@ -57,13 +57,7 @@ pub(super) fn callout(state: &State, t: &Theme) -> Option<El> {
     }
     let lang = state.settings.lang();
     let version = format!("v{}", available.version);
-    let paragraph = |message: String| {
-        text(message)
-            .font(type_scale::sm())
-            .color(t.foreground_muted)
-            .w_full()
-            .wrap()
-    };
+    let paragraph = |message| paragraph(message, t);
     let warning = || paragraph(tr(lang, RESTART_WARNING).to_owned());
     let (title, action, description) = match &update.stage {
         Stage::Available => (
@@ -130,37 +124,7 @@ pub(super) fn callout(state: &State, t: &Theme) -> Option<El> {
         Stage::Available | Stage::Ready(_) | Stage::Installed
     );
     let failed = matches!(update.stage, Stage::Failed(_));
-    let mut header = row().w_full().gap(8.0).center_y();
-    if gift {
-        header.push_child(icon(&icons::GIFT, metrics::ICON_SM).color(t.foreground_muted));
-    }
-    let close = tr(lang, "閉じる");
-    header = header
-        .child(
-            text(tr(lang, title))
-                .font(type_scale::base())
-                .color(t.foreground)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(
-            el().key("update-callout-dismiss")
-                .role("button")
-                .label(close)
-                .help(close)
-                .focusable(true)
-                .size(14.0, 14.0)
-                .center()
-                .hover_group()
-                .on_press(|state: &mut State| state.update.dismissed = state.update.callout_key())
-                .child(
-                    icon(&icons::X, 14.0)
-                        .color(t.foreground_muted)
-                        .group_color(t.foreground),
-                ),
-        );
+    let gift = gift.then(|| icon(&icons::GIFT, metrics::ICON_SM).color(t.foreground_muted));
     let url = available.url.clone();
     let busy = update.busy();
     let mut act = button(
@@ -176,42 +140,94 @@ pub(super) fn callout(state: &State, t: &Theme) -> Option<El> {
     } else {
         act.on_press_tx(flow::act)
     };
-    Some(
-        col()
-            .key("update-callout")
-            .role("alert")
-            .label(tr(lang, title))
-            .w_full()
-            .px(16.0)
-            .py(12.0)
-            .gap(8.0)
-            .border_sides(
-                [1.0, 0.0, 0.0, 0.0],
-                if failed { t.destructive } else { t.border },
-            )
-            .child(header)
-            .child(description.w_full().gap(8.0))
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .pt(8.0)
-                    .child(
-                        button(
-                            "update-callout-changes",
-                            tr(lang, "新機能"),
-                            t.foreground,
-                            Color::TRANSPARENT,
-                            t.border,
-                        )
-                        .on_press(move |state: &mut State| open_help_link(state, &url)),
-                    )
-                    .child(act),
-            ),
+    let changes = button(
+        "update-callout-changes",
+        tr(lang, "新機能"),
+        t.foreground,
+        Color::TRANSPARENT,
+        t.border,
     )
+    .on_press(move |state: &mut State| open_help_link(state, &url));
+    Some(frame(
+        "update-callout",
+        tr(lang, title),
+        gift,
+        if failed { t.destructive } else { t.border },
+        description.w_full().gap(8.0),
+        vec![changes, act],
+        |state| state.update.dismissed = state.update.callout_key(),
+        lang,
+        t,
+    ))
 }
 
-fn button(key: &str, label: &str, ink: Color, fill: Color, border: Color) -> El {
+pub(crate) fn paragraph(message: String, t: &Theme) -> El {
+    text(message)
+        .font(type_scale::sm())
+        .color(t.foreground_muted)
+        .w_full()
+        .wrap()
+}
+
+/// A notice above the sidebar's footer (upstream `SidebarCallout`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame(
+    key: &str,
+    title: &str,
+    glyph: Option<El>,
+    border: Color,
+    description: El,
+    actions: Vec<El>,
+    dismiss: impl Fn(&mut State) + 'static,
+    lang: Lang,
+    t: &Theme,
+) -> El {
+    let close = tr(lang, "閉じる");
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .children(glyph)
+        .child(
+            text(title.to_owned())
+                .font(type_scale::base())
+                .color(t.foreground)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            el().key(format!("{key}-dismiss"))
+                .role("button")
+                .label(close)
+                .help(close)
+                .focusable(true)
+                .size(14.0, 14.0)
+                .center()
+                .hover_group()
+                .on_press(dismiss)
+                .child(
+                    icon(&icons::X, 14.0)
+                        .color(t.foreground_muted)
+                        .group_color(t.foreground),
+                ),
+        );
+    col()
+        .key(key.to_owned())
+        .role("alert")
+        .label(title.to_owned())
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], border)
+        .child(header)
+        .child(description)
+        .child(row().w_full().gap(8.0).pt(8.0).children(actions))
+}
+
+pub(crate) fn button(key: &str, label: &str, ink: Color, fill: Color, border: Color) -> El {
     el().key(key)
         .role("button")
         .label(label.to_owned())

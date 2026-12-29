@@ -156,6 +156,7 @@ esac
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )
@@ -599,6 +600,7 @@ async fn selected_checkout_projects_remote_availability() {
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )
@@ -623,6 +625,7 @@ async fn selected_checkout_projects_remote_availability() {
         _ => None,
     });
     send(BridgeCommand::PluginWorkspaceInput {
+        panel_tabs: Default::default(),
         theme: Default::default(),
         host_label: "Fixture host".into(),
         open_panels: Default::default(),
@@ -724,12 +727,7 @@ async fn history_recovers_an_agentless_worktree_without_undo() {
             if ready(rt) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "{:?} {:?}",
-                rt.state.history,
-                rt.state.visible_error
-            );
+            assert!(Instant::now() < deadline, "{:?}", rt.state.visible_error);
             std::thread::sleep(Duration::from_millis(10));
         }
     };

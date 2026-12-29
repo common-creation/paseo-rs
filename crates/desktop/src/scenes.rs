@@ -409,6 +409,7 @@ pub(crate) fn plugin_counter_scene(state: &mut State) {
 /// The Settings page as the sidebar gear opens it, on 一般.
 pub(crate) fn settings_scene(state: &mut State) {
     default_scene(state);
+    state.cli_install = crate::cli_install::sample("/home/me".into());
     open_settings(state);
 }
 
@@ -526,6 +527,55 @@ fn settings_agent_profiles_scene(state: &mut State) {
             {"id":"review","name":"Review","provider":"claude"}
         ]
     }));
+}
+
+fn onboarding_scene(state: &mut State, step: crate::state::Onboarding) {
+    use crate::state::onboarding::Suggestion;
+    use serde_json::json;
+    settings_devices_scene(state);
+    let remote_settings = std::mem::take(&mut state.remote_settings);
+    default_scene(state);
+    state.remote_settings = remote_settings;
+    state.projects.clear();
+    let features = &mut state.server_info.get_or_insert_default().features;
+    for feature in [
+        "projectAdd",
+        "projectSuggestions",
+        "stableProjectIdentity",
+        "skillManagement",
+    ] {
+        features.insert(feature.into());
+    }
+    let suggest = |name: &str, last_activity: &str, preselected| Suggestion {
+        name: name.into(),
+        root: format!("/Users/me/dev/{name}"),
+        last_activity: last_activity.into(),
+        preselected,
+    };
+    state.onboarding_setup.preview(vec![
+        suggest("studio", "2026-12-15T09:00:00Z", true),
+        suggest("website", "2026-12-12T12:00:00Z", true),
+        suggest("notes", "2026-10-01T12:00:00Z", false),
+    ]);
+    let skills = json!({
+        "requestId":"scene", "state":"not-installed", "ops":[], "installed":[],
+        "available":["paseo"], "selection":{"mode":"all"}
+    });
+    state.remote_settings.skills.status = serde_json::from_value(skills).ok();
+    state.cli_install = crate::cli_install::sample("/home/me".into());
+    state.onboarding = step;
+}
+
+fn onboarding_projects_scene(state: &mut State) {
+    onboarding_scene(state, crate::state::Onboarding::Projects);
+}
+
+fn onboarding_orchestration_scene(state: &mut State) {
+    onboarding_scene(state, crate::state::Onboarding::Orchestration);
+}
+
+fn onboarding_phone_scene(state: &mut State) {
+    onboarding_scene(state, crate::state::Onboarding::Phone);
 }
 
 fn settings_devices_scene(state: &mut State) {
@@ -712,6 +762,13 @@ fn add_host_link_scene(state: &mut State) {
 fn host_picker_scene(state: &mut State) {
     connected_hosts_scene(state);
     state.host_management.picker_open = true;
+    for (id, millis) in [
+        (state.connected_hosts[0].server_id.0.clone(), 48),
+        (crate::state::host_id(state).map(str::to_owned), 2),
+    ] {
+        let latency = std::time::Duration::from_millis(millis);
+        state.host_latency.insert(id.unwrap_or_default(), latency);
+    }
 }
 
 pub(crate) fn provider_detail_scene(state: &mut State) {
@@ -946,6 +1003,8 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
             modified: false,
             min_width: None,
             agent_id: None,
+            instance: Default::default(),
+            launch: Some(Default::default()),
             locations: vec!["workspace".into()],
             location: "workspace".into(),
             plugin_id: "local-example".to_owned(),
@@ -955,6 +1014,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
             icon: None,
             tree: Some(live_counter_tree(1, 0, 1)),
             error: None,
+            render_failed: false,
         }],
         ..Default::default()
     }];
@@ -1026,6 +1086,8 @@ pub(crate) fn plugin_sidebar_view_scene(state: &mut State) {
         modified: false,
         min_width: None,
         agent_id: None,
+        instance: Default::default(),
+        launch: Some(Default::default()),
         locations: vec![crate::plugin_panel::SIDEBAR_VIEW.into()],
         location: crate::plugin_panel::SIDEBAR_VIEW.into(),
         plugin_id: "board-example".into(),
@@ -1041,6 +1103,7 @@ pub(crate) fn plugin_sidebar_view_scene(state: &mut State) {
             shortcuts: Default::default(),
         }),
         error: None,
+        render_failed: false,
     }];
 }
 
@@ -1061,6 +1124,8 @@ pub(crate) fn plugin_footer_scene(state: &mut State) {
             modified: false,
             min_width: None,
             agent_id: None,
+            instance: Default::default(),
+            launch: Some(Default::default()),
             locations: vec![location.into()],
             location: location.into(),
             plugin_id: "footer-example".into(),
@@ -1085,6 +1150,7 @@ pub(crate) fn plugin_footer_scene(state: &mut State) {
                 shortcuts: Default::default(),
             }),
             error: None,
+            render_failed: false,
         }
     };
     let row = HostComponentKind::SidebarRow;
@@ -1193,6 +1259,8 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
         modified: false,
         min_width: None,
         agent_id: None,
+        instance: Default::default(),
+        launch: Some(Default::default()),
         locations: vec![location.into()],
         location: location.into(),
         plugin_id: plugin_id.into(),
@@ -1208,6 +1276,7 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
             shortcuts: Default::default(),
         }),
         error: None,
+        render_failed: false,
     };
     state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
@@ -1389,56 +1458,20 @@ fn schedules_form(state: &mut State) {
     state.schedules_set_cadence_preset(crate::schedules::CadencePreset::Weekdays9);
 }
 
-/// 履歴 beside the sidebar, read from the mock agents.
-pub(crate) fn history_scene(state: &mut State) {
+/// The 検索 overlay (⌘K) over the default shell.
+pub(crate) fn command_center_scene(state: &mut State) {
     default_scene(state);
-    crate::sidebar_actions::open_history(state);
-    state.history_controls.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
-    state.history_controls.offset_minutes = 0;
-    state.history_controls.next = Some("more".into());
     state.server_info = Some(crate::state::ServerInfoView {
         features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
         ..Default::default()
     });
-    state
-        .history_controls
-        .recovery
-        .rows
-        .push(paseo_protocol::ArchivedWorkspacePayload {
-            workspace_id: "bookmarks".into(),
-            project_id: "awayuki".into(),
-            project_name: "awayuki-desktop".into(),
-            name: "fix/bookmarks".into(),
-            branch: paseo_protocol::RequiredNullable(Some("fix/bookmarks".into())),
-            archived_at: "2026-12-10T10:24:00Z".into(),
-            agents: vec![],
-        });
-    if let crate::state::HistoryState::Loaded(entries) = &mut state.history {
-        entries.sort_by_key(|entry| entry.archived);
-        let mut archived = entries.pop().expect("archived mock agent");
-        archived.workspace_id = Some("bookmarks".into());
-        archived.has_workspace_placement = true;
-        entries.truncate(3);
-        entries.push(archived);
-        for (entry, day) in entries.iter_mut().zip([15, 15, 14, 10]) {
-            entry.updated = format!("2026-12-{day}T09:00:00Z");
-        }
-    }
-}
-
-/// The 検索 overlay (⌘K) over the default shell.
-pub(crate) fn command_center_scene(state: &mut State) {
-    default_scene(state);
+    state.sidebar_archived = archived_workspaces();
     crate::sidebar_actions::toggle_command_center(state);
 }
 
 /// The palette's アーカイブ済み tab: more agents than its preview lists, then workspaces.
 fn command_center_archived(state: &mut State) {
     command_center_scene(state);
-    state.server_info = Some(crate::state::ServerInfoView {
-        features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
-        ..Default::default()
-    });
     let agents = [
         "ブックマーク同期の不具合を調査",
         "スクロール位置の復元を修正",
@@ -1462,24 +1495,8 @@ fn command_center_archived(state: &mut State) {
         updated: format!("2026-12-{}T09:30:00Z", 15 - index),
     })
     .collect();
-    let workspaces = [
-        ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
-        ("notifications", "paseo", "feat/notifications"),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(
-        |(index, (id, project, name))| paseo_protocol::ArchivedWorkspacePayload {
-            workspace_id: id.into(),
-            project_id: project.into(),
-            project_name: project.into(),
-            name: name.into(),
-            branch: paseo_protocol::RequiredNullable(Some(name.into())),
-            archived_at: format!("2026-12-{}T10:24:00Z", 14 - index),
-            agents: vec![],
-        },
-    )
-    .collect();
+    let mut workspaces = archived_workspaces();
+    workspaces.truncate(2);
     let center = state.command_center.as_mut().unwrap();
     center.tab = crate::command_center::CommandTab::Archived;
     crate::command_center::archived::scene(state, agents, workspaces);
@@ -1834,13 +1851,8 @@ fn sidebar_label_create(state: &mut State) {
     crate::sidebar_labels::scene(state, "ws-paseo", true);
 }
 
-fn sidebar_archived(state: &mut State) {
-    default_scene(state);
-    // Leave enough space for the entire group in the snapshot viewport.
-    state
-        .workspaces
-        .retain(|ws| ws.id == state.selected_workspace);
-    state.sidebar_archived = [
+fn archived_workspaces() -> Vec<paseo_protocol::ArchivedWorkspacePayload> {
+    [
         ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
         ("notifications", "paseo", "feat/notifications"),
         ("keybindings", "dotfiles", "update-keybindings"),
@@ -1858,7 +1870,28 @@ fn sidebar_archived(state: &mut State) {
             agents: vec![],
         },
     )
-    .collect();
+    .collect()
+}
+
+/// An archived workspace, opened without unarchiving it.
+fn archived_workspace(state: &mut State) {
+    default_scene(state);
+    crate::archived_workspace::scene(
+        state,
+        "ブックマーク同期の修正",
+        "fix/bookmarks",
+        "2026-12-13T10:24:00Z",
+        "2026-12-15T12:00:00Z",
+    );
+}
+
+fn sidebar_archived(state: &mut State) {
+    default_scene(state);
+    // Leave enough space for the entire group in the snapshot viewport.
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
+    state.sidebar_archived = archived_workspaces();
 }
 
 fn sidebar_selection(state: &mut State) {
@@ -1900,6 +1933,15 @@ fn timeline_lightbox(state: &mut State) {
         36,
         sunset(),
     )));
+}
+
+/// A reply's Mermaid diagram over the whole window.
+fn timeline_diagram(state: &mut State) {
+    *state = State::default();
+    let source =
+        "flowchart LR\n  A[Client] --> B{Daemon}\n  B --> C[Agent]\n  B --> D[Terminal]".to_owned();
+    let diagram = composer::Diagram::shared(source);
+    state.compose.lightbox = Some(composer::Lightbox::Diagram(diagram));
 }
 
 fn timeline_image(state: &mut State) {
@@ -2050,6 +2092,19 @@ fn new_workspace_form(state: &mut State) {
     crate::sidebar_actions::new_workspace(state);
     let key = state.selected_composer_key().expect("workspace draft");
     composer::choose_workspace_isolation(state, &key, composer::WorkspaceIsolation::Worktree);
+}
+
+/// The hosts to create the workspace on, and the notice about its project's worktrees.
+fn new_workspace_form_hosts(state: &mut State) {
+    let projects = state.projects.clone();
+    let workspaces = state.workspaces.clone();
+    host_picker_scene(state);
+    state.host_management.picker_open = false;
+    state.projects = projects;
+    state.replace_live_workspaces(workspaces);
+    crate::worktree_callout::scene(state);
+    crate::sidebar_actions::new_workspace(state);
+    state.open_menu = Some(ShellMenu::WorkspaceHost);
 }
 
 /// Plugins' items as fields of the screen and on the toolbar, with the list of one open.
@@ -2305,7 +2360,7 @@ pub(crate) fn explorer_files(s: &mut State) {
         features: ["fsEntryOps".into(), "fsEntryDuplicate".into()].into(),
         ..Default::default()
     });
-    s.explorer_open = true;
+    s.set_explorer_open(true);
     let m = s.explorer_model_mut();
     let entry = |path: &str, kind| Entry {
         name: path.rsplit('/').next().unwrap().into(),
@@ -2421,8 +2476,62 @@ pub(crate) fn working_diff_scene(s: &mut State) {
             ..binary.clone()
         },
         binary,
-    ]));
+    ]
+    .into()));
     s.open_working_diff("src/lib.rs");
+}
+
+/// The commits below the changes, and the diff of the last one.
+fn commit_diff_scene(s: &mut State) {
+    use paseo_protocol::checkout::{CheckoutCommit, CheckoutCommitFile};
+    const SHA: &str = "4f2a91c07d3e5b6881aa0c9d2e7f1b3c5d6e8f90";
+    working_diff_scene(s);
+    crate::state::close_workspace_tab(s, &crate::state::WorkspaceTab::WorkingDiff);
+    let server = s.server_info.get_or_insert_default();
+    let features = ["commitsList", "commitBaseClassification"];
+    server.features.extend(features.map(str::to_owned));
+    s.toggle_commits();
+    let model = s.explorer_model_mut();
+    let files = match model.changes.replace(Ok(Vec::new().into())) {
+        Some(Ok(files)) => files.to_vec(),
+        _ => Vec::new(),
+    };
+    let commit = |sha: &str, subject: &str, is_on_remote| CheckoutCommit {
+        sha: sha.into(),
+        short_sha: sha[..7].into(),
+        subject: subject.into(),
+        author_name: "Paseo".into(),
+        author_date: "2025-01-15T12:00:00Z".into(),
+        is_on_remote,
+        is_on_base: Some(false),
+        files: files
+            .iter()
+            .map(|file| CheckoutCommitFile {
+                path: file.path.clone(),
+                additions: file.additions,
+                deletions: file.deletions,
+                status: None,
+            })
+            .collect(),
+    };
+    model.commits.listed = Some(Ok(crate::commits::CommitList {
+        base: Some("main".into()),
+        commits: vec![
+            commit(SHA, "Serve on the shared port", false),
+            commit(
+                "b81d0e6a9c4f7725136e0a8d9f3c2b1a4e5d6c70",
+                "Read the port from the configuration instead of the environment",
+                false,
+            ),
+            commit(
+                "07c3f5d2e1b4a6987054c3b2a1908f7e6d5c4b3a",
+                "Add an icon",
+                true,
+            ),
+        ],
+    }));
+    model.commits.preset(SHA, files);
+    s.open_commit(SHA);
 }
 
 fn pull_request_scene(s: &mut State) {
@@ -2443,8 +2552,34 @@ fn pull_request_scene(s: &mut State) {
     let id = s.selected_workspace.clone();
     let workspace = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
     workspace.pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
-    s.explorer_open = true;
+    s.set_explorer_open(true);
     s.select_explorer_tab(crate::explorer::ExplorerTab::PullRequest);
+}
+
+/// The card of the open workspace's row, over a pull request whose activity has its own part of
+/// the pane.
+fn workspace_card_scene(s: &mut State) {
+    pull_request_scene(s);
+    let later = 4_102_444_800_000_u64; // An age of "just now" for a long time.
+    let mut timeline: paseo_protocol::PullRequestTimelineResponse =
+        serde_json::from_value(serde_json::json!({})).unwrap();
+    timeline.items = serde_json::from_value(serde_json::json!([
+        {"id": "R1", "kind": "review", "author": "ann", "body": "Please add a test.",
+         "reviewState": "changes_requested", "createdAt": later, "url": "https://example.org/r1"},
+        {"id": "C1", "kind": "comment", "author": "bo", "body": "Looks **good** otherwise.",
+         "createdAt": later, "url": "https://example.org/c1"},
+    ]))
+    .unwrap();
+    s.explorer_model_mut().pull_request.timeline = Some(Ok(timeline));
+    let id = s.selected_workspace.clone();
+    let workspace = s.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+    workspace.path = "/Users/me/src/bookmarks".into();
+    workspace.branch = Some("feature".into());
+    workspace.diff_stat = Some(crate::sidebar_model::DiffStat {
+        additions: 128,
+        deletions: 14,
+    });
+    s.turn_overlay.open_stats(&format!("workspace-{id}-card"));
 }
 
 pub(crate) static SCENES: SceneTable = &[
@@ -2454,7 +2589,23 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
+    ("explorer-agent", |s| {
+        explorer_files(s);
+        let dragged = crate::explorer_tabs::DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: s.focused_pane_id().unwrap_or_default(),
+            tab: crate::explorer::ExplorerTab::Slot(crate::state::WorkspaceTabSlot::Agent(
+                "agent-claude".into(),
+            )),
+        };
+        s.drop_tab(
+            &dragged,
+            crate::state::EXPLORER_PANE,
+            crate::explorer_tabs::DropAt::Pane,
+        );
+    }),
     ("explorer-pull-request", pull_request_scene),
+    ("workspace-card", workspace_card_scene),
     ("explorer-changes", |s| {
         explorer_files(s);
         s.select_explorer_tab(crate::explorer::ExplorerTab::Changes);
@@ -2491,9 +2642,11 @@ pub(crate) static SCENES: SceneTable = &[
                 deletions: 0.,
                 ..modified
             },
-        ]));
+        ]
+        .into()));
     }),
     ("working-diff", working_diff_scene),
+    ("commit-diff", commit_diff_scene),
     ("explorer-search", |s| {
         explorer_files(s);
         let m = s.explorer_model_mut();
@@ -2525,6 +2678,7 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("session-streaming", session_streaming_scene),
     ("timeline-lightbox", timeline_lightbox),
+    ("timeline-diagram", timeline_diagram),
     ("timeline-image", timeline_image),
     ("timeline-history-error", history_error_scene),
     ("timeline-initial-loading", history_loading_scene),
@@ -2558,6 +2712,9 @@ pub(crate) static SCENES: SceneTable = &[
         state.projects.clear();
         state.onboarding = crate::state::Onboarding::Appearance;
     }),
+    ("onboarding-projects", onboarding_projects_scene),
+    ("onboarding-orchestration", onboarding_orchestration_scene),
+    ("onboarding-phone", onboarding_phone_scene),
     ("settings", settings_scene),
     ("settings-plugin-theme", plugin_theme_scene),
     ("settings-host-picker", host_picker_scene),
@@ -2590,6 +2747,15 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("settings-remote-projects", |s| {
         remote_settings_scene(s, SettingsSection::Projects);
+        s.remote_settings.project = crate::state::ProjectEditor {
+            id: "remote-web".into(),
+            root: "/srv/projects/dashboard".into(),
+            name: rune::TextEdit::new("Web dashboard"),
+            original_name: "Web dashboard".into(),
+            hooks: ["npm ci", ""].map(rune::TextEdit::new),
+            config: Some(json!({})),
+            ..Default::default()
+        };
     }),
     ("settings-remote-plugins", |s| {
         remote_settings_scene(s, SettingsSection::Plugins);
@@ -2597,7 +2763,6 @@ pub(crate) static SCENES: SceneTable = &[
     ("provider-detail", provider_detail_scene),
     ("provider-account", provider_account_scene),
     ("settings-plugins", settings_plugins_scene),
-    ("history", history_scene),
     ("schedules-empty", schedules_empty),
     ("schedules-list", schedules_list),
     ("schedules-mixed", schedules_mixed),
@@ -2608,6 +2773,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center", command_center_scene),
     ("command-center-plugins", command_center_plugins),
     ("command-center-archived", command_center_archived),
+    ("archived-workspace", archived_workspace),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
     ("composer-workspace-file", |state| {
@@ -2618,6 +2784,19 @@ pub(crate) static SCENES: SceneTable = &[
         default_scene(state);
         crate::state::file_tab::open_dirty_file(state, "src/main.rs");
         crate::tab_menu::request_quit(state);
+    }),
+    ("changelog", |state| {
+        default_scene(state);
+        crate::changelog::open(state);
+        crate::changelog::load(
+            state,
+            Some(
+                "## 0.2.0 - 2026-12-02\n\n- **Highlights first:** The rest is one click away.\n\n\
+                 ### Fixed\n\n- Hidden\n\n\
+                 ## 0.1.0 - 2026-12-01\n\n### Added\n\n- `paseo run` ([#1](https://e.com/1))\n\n\
+                 ### Fixed\n\n- One thing",
+            ),
+        );
     }),
     ("update-ready", |state| {
         default_scene(state);
@@ -2657,6 +2836,12 @@ pub(crate) static SCENES: SceneTable = &[
         "new-workspace-form-plugin-items",
         new_workspace_form_plugin_items,
     ),
+    ("new-workspace-form-hosts", new_workspace_form_hosts),
+    ("host-chooser", |state| {
+        new_workspace_form_hosts(state);
+        state.open_menu = None;
+        crate::open_project::scene(state);
+    }),
     (
         "new-workspace-form-ref-picker",
         new_workspace_form_ref_picker,
@@ -2669,7 +2854,6 @@ pub(crate) static SCENES: SceneTable = &[
 fn composer_forge_picker_scene(state: &mut State) {
     use composer::search::{self, Items, Source};
     *state = State::default();
-    state.forge_search = true;
     let cwd = state.selected_workspace().unwrap().path.clone();
     search::open(state, Source::Forge(cwd));
     let items = serde_json::from_value(json!([

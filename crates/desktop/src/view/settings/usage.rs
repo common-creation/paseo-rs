@@ -2,7 +2,7 @@ use super::{card, page, section, setting_row, switch, value_text};
 use crate::i18n::{Lang, tr, trf};
 use crate::preferences::UsageDisplay;
 use crate::preferences::UsagePin;
-use crate::sidebar_model::{UsageReportView, effective_pins, format_pct, usage_reset_label};
+use crate::sidebar_model::{UsageReportView, effective_pins, format_pct, usage_reset_text};
 use crate::state::{State, update_settings};
 use crate::theme::{Theme, type_scale};
 use rune::{Color, El, el, row, text};
@@ -221,7 +221,7 @@ fn report_card(
         control.push_child(text(value).font(type_scale::base()).color(t.foreground));
         setting_row(
             &label,
-            reset.and_then(|r| usage_reset_label(r, now_ms, lang)),
+            reset.and_then(|r| usage_reset_text(r, now_ms, lang)),
             Some(control),
             t,
         )

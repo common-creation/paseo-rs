@@ -14,7 +14,11 @@ pub(crate) struct HostManagement {
     pub appearance_menu: Option<HostAppearanceMenu>,
     pub picker_open: bool,
     pub adding: Option<AddHostForm>,
+    /// What the user has to confirm before the pairing link in `adding` is used.
+    pub confirming: Option<HostQuestion>,
     pub removing: Option<String>,
+    /// Only this way to the host in `removing` goes, not the host.
+    pub removing_route: Option<String>,
     pub pending: bool,
     pub error: Option<String>,
 }
@@ -22,7 +26,9 @@ pub(crate) struct HostManagement {
 impl HostManagement {
     pub(super) fn close_dialog(&mut self) {
         self.adding = None;
+        self.confirming = None;
         self.removing = None;
+        self.removing_route = None;
     }
 }
 
@@ -35,6 +41,18 @@ pub(crate) struct PasswordEditor {
     pub new_password: TextEdit,
     pub confirm: TextEdit,
     pub error: Option<String>,
+}
+
+impl PasswordEditor {
+    pub(crate) fn opened() -> Self {
+        Self {
+            open: true,
+            current: TextEdit::default().secure(),
+            new_password: TextEdit::default().secure(),
+            confirm: TextEdit::default().secure(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +98,7 @@ pub(crate) struct RemoteSettings {
     pub project: ProjectEditor,
     pub devices: HostDevices,
     pub mcp: super::mcp_server::McpPage,
+    pub skills: super::skills::HostSkills,
     pub pairing_qr: crate::qr::PairingQr,
     pub password_configured: Option<bool>,
     pub password_managed_by_env: bool,
@@ -350,7 +369,10 @@ pub(crate) fn apply_connected_hosts(
     match result {
         Ok(directory) => {
             let was_online = state.settings_online();
-            state.connected_hosts = directory.hosts;
+            let before = std::mem::replace(&mut state.connected_hosts, directory.hosts);
+            crate::host_route::hosts_changed(state, &before);
+            state.connected_hosts_known = true;
+            state.drop_gone_plugins();
             let manager = host_id(state).map(str::to_owned);
             let connected = state.connected_hosts.clone();
             state.host_directories.retain(|id, _| {
@@ -422,7 +444,7 @@ pub(super) fn send_change(state: &mut State, command: impl FnOnce(String) -> Bri
         (!sent).then(|| tr(state.settings.lang(), "ホストが利用できません").into());
 }
 
-fn decode_query_component(value: &str) -> String {
+pub(super) fn decode_query_component(value: &str) -> String {
     let mut bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     while let Some((&byte, rest)) = bytes.split_first() {
@@ -502,14 +524,17 @@ pub(crate) fn toggle_connected_host(state: &mut State, registration_id: String, 
         registration_id,
         enabled: Some(enabled),
         label: None,
+        connection: None,
     });
 }
 
 pub(crate) fn remove_connected_host(state: &mut State) {
     if let Some(registration_id) = state.host_management.removing.clone() {
+        let route = state.host_management.removing_route.clone();
         send_change(state, |server_id| BridgeCommand::RemoveConnectedHost {
             server_id,
             registration_id,
+            route,
         });
     }
 }
@@ -552,6 +577,8 @@ pub(crate) fn sample_connected_hosts() -> Vec<ConnectedHost> {
             version: OptionalNullable::Value("0.20.3".into()),
             permissions: None,
             connected_at: OptionalNullable::Missing,
+            relay: None,
+            routes: None,
         },
     )
     .collect()

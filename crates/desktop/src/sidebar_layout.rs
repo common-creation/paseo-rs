@@ -153,6 +153,21 @@ impl State {
         self.sidebar_layout.width = preferred_width(width);
         self.prefs.set_sidebar_width(&self.sidebar_layout);
     }
+    /// Upstream `resolveUsageSidebarItem`: whether the usage of the host is still on its way.
+    pub(crate) fn usage_pending(&self) -> bool {
+        self.live_mode
+            && !self.usage_settled
+            && !matches!(
+                self.connection,
+                crate::state::ConnectionStatus::Disconnected { .. }
+            )
+    }
+    pub(crate) fn remember_usage_lines(&mut self, lines: u8) {
+        if self.usage_lines != lines {
+            self.usage_lines = lines;
+            self.prefs.set_usage_lines(lines);
+        }
+    }
     pub(crate) fn set_sidebar_grouping(&mut self, grouping: Grouping) {
         self.sidebar_layout.grouping = grouping;
         self.prefs.set_sidebar_grouping(grouping);

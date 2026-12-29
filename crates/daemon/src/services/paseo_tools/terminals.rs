@@ -2,7 +2,8 @@ use super::{
     ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope, parse_args,
 };
 use crate::services::terminal::{
-    CreateTerminal, TerminalSession, capture_range, resolve_legacy_workspace, terminals_for_root,
+    CreateTerminal, TerminalSession, capture_range, keys, resolve_legacy_workspace,
+    terminals_for_root,
 };
 use paseo_protocol::TerminalSize;
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ fn tool(
         agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema,
+        output_schema: super::output::schema(name),
     }
 }
 
@@ -37,10 +39,11 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         tool(
             "list_terminals",
             "List terminals",
-            "List active terminals on this host. Filter optionally by workspaceId or cwd.",
+            "List terminals for a working directory or across all working directories.",
             json!({
                 "workspaceId": {"type": "string", "minLength": 1, "description": "Filter terminals belonging to this workspace ID."},
-                "cwd": {"type": "string", "minLength": 1, "description": "Filter terminals under this directory path (expands leading ~)."}
+                "cwd": {"type": "string", "description": "Optional working directory. Defaults to your current working directory."},
+                "all": {"type": "boolean", "description": "List terminals across all working directories."}
             }),
             &[],
         ),
@@ -76,6 +79,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
                 "terminalId": {"type": "string", "minLength": 1, "description": "Terminal ID to capture."},
                 "start": {"type": "integer", "description": "Start line index (negative values count from the end)."},
                 "end": {"type": "integer", "description": "End line index inclusive (negative values count from the end)."},
+                "scrollback": {"type": "boolean", "description": "Start at the first line of the scrollback."},
                 "stripAnsi": {"type": "boolean", "default": true, "description": "Strip ANSI escape sequences (output is always plain text)."}
             }),
             &["terminalId"],
@@ -83,11 +87,11 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         tool(
             "send_terminal_keys",
             "Send terminal keys",
-            "Send raw input bytes or key sequences to a running terminal.",
+            "Send text or a key token: Enter, Tab, Escape, Space, BSpace, Up, Down, Left, Right, Home, End, Insert, Delete, PageUp, PageDown, or F1-F12. Combine C- (Ctrl), M- (Alt), and S- (Shift) prefixes, e.g. C-r, S-Tab, or C-M-Left. Set literal=true to send the text unchanged.",
             json!({
                 "terminalId": {"type": "string", "minLength": 1, "description": "Terminal ID to receive input."},
-                "keys": {"type": "string", "description": "Text or escape sequences to send to the terminal."},
-                "submit": {"type": "boolean", "default": false, "description": "Append a carriage return after keys."}
+                "keys": {"type": "string", "description": "Text or a key token to send."},
+                "literal": {"type": "boolean", "description": "Send the text unchanged."}
             }),
             &["terminalId", "keys"],
         ),
@@ -99,10 +103,6 @@ fn terminal_summary(session: &TerminalSession) -> Value {
         "id": session.id,
         "name": session.name,
         "cwd": session.cwd,
-        "workspaceId": session.workspace_id,
-        "title": session.title(),
-        "isScript": session.is_script,
-        "createdAt": session.created_at,
     })
 }
 
@@ -152,18 +152,18 @@ async fn execute(
     match name {
         "list_terminals" => {
             let workspace_id = nonempty(&args, "workspaceId")?;
-            let cwd = nonempty(&args, "cwd")?.map(paseo_core::workspace_provisioning::expand_tilde);
+            let all = optional::<bool>(&args, "all")?.unwrap_or(false);
             let sessions = if let Some(id) = workspace_id {
                 terminals
                     .all()
                     .into_iter()
                     .filter(|session| session.workspace_id == id)
                     .collect()
-            } else if let Some(cwd) = cwd.as_deref() {
-                let refs = workspace.active_workspace_refs().await;
-                terminals_for_root(terminals, cwd, None, &refs)
-            } else {
+            } else if all {
                 terminals.all()
+            } else {
+                let cwd = scope.resolve_cwd(optional::<String>(&args, "cwd")?.as_deref())?;
+                terminals_for_root(terminals, &cwd, None, &[])
             };
             let items: Vec<Value> = sessions.iter().map(|s| terminal_summary(s)).collect();
             Ok(json!({"terminals": items}))
@@ -239,7 +239,7 @@ async fn execute(
                     remove_env: Vec::new(),
                 })
                 .await?;
-            Ok(json!({"terminal": terminal_summary(&session)}))
+            Ok(terminal_summary(&session))
         }
         "kill_terminal" => {
             let terminal_id = nonempty(&args, "terminalId")?.ok_or("terminalId is required")?;
@@ -247,22 +247,23 @@ async fn execute(
                 return Err(format!("Terminal not found: {terminal_id}"));
             }
             terminals.kill(terminal_id).await;
-            Ok(json!({"terminalId": terminal_id, "killed": true}))
+            Ok(json!({"success": true}))
         }
         "capture_terminal" => {
             let terminal_id = nonempty(&args, "terminalId")?.ok_or("terminalId is required")?;
             let session = terminals
                 .get(terminal_id)
                 .ok_or_else(|| format!("Terminal not found: {terminal_id}"))?;
-            let start = optional::<i64>(&args, "start")?;
+            let start = match optional::<bool>(&args, "scrollback")? {
+                Some(true) => Some(0),
+                _ => optional::<i64>(&args, "start")?,
+            };
             let end = optional::<i64>(&args, "end")?;
             let (lines, total) = capture_range(session.capture(), start, end);
-            let content = lines.join("\n");
             Ok(json!({
                 "terminalId": terminal_id,
                 "lines": lines,
                 "totalLines": total,
-                "content": content,
             }))
         }
         "send_terminal_keys" => {
@@ -274,13 +275,13 @@ async fn execute(
                 .get("keys")
                 .and_then(Value::as_str)
                 .ok_or("keys must be a string")?;
-            let submit = optional::<bool>(&args, "submit")?.unwrap_or(false);
-            let mut bytes = keys.as_bytes().to_vec();
-            if submit {
-                bytes.push(b'\r');
+            if optional::<bool>(&args, "literal")?.unwrap_or(false) {
+                session.write_input(keys.as_bytes());
+            } else {
+                let keys = keys::resolve(keys, session.key_mode());
+                session.write_input(keys.as_bytes());
             }
-            session.write_input(&bytes);
-            Ok(json!({"terminalId": terminal_id, "sent": true}))
+            Ok(json!({"success": true}))
         }
         _ => unreachable!(),
     }

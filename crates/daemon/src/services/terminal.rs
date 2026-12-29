@@ -8,6 +8,7 @@
 pub(crate) mod activity;
 #[cfg(unix)]
 mod host;
+pub(crate) mod keys;
 #[cfg(unix)]
 mod processes;
 mod screen;
@@ -489,8 +490,16 @@ impl TerminalService {
         .await;
         #[cfg(unix)]
         if let Some(programs) = programs {
-            let left = tokio::task::spawn_blocking(move || programs.finish()).await;
-            for program in left.unwrap_or_default() {
+            let home = self.inner.home.get().cloned();
+            let left = tokio::task::spawn_blocking(move || {
+                let left = programs.finish();
+                if let Some(home) = home {
+                    host::keep_programs(&home, &left);
+                }
+                left
+            })
+            .await;
+            for program in left.unwrap_or_default().unconfirmed() {
                 tracing::warn!(pid = program.pid, detail = %program.detail, "Cannot end a program of a terminal");
             }
         }

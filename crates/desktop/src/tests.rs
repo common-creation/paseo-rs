@@ -225,9 +225,12 @@ fn live_permission_response_blocks_duplicates_until_failure_resolution_or_discon
     );
     check_buttons(&mut rt, true);
     let next_non_terminal = || {
-        received
-            .try_iter()
-            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
+        received.try_iter().find(|cmd| {
+            !matches!(
+                cmd,
+                BridgeCommand::Terminal(_) | BridgeCommand::ListCommands(_)
+            )
+        })
     };
     assert!(matches!(
         next_non_terminal(),
@@ -986,6 +989,50 @@ fn check_timeline_prepend(visible: u64) {
 }
 
 #[test]
+fn rows_that_came_before_the_history_stay_covered_until_it_is_read() {
+    let id = "agent-claude";
+    let history = || BridgeEvent::AgentTimelineHistory {
+        epoch: None,
+        retirements: vec![],
+        active_segment_start_seq: None,
+        agent_id: id.to_owned(),
+        entries: vec![],
+        start_cursor: None,
+        has_older: false,
+        older_request: None,
+    };
+    let loading = || BridgeEvent::AgentTimelineLoading {
+        agent_id: id.to_owned(),
+    };
+    for created in [false, true] {
+        let mut state = live_agent_state();
+        state.live_mode = true;
+        let (events, received) = std::sync::mpsc::channel();
+        state.bridge_events = Some(received);
+        state.timeline_pages.entry(id.into()).or_default().created = created;
+        state.workspaces[0].agents[0].timeline = daemon_rows("a", 3..=5);
+        let mut rt = runtime(state);
+        let mut shown = |event| {
+            events.send(event).unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+            rt.frame(0.0);
+            ["agent-initial-fill", "timeline-sync-status"].map(|key| rt.find(key).is_some())
+        };
+        // The first read covers the rows, unless the agent was created here.
+        assert_eq!(shown(loading()), [!created, false]);
+        assert_eq!(shown(history()), [false, false]);
+        // A later one only says that it runs, as long as there are rows.
+        assert_eq!(shown(loading()), [false, true]);
+        rt.state.clear_live_agent_timeline(id, None, None);
+        rt.update(|_, _| {});
+        rt.frame(0.0);
+        assert!(rt.find("agent-initial-fill").is_some());
+    }
+}
+
+#[test]
 fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
     let mut state = live_agent_state();
     state.live_mode = true;
@@ -1011,8 +1058,12 @@ fn timeline_retry_is_scoped_disabled_and_finishes_on_empty_history() {
     });
     assert!(rt.find("agent-initial-fill").is_none());
     let next_non_terminal = || {
-        sent.try_iter()
-            .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_)))
+        sent.try_iter().find(|cmd| {
+            !matches!(
+                cmd,
+                BridgeCommand::Terminal(_) | BridgeCommand::ListCommands(_)
+            )
+        })
     };
     assert!(matches!(
         next_non_terminal(),
@@ -1425,15 +1476,19 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "external-link-prompt",
             "split-panes",
             "explorer-files",
+            "explorer-agent",
             "explorer-pull-request",
+            "workspace-card",
             "explorer-changes",
             "working-diff",
+            "commit-diff",
             "explorer-search",
             "file-tab",
             "file-markdown",
             "explorer-rename",
             "session-streaming",
             "timeline-lightbox",
+            "timeline-diagram",
             "timeline-image",
             "timeline-history-error",
             "timeline-initial-loading",
@@ -1460,6 +1515,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "disconnected",
             "visible-error",
             "onboarding",
+            "onboarding-projects",
+            "onboarding-orchestration",
+            "onboarding-phone",
             "settings",
             "settings-plugin-theme",
             "settings-host-picker",
@@ -1482,7 +1540,6 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "provider-detail",
             "provider-account",
             "settings-plugins",
-            "history",
             "schedules-empty",
             "schedules-list",
             "schedules-mixed",
@@ -1493,10 +1550,12 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center",
             "command-center-plugins",
             "command-center-archived",
+            "archived-workspace",
             "import-session",
             "composer-attachments",
             "composer-workspace-file",
             "quit-unsaved",
+            "changelog",
             "update-ready",
             "composer-forge-picker",
             "composer-autocomplete",
@@ -1523,6 +1582,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "add-project",
             "new-workspace-form",
             "new-workspace-form-plugin-items",
+            "new-workspace-form-hosts",
+            "host-chooser",
             "new-workspace-form-ref-picker",
             "setup-completed",
             "setup-failed",
@@ -1603,17 +1664,22 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("pane-0-composer-box").is_some());
             continue;
         }
+        if name == "explorer-agent" {
+            assert!(rt.find("pane-0-workspace-tabs").is_some());
+            assert!(rt.find("pane-0-composer-box").is_some());
+            assert!(rt.find("explorer-pane").is_some());
+            continue;
+        }
         if name.starts_with("schedules-") {
             assert!(rt.find("schedules-pane").is_some());
             continue;
         }
-        if name == "history" {
-            assert!(rt.find("history-pane").is_some(), "{name} renders 履歴");
-            assert!(rt.find("history-list").is_some());
-            assert!(rt.find("workspace-header").is_none());
+        if name == "archived-workspace" {
+            assert!(rt.find("workspace-recovery-action").is_some());
+            assert!(rt.find("workspace-tabs").is_none());
             continue;
         }
-        if name.starts_with("new-workspace-form") {
+        if name.starts_with("new-workspace-form") || name == "host-chooser" {
             assert!(rt.find("new-workspace-form").is_some());
             assert!(rt.find("workspace-tabs").is_none());
             assert!(rt.find("timeline-scroll").is_none());
@@ -1658,7 +1724,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "browser"),
+            !plugin_tab
+                && !setup_tab
+                && !file_tab
+                && !matches!(name, "working-diff" | "commit-diff" | "browser"),
             "{name} renders the timeline only on agent tabs"
         );
         assert_eq!(rt.find("file-panel").is_some(), file_tab);
@@ -1669,7 +1738,14 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(
             rt.find("explorer").is_some(),
             name.starts_with("explorer-")
-                || matches!(name, "file-tab" | "file-markdown" | "working-diff")
+                || matches!(
+                    name,
+                    "workspace-card"
+                        | "file-tab"
+                        | "file-markdown"
+                        | "working-diff"
+                        | "commit-diff"
+                )
         );
         assert_eq!(
             rt.find("explorer-draft").is_some(),
@@ -1994,7 +2070,7 @@ fn split_panes_drag_targets_only_the_pressed_rail() {
     rt.frame(0.);
     let ([x, y, w, h], _) = rt.presented("pane-0-tab-agent-review").unwrap();
     let ([left, _, width, _], _) = rt.presented("pane-0-tab-agent-claude").unwrap();
-    let end = left + width / 2.;
+    let end = left + width * 0.4;
     let y = y + h / 2.;
     rt.pointer_down(x + w / 2., y);
     rt.frame(0.016);
@@ -2121,7 +2197,7 @@ fn tab_drag_previews_then_moves_on_release_and_click_selects() {
     let ([x, y, w, h], _) = rt.presented("tab-agent-review").unwrap();
     let ([left, _, width, _], _) = rt.presented("tab-agent-claude").unwrap();
     let y = y + h / 2.0;
-    let end = left + width / 2.0;
+    let end = left + width * 0.4;
     rt.pointer_down(x + w / 2.0, y);
     rt.pointer_move(end, y);
     rt.frame(0.016);
@@ -2628,7 +2704,7 @@ fn explorer_tab_strip_scrolls_horizontally_on_vertical_wheel() {
 
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
-    state.explorer_open = true;
+    state.set_explorer_open(true);
     let template = state.plugin_runtime_snapshots[0].panels[0].clone();
     for i in 0..6 {
         let mut panel = template.clone();
@@ -2638,6 +2714,12 @@ fn explorer_tab_strip_scrolls_horizontally_on_vertical_wheel() {
         panel.locations = vec!["explorer".into()];
         panel.agent_id = None;
         state.plugin_runtime_snapshots[0].panels.push(panel);
+        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
+            plugin_id: "local-example".into(),
+            panel_id: format!("extra-{i}"),
+            agent_id: None,
+            instance: Default::default(),
+        });
     }
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -3796,7 +3878,7 @@ fn plugin_screen_close_restores_nested_routes_without_sidebar() {
     state.close_plugin_screen();
     assert_eq!(state.page, Page::Workspace);
     state.sidebar_open = false;
-    state.page = Page::History;
+    state.page = Page::Schedules;
     state.open_plugin_screen(route.clone());
     let mut detail = route.clone();
     detail.params.insert("name".into(), "Details".into());
@@ -3804,7 +3886,7 @@ fn plugin_screen_close_restores_nested_routes_without_sidebar() {
     let mut rt = runtime(state);
     rt.frame(0.016);
     assert!(rt.find("sidebar-archive").is_none());
-    for expected in [Page::PluginScreen(route), Page::History] {
+    for expected in [Page::PluginScreen(route), Page::Schedules] {
         rt.click("plugin-surface-close");
         rt.frame(0.016);
         assert_eq!(rt.state.page, expected);
@@ -3820,6 +3902,7 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     };
     route.params.insert("name".into(), "Paseo".into());
     state.page = Page::Workspace;
+    state.plugins_listed = true;
     let panels = &mut state.plugin_surfaces;
     let mut second = panels[0].clone();
     second.panel_id = "another".into();
@@ -3864,9 +3947,9 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     assert!(rt.find("plugin-screen-unavailable").is_some());
     assert!(rt.find(&keys[0]).is_none());
     assert!(rt.find("sidebar-nav").is_none());
-    rt.update(|state, _| crate::sidebar_actions::open_history(state));
+    rt.update(|state, _| state.page = Page::Schedules);
     rt.frame(0.016);
-    assert_eq!(rt.state.page, Page::History);
+    assert_eq!(rt.state.page, Page::Schedules);
     assert!(inputs.try_iter().any(|c| matches!(
         c,
         BridgeCommand::PluginNavigation {
@@ -3881,7 +3964,7 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
 fn legacy_plugin_sidebar_items_open_their_surface() {
     let mut state = State::default();
     scenes::plugin_greeting_screen_scene(&mut state);
-    state.page = Page::History;
+    state.page = Page::Schedules;
     let item = |id: &str, title: &str| paseo_plugin_ui::PluginLegacySidebarItem {
         id: id.into(),
         title: title.into(),
@@ -3930,7 +4013,7 @@ fn legacy_plugin_sidebar_items_open_their_surface() {
             stored("plugin:greeting-example:greeting", true),
         ]
     );
-    rt.update(|state, _| state.page = Page::History);
+    rt.update(|state, _| state.page = Page::Schedules);
     rt.frame(0.016);
     assert!(rt.find(&row("limits")).is_none());
     let place = |rt: &Runtime<State>, id: &str| rt.find(&row(id)).unwrap().1;
@@ -3966,7 +4049,7 @@ fn legacy_plugin_sidebar_items_open_their_surface() {
 
     rt.click("plugin-surface-close");
     rt.frame(0.016);
-    assert_eq!(rt.state.page, Page::History);
+    assert_eq!(rt.state.page, Page::Schedules);
 }
 
 #[test]
@@ -4010,6 +4093,7 @@ fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_targ
             agent,
             true,
             "workspace",
+            Default::default(),
         );
     };
     let original = state.active_tab.clone();
@@ -4027,6 +4111,7 @@ fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_targ
         plugin_id: "local-example".into(),
         panel_id: "details".into(),
         agent_id: Some(agent.into()),
+        instance: Default::default(),
     };
     let a = tab("agent-claude");
     let b = tab("agent-review");
@@ -4104,6 +4189,7 @@ fn explorer_plugin_agent_chips_select_and_close_independently() {
             Some(id),
             true,
             "explorer",
+            Default::default(),
         );
     }
     let mut rt = runtime(state);
@@ -4117,7 +4203,7 @@ fn explorer_plugin_agent_chips_select_and_close_independently() {
     assert!(matches!(rt.state.explorer_tab(),
         crate::explorer::ExplorerTab::Plugin { agent_id: Some(id), .. } if id == "agent-review"
     ));
-    rt.click("explorer-close-local-example:details:agent:agent-claude");
+    rt.click(&format!("{first}-close"));
     rt.frame(0.016);
     assert!(rt.find(first).is_none());
     assert!(rt.find(second).is_some());
@@ -4158,6 +4244,7 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
                 agent_id: agent_id.map(str::to_owned),
                 agent_panel: false,
                 location: location.into(),
+                launch: Default::default(),
             })
             .unwrap();
         rt.update(|state, tx| {
@@ -5188,6 +5275,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
                     "local-example",
                     "links",
                     None,
+                    &Default::default(),
                     PluginPalette::new(crate::theme::theme(true)),
                     None,
                 )
@@ -5293,7 +5381,7 @@ fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     assert!(state.file_tab("/elsewhere/sibling/README.md").is_some());
 
     crate::sidebar_actions::open_timeline_link(&mut state, None, "docs/");
-    assert!(state.explorer_open);
+    assert!(state.explorer_open());
     assert_eq!(state.explorer_tab(), crate::explorer::ExplorerTab::Files);
     assert_eq!(
         state.explorer_model().unwrap().selected.as_deref(),
@@ -5593,8 +5681,10 @@ fn a_reply_link_has_a_menu_that_opens_it_to_the_side() {
     assert_eq!(side.slots, [slot]);
 
     // The Files panel shows where the file is.
+    let model = rt.state.explorer_model_mut();
+    model.list_file("src/query/filter.rs");
     pick_link_action(&mut rt, code, "link-menu-reveal");
-    assert!(rt.state.explorer_open);
+    assert!(rt.state.explorer_open());
     let model = rt.state.explorer_model().unwrap();
     assert_eq!(model.selected.as_deref(), Some("src/query/filter.rs"));
     assert_eq!(model.reveal.as_deref(), Some("src/query/filter.rs"));
@@ -5644,12 +5734,16 @@ fn tab_menu_agent_actions_and_boundaries() {
             "tab-menu-left",
             "tab-menu-right",
             "tab-menu-others",
+            "tab-menu-reload",
             "tab-menu-close"
         ]
     );
     rt.click("tab-menu-left");
-    assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    assert!(!rt.state.tab_actions.asks_to_close());
     rt.click("tab-menu-right");
+    rt.frame(1.);
+    assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    rt.click("tab-archive");
     assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
     let mut rt = tab_menu_runtime(rt.state, "tab-agent-claude");
     for key in ["tab-menu-left", "tab-menu-right", "tab-menu-others"] {
@@ -5675,6 +5769,9 @@ fn tab_menu_draft_and_plugin() {
         assert!(rt.find("tab-menu-resume").is_none());
         rt.click("tab-menu-right");
         rt.click("tab-menu-others");
+        rt.frame(1.);
+        rt.click("tab-archive");
+        rt.frame(1.);
         assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
         assert!(rt.find(key).is_some());
     }
@@ -5717,6 +5814,40 @@ fn tab_menu_copy_and_rename() {
 }
 
 #[test]
+fn a_live_resume_command_waits_for_the_provider_settings() {
+    let mut s = State::default();
+    s.workspaces[0].agents[0].provider_session_id = Some("provider-id".into());
+    s.server_info.get_or_insert_default().server_id = "here".into();
+    let (commands, sent) = std::sync::mpsc::channel();
+    let (events, incoming) = std::sync::mpsc::channel();
+    s.live_mode = true;
+    s.bridge_commands = Some(commands);
+    s.bridge_events = Some(incoming);
+    let clipboard = rune::clipboard::memory();
+    let mut rt = tab_menu_runtime(s, "tab-agent-claude");
+    rt.use_clipboard(&clipboard);
+    rt.click("tab-menu-resume");
+    assert!(sent.try_iter().any(|command| command
+        == BridgeCommand::ResumeCommand {
+            server_id: "here".into(),
+            provider: "Claude Code".into(),
+            session_id: "provider-id".into(),
+        }));
+    assert!(clipboard.text().is_none());
+    let command = "CLAUDE_CONFIG_DIR=/work claude --resume provider-id";
+    events
+        .send(BridgeEvent::ResumeCommand(Some(command.into())))
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0.0, tx);
+    });
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(command)
+    );
+}
+
+#[test]
 fn tab_menu_rename_cancel_and_live_request() {
     let mut s = State::default();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -5748,9 +5879,10 @@ fn tab_menu_close_active_and_confirm_batch() {
     let (tx, rx) = std::sync::mpsc::channel();
     s.bridge_commands = Some(tx);
     assert!(s.close_active_tab());
-    assert_eq!(
-        rx.try_recv().unwrap(),
-        BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
+    crate::closed_tabs::archive_held(&mut s, None);
+    assert!(
+        rx.try_iter()
+            .any(|sent| sent == BridgeCommand::ArchiveAgents(vec!["agent-claude".into()]))
     );
     assert_eq!(s.selected_agent, "agent-review");
     let mut s = State::default();
@@ -6602,7 +6734,10 @@ fn local_plugin_updates_render_and_apply_through_the_bridge() {
         received.try_iter().find(|command| {
             !matches!(
                 command,
-                BridgeCommand::Heartbeat(_) | BridgeCommand::Terminal(_)
+                BridgeCommand::Heartbeat(_)
+                    | BridgeCommand::Terminal(_)
+                    | BridgeCommand::ListCommands(_)
+                    | BridgeCommand::HostProjectConfigRead { .. }
             )
         })
     };
@@ -6750,10 +6885,13 @@ fn listed_plugin_page_shows_upstream_tabs_sidebar_media_scorecard_and_history() 
             plugin_id: "local-example".into(),
             panel_id: "runtime".into(),
             agent_id: None,
+            instance: Default::default(),
+            launch: Some(Default::default()),
             workspace_id: String::new(),
             title: "Runtime".into(),
             tree: None,
             error: None,
+            render_failed: false,
         }],
         ..Default::default()
     }];
@@ -7244,8 +7382,12 @@ mod permission_cards {
         });
         rt.frame(0.);
         assert!(matches!(
-            rx.try_iter()
-                .find(|cmd| !matches!(cmd, BridgeCommand::Terminal(_))),
+            rx.try_iter().find(|cmd| {
+                !matches!(
+                    cmd,
+                    BridgeCommand::Terminal(_) | BridgeCommand::ListCommands(_)
+                )
+            }),
             Some(BridgeCommand::Heartbeat(_))
         ));
         assert!(rt.find("permission-error-12:agent-claude-a").is_some());
@@ -7295,6 +7437,78 @@ mod permission_cards {
             response(&rx, "q"),
             json!({"behavior":"allow","updatedInput":input})
         );
+    }
+
+    #[test]
+    fn descriptions_select_and_open_links_without_answering() {
+        let input = json!({"questions":[{"header":"H","question":"Which?","options":[
+            {"label":"Call","description":"[Call the desk](tel:5550100)"},
+            {"label":"Write","description":"Write to the desk"}
+        ]}]});
+        let (mut rt, _rx) = setup(vec![json!({"id":"q","input":input})]);
+        let start = |rt: &Runtime<State>, option: usize| {
+            let key = format!("permission-option-description-0-{option}-12:agent-claude-q");
+            let [x, y, _, h] = rt.presented(&key).expect("a description").0;
+            (x + 6., y + h / 2.)
+        };
+        let selected = |rt: &Runtime<State>| {
+            let target = crate::state::PermissionTarget::Local(("agent-claude".into(), "q".into()));
+            rt.state
+                .permission_draft(&target)
+                .and_then(|draft| draft.answers.get(&0))
+                .map_or(Vec::new(), |answer| answer.selected.clone())
+        };
+
+        let (x, y) = start(&rt, 0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state.external_link.take().is_some());
+        assert!(selected(&rt).is_empty());
+        rt.update(|_, _| {});
+        rt.frame(0.);
+
+        let (x, y) = start(&rt, 1);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 60., y);
+        rt.pointer_up(x + 60., y);
+        rt.frame(0.);
+        assert!(selected(&rt).is_empty(), "a drag selects the text");
+        rt.update(|_, tx| assert!(tx.text_selection().is_some()));
+
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert_eq!(selected(&rt), [1], "a click answers");
+    }
+
+    #[test]
+    fn a_long_question_keeps_its_buttons_in_view() {
+        let options: Vec<_> = (0..40)
+            .map(|i| json!({"label": format!("Option {i}"), "description": "Why"}))
+            .collect();
+        let input = json!({"questions":[{"header":"H","question":"Which?","options":options}]});
+        let request = |id: &str| json!({"id":id,"input":input});
+        for size in [(1280., 800.), (1280., 420.)] {
+            let (rt, _rx) = setup(vec![request("q")]);
+            let mut rt = rune::Runtime::new(rt.state, crate::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            for button in ["dismiss", "submit"] {
+                let key = format!("permission-{button}-12:agent-claude-q");
+                let shown = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(&*key));
+                let shown = shown.expect("a button");
+                assert_eq!(shown.visible[3], 32., "{button} at {size:?}");
+            }
+        }
+        // Several cards scroll together, each with its own body.
+        let (rt, _rx) = setup(vec![request("q"), request("r")]);
+        let card = rt.presented("permission-card-12:agent-claude-r").unwrap().0;
+        assert!(card[3] <= 420.);
     }
 
     #[test]
@@ -7819,7 +8033,15 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
     assert_eq!(state.active_host.as_deref(), Some("remote"));
     assert!(state.workspaces.is_empty());
     assert!(!state.directory_loaded);
+    assert!(!state.usage_settled);
 
+    // What the host being left still says of its usage is not the usage of the other.
+    events
+        .send(BridgeEvent::UsageReports {
+            reports: State::default().usage_reports,
+            complete: true,
+        })
+        .unwrap();
     events
         .send(BridgeEvent::SelectHostFinished {
             request_id,
@@ -7832,6 +8054,11 @@ fn failed_host_switch_reverts_selection_directory_and_pending_link() {
         crate::live::poll(state, 0.0, tx);
     });
 
+    assert!(rt.state.usage_reports.is_empty() && !rt.state.usage_settled);
+    let asked = received
+        .try_iter()
+        .any(|command| matches!(command, BridgeCommand::RefreshUsage { force: false }));
+    assert!(asked, "the connection that stays tells its usage again");
     assert_eq!(rt.state.active_host, None);
     assert_eq!(crate::state::displayed_host_id(&rt.state), "manager");
     assert!(rt.state.directory_loaded);

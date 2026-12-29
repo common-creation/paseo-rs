@@ -1,10 +1,14 @@
-//! In-process daemon and login-shell services for the desktop executable.
+//! The daemon and login-shell services for the desktop executable.
 #![forbid(unsafe_code)]
+
+mod daemon_process;
 
 use std::{fmt, sync::Arc};
 
+pub use daemon_process::{ProcessDaemonLauncher, RUN_DAEMON_FLAG, run_daemon};
+
 use paseo_daemon::{
-    AgentHookFiles, DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations,
+    DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations,
     DaemonLaunchOptions, start_daemon_with_integrations_and_options,
 };
 use paseo_desktop::daemon_host::{
@@ -12,34 +16,15 @@ use paseo_desktop::daemon_host::{
     ShellEnvHooks,
 };
 
-/// Launches a desktop-managed daemon with the supplied integrations.
+/// Launches a desktop-managed daemon inside this process with the supplied integrations, for tests.
 pub struct InProcessDaemonLauncher {
     integrations: DaemonIntegrations,
-    agent_hooks: bool,
-    relay: bool,
 }
 
 impl InProcessDaemonLauncher {
     /// Selects the integrations used for each launch and restart.
     pub fn new(integrations: DaemonIntegrations) -> Self {
-        Self {
-            integrations,
-            agent_hooks: false,
-            relay: false,
-        }
-    }
-
-    /// Lets the daemon change the user's agent configuration: terminal activity hooks, and the
-    /// plugin for a running OpenCode service.
-    pub fn with_agent_hooks(mut self) -> Self {
-        self.agent_hooks = true;
-        self
-    }
-
-    /// Lets the daemon wait for clients at a relay when its configuration says so.
-    pub fn with_relay(mut self) -> Self {
-        self.relay = true;
-        self
+        Self { integrations }
     }
 }
 
@@ -63,9 +48,6 @@ impl DaemonLauncher for InProcessDaemonLauncher {
                 },
                 DaemonLaunchOptions {
                     desktop_managed: true,
-                    agent_hooks: self.agent_hooks.then(AgentHookFiles::of_user).flatten(),
-                    opencode_service: self.agent_hooks,
-                    relay: self.relay.then(Default::default),
                     ..Default::default()
                 },
                 self.integrations.clone(),
@@ -86,6 +68,9 @@ impl OwnedDaemon for InProcessDaemon {
     fn listen_address(&self) -> String {
         self.0.listen_address()
     }
+    fn owner_endpoint(&self) -> Option<String> {
+        self.0.owner_endpoint().map(str::to_owned)
+    }
     fn restart_listen(&self) -> String {
         self.0.restart_listen()
     }
@@ -94,8 +79,14 @@ impl OwnedDaemon for InProcessDaemon {
             self.0.wait_restart_request().await;
         })
     }
-    fn wait_fatal(&self) -> BoxFuture<'_, String> {
-        Box::pin(self.0.wait_fatal())
+    fn wait_stopped(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async {
+            tokio::select! {
+                biased;
+                reason = self.0.wait_fatal() => Some(reason),
+                () = self.0.wait_shutdown_request() => None,
+            }
+        })
     }
     fn keep_terminals(&self) {
         self.0.keep_terminals();
@@ -125,11 +116,9 @@ pub fn shell_env_hooks() -> ShellEnvHooks {
 /// Supplies the production desktop host.
 pub fn host() -> DesktopHost {
     DesktopHost {
-        daemon_launcher: Arc::new(
-            InProcessDaemonLauncher::new(DaemonIntegrations::default())
-                .with_agent_hooks()
-                .with_relay(),
-        ),
+        daemon_launcher: Arc::new(ProcessDaemonLauncher::new(
+            std::env::current_exe().unwrap_or_default(),
+        )),
         shell_env: Some(shell_env_hooks()),
     }
 }

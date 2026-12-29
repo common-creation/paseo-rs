@@ -69,7 +69,7 @@ for line in sys.stdin:
         if params["threadId"] in (saved["id"], "fork"):
             result = {"thread": {"id": params["threadId"]}, "model": "gpt-x", "reasoningEffort": "low",
                 "collaborationMode": {"mode": "plan", "settings": {"model": "gpt-x"}}}
-        elif params["threadId"] == "019-empty" and "excludeTurns" in params:
+        elif params["threadId"] == "019-empty" and "persistExtendedHistory" not in params:
             result = {"thread": {"id": "019-empty"}}
         else:
             error = {"code": -32600, "message": "no rollout found for thread id " + params["threadId"]}
@@ -101,7 +101,7 @@ fn setup() -> (TempDir, PathBuf) {
     fs::write(
         root.join("config.json"),
         json!({"agents":{"providers":{
-            "claude":off,"copilot":off,"opencode":off,"antigravity":off,"muse":off,
+            "claude":off,"copilot":off,"opencode":off,"antigravity":off,"mistral-vibe":off,"muse":off,
             "codex":{"command":[codex],"label":"Offline Codex","env":{"CODEX_FAKE_HOME":root}},
             "pi":{"env":{"HOME":root.join("missing")}},
             "broken":{"extends":"codex","label":"Broken","command":[root.join("missing-codex")]},

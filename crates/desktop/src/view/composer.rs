@@ -19,7 +19,7 @@ use super::tracks::PillPane;
 use crate::completion::{self, ClientCommand, Popup, Row, Source};
 use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
-    UploadStatus,
+    DraggedFile, UploadStatus,
 };
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
@@ -764,7 +764,6 @@ fn file_drop_zone_inner(
     pane_id: Option<u64>,
     t: &Theme,
 ) -> El {
-    let lang = state.settings.lang();
     let drop_pane = pane_id.unwrap_or(u64::MAX);
     let drop_owner = owner.clone();
     let accepts_owner = owner.clone();
@@ -785,29 +784,64 @@ fn file_drop_zone_inner(
             state.compose.drop_hover = over;
             state.compose.drop_hover_pane = over.then_some(drop_pane);
         });
+    // Files of the workspace come from the Explorer and the diff.
+    let taker = move |state: &State, file: &DraggedFile| {
+        owner
+            .clone()
+            .or_else(|| state.selected_composer_key())
+            .filter(|key| file.fits(state, key))
+    };
+    let drop = taker.clone();
+    pane = pane
+        .accepts_payload(move |state: &State, payload| {
+            payload
+                .downcast_ref::<DraggedFile>()
+                .is_some_and(|file| taker(state, file).is_some())
+        })
+        .on_payload_hover(move |state: &mut State, hover, _| {
+            let over = hover.point().is_some();
+            state.compose.drop_hover = over;
+            state.compose.drop_hover_pane = over.then_some(drop_pane);
+        })
+        .on_payload_drop_as(move |state: &mut State, file: &DraggedFile, _, tx| {
+            state.compose.drop_hover = false;
+            state.compose.drop_hover_pane = None;
+            let Some(key) = drop(state, file) else {
+                return;
+            };
+            let whole = composer::WorkspaceFileSelection::WholeFile;
+            composer::attach_workspace_file(state, &key, &file.path, whole);
+            state.focus_composer_owner(&key);
+            tx.focus(state.composer_input_key(&key), false);
+        });
     if state.compose.drop_hover && state.compose.drop_hover_pane == Some(drop_pane) {
-        pane.push_child(
-            col()
-                .key(super::pane_key(pane_id, "file-drop-backdrop"))
-                .role("status")
-                .label(tr(lang, DROP_FILES_HERE))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .gap(8.0)
-                .child(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .fill(t.surface0)
-                        .opacity(0.7),
-                )
-                .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
-                .child(
-                    text(tr(lang, DROP_FILES_HERE))
-                        .font(type_scale::base_medium())
-                        .color(t.foreground),
-                ),
-        );
+        let key = super::pane_key(pane_id, "file-drop-backdrop");
+        pane.push_child(file_drop_backdrop(key, state, t));
     }
     pane
+}
+
+/// Dims what files are dragged over and asks for the drop.
+pub(super) fn file_drop_backdrop(key: String, state: &State, t: &Theme) -> El {
+    let label = tr(state.settings.lang(), DROP_FILES_HERE);
+    col()
+        .key(key)
+        .role("status")
+        .label(label)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .gap(8.0)
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(t.surface0)
+                .opacity(0.7),
+        )
+        .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
+        .child(
+            text(label)
+                .font(type_scale::base_medium())
+                .color(t.foreground),
+        )
 }
 
 fn attachment_tray(
@@ -856,6 +890,7 @@ fn attachment_pill(
             tr(lang, "画像添付ファイルを削除")
         }
         AttachmentKind::Restored { .. } if review => tr(lang, "レビュー添付ファイルを削除"),
+        AttachmentKind::BrowserElement { .. } => tr(lang, "ブラウザ要素の添付ファイルを削除"),
         AttachmentKind::Image(_) => tr(lang, "画像添付ファイルを削除"),
         AttachmentKind::WorkspaceFile { .. }
         | AttachmentKind::File { .. }
@@ -865,7 +900,7 @@ fn attachment_pill(
         AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
             sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
-        AttachmentKind::Restored { .. } => {
+        AttachmentKind::Restored { .. } | AttachmentKind::BrowserElement { .. } => {
             sent_attachment(state, attachment, crate::state::displayed_host(state), t)
         }
         AttachmentKind::File { status, .. } => {
@@ -951,30 +986,44 @@ pub(super) fn lightbox(
     layer: &mut Vec<El>,
 ) {
     use composer::Lightbox;
+    let transform = source.transform();
+    let zoomable = |view: zoom::Viewport, content: El| {
+        let [x, y, w, h] = view.rect(transform);
+        el().size(width, height)
+            .hover_group()
+            .clip_rounded(0.0)
+            .child(
+                lightbox_canvas(view, transform)
+                    .size(width, height)
+                    .child(content.size(w, h).pin(Some(x), Some(y), None, None)),
+            )
+            .child(lightbox_toolbar(view, transform, lang, t).group_opacity(0.0, 1.0))
+    };
+    let diagram = matches!(source, Lightbox::Diagram(..));
     let content = match source {
         Lightbox::Ready(image) | Lightbox::Zoomed(image, _) => match image.size() {
-            Some(size) => {
-                let view = zoom::Viewport::new([width, height], size);
-                let transform = source.transform();
-                let [x, y, w, h] = view.rect(transform);
-                let pixels = el()
-                    .size(w, h)
-                    .pin(Some(x), Some(y), None, None)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill);
-                el().size(width, height)
-                    .hover_group()
-                    .clip_rounded(0.0)
-                    .child(
-                        lightbox_canvas(view, transform)
-                            .size(width, height)
-                            .child(pixels),
-                    )
-                    .child(lightbox_toolbar(view, transform, lang, t).group_opacity(0.0, 1.0))
-            }
+            Some(size) => zoomable(
+                zoom::Viewport::new([width, height], size),
+                el().pixels_fit(image.pixels(), SurfaceFit::Fill),
+            ),
             None => icon(&icons::IMAGE, 32.0)
                 .color(Color::WHITE)
                 .label(tr(lang, "画像を読み込めません")),
         },
+        Lightbox::Diagram(diagram) => {
+            let style = theme::markdown_style(t, &theme::kit(t.dark));
+            let room = (width - 2.0 * DIAGRAM_PADDING).max(1.0);
+            match rune_kit::mermaid::drawing(&diagram.borrow().source, &style, room) {
+                Some(drawing) => {
+                    let [w, h] = drawing.size;
+                    let view = zoom::Viewport::filling([width, height], [w, h], DIAGRAM_PADDING);
+                    let scale = view.rect(transform)[2] / w.max(1.0);
+                    let drawn = drawing.el.absolute(0.0, 0.0).size(w, h);
+                    zoomable(view, el().child(drawn.origin(0.0, 0.0).scale(scale)))
+                }
+                None => el(),
+            }
+        }
         _ => icon(&icons::LOADER_CIRCLE, 32.0)
             .color(Color::WHITE)
             .key("lightbox-spinner")
@@ -984,10 +1033,17 @@ pub(super) fn lightbox(
                     .fps(30.0),
             ),
     };
+    let (label, close_label, scrim) = if diagram {
+        let scrim = el().fill(t.surface0);
+        (tr(lang, "図"), tr(lang, "閉じる"), scrim)
+    } else {
+        let scrim = el().fill(Color::BLACK).opacity(0.8);
+        (tr(lang, "画像プレビュー"), tr(lang, "画像を閉じる"), scrim)
+    };
     let close = super::icon_button(
         "lightbox-close",
         &icons::X,
-        tr(lang, "画像を閉じる"),
+        close_label,
         36.0,
         20.0,
         t.foreground,
@@ -999,8 +1055,8 @@ pub(super) fn lightbox(
     .on_press(composer::close_lightbox);
     rune_kit::headless::Dialog::new("attachment-lightbox")
         .open(true)
-        .label(tr(lang, "画像プレビュー"))
-        .scrim(el().fill(Color::BLACK).opacity(0.8))
+        .label(label)
+        .scrim(scrim)
         .content(
             col()
                 .min_w(52.0)
@@ -1014,6 +1070,9 @@ pub(super) fn lightbox(
 }
 
 use super::zoom_geometry as zoom;
+
+/// Upstream `VIEWER_FIT`: the points a diagram keeps from the window's edges.
+const DIAGRAM_PADDING: f32 = 24.0;
 
 fn update_zoom(state: &mut State, update: impl FnOnce(zoom::Transform) -> zoom::Transform) {
     if let Some(source) = &mut state.compose.lightbox {
@@ -1094,7 +1153,7 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     let zoom_in = button(
         "lightbox-in",
         &icons::PLUS,
-        "+",
+        tr(lang, "拡大"),
         transform.scale < zoom::MAX,
     )
     .on_press(move |state: &mut State| {
@@ -1103,7 +1162,7 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     let zoom_out = super::action_button(
         "lightbox-out",
         "−",
-        "−",
+        tr(lang, "縮小"),
         above_fit,
         t.surface2,
         t.foreground,
@@ -1114,7 +1173,7 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     let reset = button(
         "lightbox-fit",
         &icons::SQUARE,
-        tr(lang, "リセット"),
+        tr(lang, "表示をリセット"),
         above_fit,
     )
     .on_press(|state: &mut State| update_zoom(state, |_| zoom::FIT));
@@ -1290,6 +1349,13 @@ pub(crate) fn sent_attachment(
                 .label(tr(lang, "画像を開く"))
                 .on_press(move |state: &mut State| composer::open_image(state, &source))
         }
+        AttachmentKind::BrowserElement { .. } => resource_label(
+            &attachment.name,
+            tr(lang, "要素").to_owned(),
+            t.foreground_muted,
+            t,
+            icon(&icons::GLOBE, metrics::ICON_SM).color(t.foreground_muted),
+        ),
         AttachmentKind::WorkspaceFile { .. }
         | AttachmentKind::File { .. }
         | AttachmentKind::Restored { .. } => file_label(
@@ -1380,6 +1446,8 @@ fn text_surface(
     let paste_owner = owner.clone();
     let input = TextArea::new(&editor)
         .plain()
+        // The system checks spelling, which scenes and their images leave out.
+        .spellcheck(state.live_mode)
         .auto_grow(min_rows, max_rows)
         .scroll_bar_styled(super::scroll_bar_style(t))
         .width(None)
@@ -2023,10 +2091,7 @@ fn attach_menu(
                 .lead(menu_glyph(&icons::PAPERCLIP, t.foreground_muted))
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
         );
-    if state.forge_search
-        && !owner.is_remote()
-        && let Some(cwd) = composer::forge_cwd(state)
-    {
+    if let Some(cwd) = composer::forge_cwd(state) {
         let cwd = cwd.to_owned();
         menu = menu.item(
             MenuItem::new(tr(lang, "イシューまたはPRを追加"))
@@ -2215,8 +2280,16 @@ fn menu_glyph(glyph: &'static Icon, ink: Color) -> El {
     icon(glyph, metrics::ICON_MD).color(ink)
 }
 
+pub(super) fn toggle_icon(key: &str) -> &'static Icon {
+    match key {
+        "fast_mode" => &icons::ZAP,
+        "ultracode" => &icons::WORKFLOW,
+        _ => &icons::SETTINGS_2,
+    }
+}
+
 /// Upstream `MODE_ICONS`.
-fn mode_icon(mode_id: &str) -> &'static Icon {
+pub(super) fn mode_icon(mode_id: &str) -> &'static Icon {
     match mode_id {
         "plan" => &icons::SHIELD_ELLIPSIS,
         "default" => &icons::SHIELD,

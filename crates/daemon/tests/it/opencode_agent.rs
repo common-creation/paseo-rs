@@ -301,3 +301,95 @@ async fn an_agent_cannot_stop_asking_by_itself() {
     assert_eq!(agent["agent"]["currentModeId"], "build", "{agent}");
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_runs_already_needs_no_command() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let mut server = tokio::process::Command::new(install(home.path()))
+        .args(["--port", &port.to_string()])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let listens = async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), listens)
+        .await
+        .expect("the server starts");
+
+    let missing = home.path().join("no-opencode");
+    let provider = |url: String| {
+        json!({"extends": "opencode", "label": "Remote", "command": [missing],
+            "env": {"PASEO_OPENCODE_SERVER_URL": url}})
+    };
+    let config = json!({"version": 1, "agents": {"providers": {
+        "served": provider(format!("http://127.0.0.1:{port}")),
+        "broken": provider("ftp://127.0.0.1".into()),
+        "absent": {"extends": "opencode", "label": "Absent", "command": [missing],
+            "env": {"OTHER": "1"}},
+    }}});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+
+    let request = json!({"type": "list_available_providers_request"});
+    let listed = client
+        .request(request, "list_available_providers_response")
+        .await;
+    let availability = |id: &str| {
+        let mut rows = listed["providers"].as_array().unwrap().iter();
+        let row = rows.find(|row| row["provider"] == id).unwrap();
+        (row["available"].clone(), row["error"].clone())
+    };
+    assert_eq!(availability("served"), (json!(true), Value::Null));
+    assert_eq!(availability("absent"), (json!(false), Value::Null));
+    let (available, error) = availability("broken");
+    assert_eq!(available, false);
+    assert!(error.is_string(), "{error}");
+
+    let request = json!({"type": "list_provider_models_request", "provider": "served",
+        "cwd": cwd.path()});
+    let models = client
+        .request(request, "list_provider_models_response")
+        .await;
+    assert_eq!(models["error"], Value::Null, "{models}");
+
+    let created = client
+        .request(
+            json!({"type": "agent.create.request", "initialPrompt": "go",
+                "outputSchema": {"type": "object", "title": "Answer"},
+                "config": {"provider": "served", "cwd": cwd.path(), "model": "acme/large"}}),
+            "agent.create.response",
+        )
+        .await;
+    assert!(created["agent"]["id"].is_string(), "{created}");
+    let fetch = json!({"type": "fetch_agent_timeline_request", "agentId": created["agent"]["id"],
+        "direction": "tail", "projection": "canonical"});
+    let answered = async {
+        loop {
+            let timeline = client
+                .request(fetch.clone(), "fetch_agent_timeline_response")
+                .await;
+            if timeline.to_string().contains("asked") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), answered)
+        .await
+        .expect("the server answers");
+    drop(client);
+    daemon.shutdown().await.unwrap();
+    server.kill().await.unwrap();
+}

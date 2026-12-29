@@ -138,6 +138,11 @@ impl Control {
             }
         }
         let connection = resolve_connection_target(&target)?;
+        // What a link for others names, rather than where the owner connects.
+        let listen = match &target {
+            DaemonTarget::Instance { home } => read_running_lock(home)?.listen.unwrap_or_default(),
+            DaemonTarget::Endpoint { .. } => connection.listen.clone(),
+        };
         let client = DaemonClient::connect(
             &connection.listen,
             &connection.client_home,
@@ -147,7 +152,7 @@ impl Control {
         .map_err(ClientError::into_cli_error)?;
         Ok(Self::Online {
             client: Box::new(client),
-            listen: connection.listen,
+            listen,
         })
     }
 

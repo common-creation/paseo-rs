@@ -305,7 +305,7 @@ mod tests {
         let agents = manual(vec![("claude", None, Some("high"))]);
         assert_eq!(
             resolve(&agents, None),
-            vec![candidate(Some("claude-opus-5-5"), Some("high"))]
+            vec![candidate(Some("claude-opus-5-6"), Some("high"))]
         );
     }
 
@@ -319,9 +319,9 @@ mod tests {
         assert_eq!(
             resolve(&agents, None),
             vec![
-                candidate(Some("claude-opus-5-5"), Some("off")),
-                candidate(Some("claude-opus-5-5"), Some("bogus")),
-                candidate(Some("claude-opus-5-5"), Some("medium")),
+                candidate(Some("claude-opus-5-6"), Some("off")),
+                candidate(Some("claude-opus-5-6"), Some("bogus")),
+                candidate(Some("claude-opus-5-6"), Some("medium")),
             ]
         );
     }
@@ -331,7 +331,7 @@ mod tests {
         let agents = manual(vec![("claude", None, None)]);
         assert_eq!(
             resolve(&agents, None),
-            vec![candidate(Some("claude-opus-5-5"), Some("medium"))]
+            vec![candidate(Some("claude-opus-5-6"), Some("medium"))]
         );
     }
 

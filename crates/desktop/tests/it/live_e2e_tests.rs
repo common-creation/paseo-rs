@@ -607,6 +607,7 @@ fn run_scenario(backend: &Backend) -> String {
             // Never ask a daemon for usage reports: upstream's would read the user's Claude login.
             usage_reports: false,
             daemon_launcher: offline_daemon::launcher(),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )
@@ -656,7 +657,7 @@ fn run_scenario(backend: &Backend) -> String {
         &mut rt,
         started,
         "composer-model",
-        "composer-model-claude-opus-5-5",
+        "composer-model-claude-opus-5-6",
     );
     pick(
         &mut rt,
@@ -692,7 +693,7 @@ fn run_scenario(backend: &Backend) -> String {
     });
     pump_until(&mut rt, started, "the created agent's controls", |rt| {
         rt.state.selected_agent().is_some_and(|agent| {
-            agent.config.model.as_deref() == Some("claude-opus-5-5")
+            agent.config.model.as_deref() == Some("claude-opus-5-6")
                 && agent.config.thinking_option_id.as_deref() == Some("high")
                 && agent.config.mode_id.as_deref() == Some("acceptEdits")
                 && agent
@@ -708,7 +709,7 @@ fn run_scenario(backend: &Backend) -> String {
             Some(backend.argv()).filter(|argv| !argv.is_empty())
         });
         for flag in [
-            "--model=claude-opus-5-5",
+            "--model=claude-opus-5-6",
             "--effort=high",
             "--permission-mode=acceptEdits",
         ] {

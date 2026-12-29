@@ -44,19 +44,10 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
             t.surface3,
             t.foreground,
             move |s, tx| {
-                s.remote_settings.project = ProjectEditor::default();
-                if !open {
-                    s.remote_settings.project = ProjectEditor {
-                        id: id.clone(),
-                        root: root.clone(),
-                        name: TextEdit::new(&display),
-                        original_name: display.clone(),
-                        ..Default::default()
-                    };
-                    read_config(s);
-                    if s.managed_host.is_some() && s.settings_supports("projectCustomIcon") {
-                        request_icon(s, ProjectAction::GetIcon, tx);
-                    }
+                if open {
+                    s.remote_settings.project = ProjectEditor::default();
+                } else {
+                    edit(s, &id, &display, &root, tx);
                 }
             },
         ));
@@ -117,6 +108,22 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
         ));
     }
     page.child(card("settings-projects-card", rows, t))
+}
+
+/// Opens the editor of a project of the settings' host.
+pub(crate) fn edit(s: &mut State, id: &str, name: &str, root: &str, tx: &mut Tx) {
+    let name = project_display_name(name, root);
+    s.remote_settings.project = ProjectEditor {
+        id: id.to_owned(),
+        root: root.to_owned(),
+        name: TextEdit::new(&name),
+        original_name: name,
+        ..Default::default()
+    };
+    read_config(s);
+    if s.managed_host.is_some() && s.settings_supports("projectCustomIcon") {
+        request_icon(s, ProjectAction::GetIcon, tx);
+    }
 }
 
 const HOOKS: [&str; 2] = ["setup", "teardown"];
@@ -708,9 +715,21 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
         panel.push_child(button("project-reload", "再読み込み", !busy, read_config));
     }
     if d.config.is_some() {
+        let docs = tr(lang, "ドキュメント");
         panel.push_child(heading(tr(lang, "ワークツリーのライフサイクルフック")));
         for (i, label) in ["セットアップ", "テアダウン"].into_iter().enumerate() {
-            panel.push_child(field(
+            let link = docs_link(
+                &format!("worktree-{}-docs", HOOKS[i]),
+                docs,
+                docs,
+                "https://paseo.sh/docs/worktrees",
+                t,
+            )
+            .help(tr(
+                lang,
+                "これらのコマンドで使用可能な詳細と環境変数についてはドキュメントを参照してください",
+            ));
+            let field = field(
                 format!("project-{}", HOOKS[i]),
                 tr(lang, label),
                 &d.hooks[i],
@@ -718,7 +737,9 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
                 true,
                 busy,
                 t,
-            ));
+            );
+            let link = link.pin(None, Some(0.), Some(0.), None);
+            panel.push_child(field.child(link));
         }
         panel.push_child(heading(tr(lang, "スクリプト")));
         for (i, script) in d.scripts.iter().enumerate() {

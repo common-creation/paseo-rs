@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentPermissionRequest, AgentPermissionResponse,
-    AgentStreamEvent, AgentTimelineItem, CompactionStatus, FetchToolCallDetail, OptionalNullable,
-    PermissionRequestKind, SearchToolCallDetail, TodoItem, TodoStatus, ToolCallDetail,
-    ToolCallStatus,
+    AgentStreamEvent, AgentTimelineItem, CompactionStatus, FetchToolCallDetail, McpToolIdentity,
+    OptionalNullable, PermissionRequestKind, SearchToolCallDetail, TodoItem, TodoStatus,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde_json::Value;
 
@@ -273,6 +273,40 @@ pub(crate) fn tool_call_item(
         status,
         error: error_val,
     }
+}
+
+/// Names the server and tool that an MCP call runs.
+pub(crate) fn with_mcp(
+    mut item: AgentTimelineItem,
+    identity: Option<McpToolIdentity>,
+) -> AgentTimelineItem {
+    if let AgentTimelineItem::ToolCall { mcp, .. } = &mut item {
+        *mcp = identity.map(Box::new);
+    }
+    item
+}
+
+/// Upstream `parseMcpToolName`: reads `mcp__server__tool`, `mcp_server_tool` or `server.tool`.
+/// The separators also occur inside names, so only a configured server says where it ends, and a
+/// name that two servers claim stays unread.
+pub(crate) fn parse_mcp_tool_name(name: &str, servers: &[String]) -> Option<McpToolIdentity> {
+    let mut matches = servers.iter().filter_map(|server| {
+        let prefixes = [
+            format!("mcp__{server}__"),
+            format!("mcp_{server}_"),
+            format!("{server}."),
+        ];
+        let tool = prefixes.iter().find_map(|prefix| {
+            name.strip_prefix(prefix.as_str())
+                .filter(|tool| !tool.is_empty())
+        })?;
+        Some(McpToolIdentity {
+            server: server.clone(),
+            tool: tool.to_owned(),
+        })
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
 }
 
 pub(crate) fn todo_item(text: String, status_str: &str, active_form: Option<String>) -> TodoItem {

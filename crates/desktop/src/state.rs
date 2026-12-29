@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use paseo_plugin_ui::{
-    CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PluginIcon,
-    PluginUiDiagnostic,
+    CommandCenterItemContribution, ComposerPillContribution, NeutralUiTree, PanelInstance,
+    PanelLaunch, PanelParams, PanelTabInput, PluginIcon, PluginUiDiagnostic,
 };
 use rune::{PointerPress, TextEdit};
 
@@ -50,7 +50,7 @@ pub(crate) use host_devices::HostDevices;
 pub use host_devices::{DevicePart, HostReach};
 pub use host_directories::HostWorkspaceDirectory;
 #[doc(hidden)]
-pub use host_plugins::{HostPluginUpdate, HostPluginsWanted};
+pub use host_plugins::{HostPluginUpdate, HostPluginsWanted, InstalledHostPlugin};
 pub(crate) use host_plugins::{HostPlugins, host_plugin_id, split_host_plugin};
 pub(crate) use host_profile::ProfileForm;
 #[doc(hidden)]
@@ -67,11 +67,18 @@ pub(crate) use mcp_server::{McpMenu, McpServers, McpSheet};
 #[doc(hidden)]
 pub use mcp_server::{McpServerAnswer, McpServerAsk, McpServerPart};
 mod navigation;
+pub(crate) mod onboarding;
+pub(crate) use onboarding::Onboarding;
+#[doc(hidden)]
+pub use skills::{SkillsAction, SkillsReply};
 mod panes;
 pub use panes::*;
+pub(crate) mod plugin_layout;
 mod remote_chats;
 mod rewind;
 mod setup;
+mod skills;
+pub(crate) use skills::{SkillsConfirm, SkillsDraft};
 pub(crate) mod turn_overlay;
 mod workspace_layout;
 #[cfg(test)]
@@ -281,6 +288,8 @@ pub struct Workspace {
     pub forge: Option<String>,
     pub forge_web: Option<paseo_protocol::ForgeWeb>,
     pub path: String,
+    /// The name of a worktree Paseo made, which says more than its path.
+    pub worktree_slug: Option<String>,
     /// The descriptor's `title` (an agent-written summary); the sidebar prefers it to `name`.
     pub title: Option<String>,
     /// The checkout's current branch (`gitRuntime.currentBranch`; a detached `HEAD` is none).
@@ -341,10 +350,10 @@ pub struct PluginScreenRoute {
 pub enum Page {
     #[default]
     Workspace,
-    /// 履歴: the agent history list beside the sidebar (upstream's `/sessions` route).
-    History,
     Schedules,
     PluginScreen(PluginScreenRoute),
+    /// A workspace that is archived. `HistoryControls::archived_view` says which.
+    ArchivedWorkspace,
     Settings,
 }
 
@@ -449,6 +458,10 @@ pub enum WorkspaceTab {
         agent_id: String,
     },
     WorkingDiff,
+    /// What one commit changed.
+    CommitDiff {
+        sha: String,
+    },
     PullRequest,
     File {
         path: String,
@@ -481,10 +494,80 @@ pub enum WorkspaceTab {
         plugin_id: String,
         panel_id: String,
         agent_id: Option<String>,
+        instance: PanelInstance,
+    },
+    /// One more tab of what another one may show already. Plugins ask for these.
+    Another {
+        of: Box<WorkspaceTab>,
+        copy: u32,
     },
 }
 
+/// What tells the key of one of several tabs of a panel from the others.
+pub(crate) fn instance_key(instance: &PanelInstance) -> String {
+    let mut key = String::new();
+    if let Some(identity) = &instance.key {
+        key = format!(":keyed:{identity}");
+    }
+    if instance.copy > 0 {
+        key.push_str(&format!(":copy:{}", instance.copy));
+    }
+    key
+}
+
 impl WorkspaceTab {
+    /// What the tab shows, which several tabs may do.
+    pub(crate) fn content(&self) -> &Self {
+        match self {
+            Self::Another { of, .. } => of,
+            tab => tab,
+        }
+    }
+
+    /// Which of the tabs with the same content it is.
+    pub(crate) fn copy(&self) -> u32 {
+        match self {
+            Self::Another { copy, .. } => *copy,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn with_copy(self, copy: u32) -> Self {
+        match copy {
+            0 => self,
+            copy => Self::Another {
+                of: Box::new(self),
+                copy,
+            },
+        }
+    }
+
+    /// Whether a plugin can open several tabs of it (upstream `oneTabPerInstance: false`).
+    pub(crate) fn has_copies(&self) -> bool {
+        matches!(
+            self.content(),
+            Self::WorkingDiff
+                | Self::CommitDiff { .. }
+                | Self::PullRequest
+                | Self::File { .. }
+                | Self::ProviderSubagent { .. }
+        )
+    }
+
+    /// Whether the tab stands for `wanted`: it is that tab, or has the content it names.
+    pub(crate) fn stands_for(&self, wanted: &Self) -> bool {
+        self == wanted || self.content() == wanted
+    }
+
+    /// The id of a file tab, which [`file_tab::path_of`] has the path of. Each tab edits its file
+    /// on its own.
+    pub(crate) fn file_id(&self) -> Option<String> {
+        match self.content() {
+            Self::File { path } => Some(file_tab::file_id(path, self.copy())),
+            _ => None,
+        }
+    }
+
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
@@ -493,6 +576,7 @@ impl WorkspaceTab {
             Self::Terminal { terminal_id } => format!("tab-terminal-{terminal_id}"),
             Self::ProviderSubagent { parent, id } => format!("tab-subagent-{parent}:{id}"),
             Self::WorkingDiff => "tab-working-diff".into(),
+            Self::CommitDiff { sha } => format!("tab-commit-diff-{sha}"),
             Self::PullRequest => "tab-pull-request".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
@@ -502,10 +586,17 @@ impl WorkspaceTab {
                 plugin_id,
                 panel_id,
                 agent_id,
-            } => match agent_id {
-                Some(agent) => format!("tab-plugin-{plugin_id}:{panel_id}:agent:{agent}"),
-                None => format!("tab-plugin-{plugin_id}-{panel_id}"),
-            },
+                instance,
+            } => {
+                let instance = instance_key(instance);
+                match agent_id {
+                    Some(agent) => {
+                        format!("tab-plugin-{plugin_id}:{panel_id}:agent:{agent}{instance}")
+                    }
+                    None => format!("tab-plugin-{plugin_id}-{panel_id}{instance}"),
+                }
+            }
+            Self::Another { of, copy } => format!("{}:copy:{copy}", of.key()),
         }
     }
 }
@@ -524,6 +615,21 @@ impl WorkspaceTabSlot {
         match self {
             Self::Agent(id) | Self::PendingAgent(id) => Some(id),
             Self::Other(_) => None,
+        }
+    }
+
+    /// What a tab other than an agent's shows.
+    pub(crate) fn content(&self) -> Option<&WorkspaceTab> {
+        match self {
+            Self::Other(tab) => Some(tab.content()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn stands_for(&self, wanted: &Self) -> bool {
+        match (self, wanted) {
+            (Self::Other(tab), Self::Other(wanted)) => tab.stands_for(wanted),
+            _ => self == wanted,
         }
     }
 
@@ -547,6 +653,7 @@ pub enum ActiveTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellMenu {
     WorkspaceProject,
+    WorkspaceHost,
     WorkspaceRef,
     SidebarDisplay,
     /// The header's "…" workspace menu.
@@ -554,6 +661,8 @@ pub enum ShellMenu {
     Scripts,
     /// The tab bar's "+" new-tab menu.
     NewTab,
+    /// The "+" menu of the Explorer's tabs.
+    ExplorerNewTab,
     /// The header's open-in-editor chevron menu.
     Editor,
     /// The header's git actions chevron menu.
@@ -805,7 +914,7 @@ pub enum ServerInfoRole {
     Routed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostProviderView {
     pub id: String,
     pub label: String,
@@ -818,6 +927,9 @@ pub struct HostProviderView {
     pub description: Option<String>,
     /// The account the provider signs in with.
     pub authentication: Option<paseo_protocol::AuthenticationLink>,
+    pub docs_url: Option<String>,
+    /// When the provider last answered, as ISO 8601.
+    pub checked_at: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -856,7 +968,7 @@ pub(crate) enum PeerLookup {
     Resolved(Option<Box<HistoryEntry>>),
 }
 
-/// One row of the 履歴 list: an agent, archived or not.
+/// An agent of the session history, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     /// Placement and archive time for grouping command-center search hits.
@@ -875,7 +987,7 @@ pub struct HistoryEntry {
     pub updated: String,
 }
 
-/// Loading state of the 履歴 list.
+/// Loading state of a list read from the session history.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum HistoryState {
     #[default]
@@ -889,10 +1001,7 @@ pub(crate) type HistoryReply<T> = std::sync::mpsc::Receiver<Result<T, String>>;
 
 #[derive(Default)]
 pub(crate) struct WorkspaceRecovery {
-    pub rows: Vec<paseo_protocol::ArchivedWorkspacePayload>,
-    pub list: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
     pub restoring: Option<(String, HistoryReply<()>)>,
-    pub awaiting_directory: Option<String>,
 }
 
 #[derive(Default)]
@@ -913,6 +1022,9 @@ pub(crate) struct RemotePendingRewind {
     pub(crate) request_id: u64,
     pub(crate) mode: paseo_protocol::AgentRewindMode,
     pub(crate) text: String,
+    pub(crate) attachments: Vec<composer::ComposerAttachment>,
+    /// See `PendingRewind::announced`.
+    pub(crate) announced: bool,
 }
 
 /// An agent conversation opened from a peer link on another host. It is kept apart from the
@@ -992,13 +1104,9 @@ pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
     pub archived_reads: BTreeMap<String, HistoryReply<crate::bridge::ArchivedTimelinePage>>,
     pub recovery: WorkspaceRecovery,
+    pub archived_view: Option<crate::archived_workspace::ArchivedView>,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
-    pub query: TextEdit,
-    pub due: Option<std::time::Instant>,
-    pub request: Option<String>,
-    pub next: Option<String>,
-    pub offset_minutes: i64,
     pub archived_workspace: Option<String>,
     pub archived_request: Option<String>,
     pub archived: HistoryState,
@@ -1038,6 +1146,7 @@ pub struct RowMenu {
 pub struct PluginPanelTarget {
     pub panel_id: String,
     pub agent_id: Option<String>,
+    pub instance: PanelInstance,
 }
 
 impl From<&str> for PluginPanelTarget {
@@ -1045,12 +1154,23 @@ impl From<&str> for PluginPanelTarget {
         Self {
             panel_id: panel_id.into(),
             agent_id: None,
+            instance: Default::default(),
         }
     }
 }
 
 /// (Plugin, target, location) for each mounted panel in the selected workspace.
 pub type OpenPluginPanels = BTreeSet<(String, PluginPanelTarget, String)>;
+
+/// What the tabs of the mounted panels were opened with, by plugin and target.
+pub type PluginPanelTabs = BTreeMap<(String, PluginPanelTarget), PanelTabInput>;
+
+/// What a panel's tab was last opened with, and how often it was.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PanelOpening {
+    pub(crate) params: PanelParams,
+    pub(crate) revision: u64,
+}
 
 /// A plugin workspace panel the "+" menu can open as a tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1060,6 +1180,8 @@ pub struct PluginPanelEntry {
     pub panel_id: String,
     pub agent_id: Option<String>,
     pub title: String,
+    /// The tab that opening it without params gives.
+    pub launch: PanelLaunch,
 }
 
 /// The mock local-plugin counter panel shown outside live mode.
@@ -1116,6 +1238,7 @@ impl From<PermissionRequest> for PendingPermission {
             agent_id: r.agent_id,
             tool_name: r.tool_name,
             summary: r.summary,
+            description: None,
             detail: r.detail,
             kind: PermissionRequestKind::Tool,
             actions: vec![],
@@ -1172,6 +1295,8 @@ pub struct PendingPermission {
     pub agent_id: String,
     pub tool_name: String,
     pub summary: String,
+    /// What the provider says about the request, when neither the summary nor the detail does.
+    pub description: Option<String>,
     pub detail: String,
 }
 
@@ -1246,6 +1371,14 @@ pub(crate) struct PluginTextInputState {
     /// overwriting in-progress typing.
     pub plugin_value: String,
     pub pending_edit: bool,
+    /// Whether the text is the user's rather than the plugin's.
+    pub typed: bool,
+    /// Whether the connection went away since the plugin last drew the field.
+    pub held: bool,
+    /// Whether that plugin runs again without having drawn the field yet.
+    pub waiting: bool,
+    /// What the panel was about when it last drew the field: a workspace, an agent or a tab.
+    pub scope: String,
     /// The latest `onChangeText` handler rendered for this field.
     pub target: Option<PluginInputTarget>,
     /// The event sent to the plugin worker and waiting for a newer rendered tree.
@@ -1672,6 +1805,9 @@ pub struct PluginWorkspacePanelSnapshot {
     pub plugin_id: String,
     pub panel_id: String,
     pub agent_id: Option<String>,
+    pub instance: PanelInstance,
+    /// The tab that a menu opens, for a panel that needs no params.
+    pub launch: Option<PanelLaunch>,
     /// Workspace whose render input produced `tree`/`error`. The UI shows and dispatches only
     /// panels whose workspace matches the current selection.
     pub workspace_id: String,
@@ -1683,9 +1819,16 @@ pub struct PluginWorkspacePanelSnapshot {
     pub min_width: Option<u32>,
     pub tree: Option<NeutralUiTree>,
     pub error: Option<String>,
+    /// Whether the error is that it could not be drawn, which can be tried again.
+    pub render_failed: bool,
 }
 
 impl PluginWorkspacePanelSnapshot {
+    /// Whether this is what the plugin registered for a place, and not one of several tabs.
+    pub(crate) fn registers(&self, location: &str) -> bool {
+        self.location == location && self.agent_id.is_none() && self.instance.is_default()
+    }
+
     pub(crate) fn tab_title(&self) -> String {
         let mark = if self.modified { "● " } else { "" };
         format!("{mark}{}", self.title)
@@ -1760,6 +1903,16 @@ pub struct PluginRuntimeSnapshot {
     pub composer_pills: Vec<ComposerPillContribution>,
     pub composer: crate::plugin_composer::ComposerSnapshot,
     pub file_panels: crate::file_panels::FilePanelsSnapshot,
+}
+
+/// What stands in for a plugin that shows nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginPlaceholder {
+    Loading,
+    Offline,
+    /// The user does not let it run on this device.
+    Blocked,
+    Unavailable,
 }
 
 impl PluginRuntimeSnapshot {
@@ -1893,6 +2046,10 @@ pub enum MockOutgoingAction {
     },
     /// プロジェクトを追加: the live app asks for a folder first.
     AddProjectRequested,
+    /// Opens a window, for a folder when one was given.
+    OpenWindow {
+        folder: Option<String>,
+    },
     OpenProjectWindow {
         project_id: String,
         workspace_id: Option<String>,
@@ -1907,7 +2064,6 @@ pub enum MockOutgoingAction {
         /// The file whose tab is shown and the line it was opened at.
         file: Option<(String, Option<u64>)>,
     },
-    HistoryRequested,
     /// A file path link in a reply, which the live app opens in the preferred editor.
     OpenFileRequested {
         editor_id: Option<String>,
@@ -2268,6 +2424,11 @@ pub(crate) struct TimelinePage {
     requested_start: Option<AgentTimelineCursor>,
     pub load: TimelineLoad,
     pub(crate) history_ready: bool,
+    /// Whether the history was shown before, from the daemon or a saved copy (upstream
+    /// `hasHydratedHistoryBefore`). Reading it again leaves the rows in view.
+    pub(crate) hydrated: bool,
+    /// The agent was just created here, so its first rows need no history.
+    pub(crate) created: bool,
     /// Whether the agent's tab is scrolled up, and what it shows.
     pub away: bool,
     pub viewport: Rc<Cell<Option<TimelineViewport>>>,
@@ -2359,8 +2520,7 @@ impl TimelinePage {
                 return false;
             }
         } else {
-            self.history_ready = true;
-            self.load = TimelineLoad::Idle;
+            self.synced();
             // An 'after' response describes the right edge, not the oldest loaded page.
             if self.start_cursor.is_none() {
                 self.has_older = has_older && start.is_some();
@@ -2370,6 +2530,13 @@ impl TimelinePage {
         // Wait for a measurement of the new layout, even if the old one was underfilled.
         self.forget_viewports();
         true
+    }
+
+    /// The rows are the daemon's current ones.
+    pub(crate) fn synced(&mut self) {
+        self.history_ready = true;
+        self.hydrated = true;
+        self.load = TimelineLoad::Idle;
     }
 
     pub fn status(&self) -> TimelineLoad {
@@ -2436,7 +2603,6 @@ pub(crate) struct PendingHostFile {
 
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
-    pub(crate) forge_search: bool,
     pub(crate) queue_supported: bool,
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) plugin_icons: Rc<crate::plugin_icons::GlyphCache>,
@@ -2451,6 +2617,9 @@ pub struct State {
     pub(crate) closed_child_tabs: BTreeSet<String>,
     /// The workspace, a tab and the tab it was opened from (upstream `parentTabIdByTabId`).
     pub(crate) tab_parents: Vec<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
+    /// By workspace, plugin and target.
+    pub(crate) panel_openings: BTreeMap<(String, String, PluginPanelTarget), PanelOpening>,
+    layout_readers: plugin_layout::LayoutReaders,
     /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
@@ -2520,20 +2689,33 @@ pub struct State {
     pub plugin_actions: BTreeMap<String, PluginActionState>,
     pub plugin_logs: BTreeMap<String, Vec<PluginLogEntry>>,
     pub plugin_log_states: BTreeMap<String, PluginLogRequestState>,
-    pub(crate) explorer_open: bool,
+    /// Whether the Explorer is beside a workspace, for each where that was chosen or saved.
+    pub(crate) explorers_shown: BTreeMap<String, bool>,
+    /// The workspaces whose commits are listed below their changes.
+    pub(crate) commits_shown: BTreeSet<String>,
+    /// Whether the Explorer covers a narrow window, whatever workspace that has.
+    pub(crate) explorer_over: bool,
     explorer_on_workspace_page: bool,
+    explorer_was_narrow: bool,
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
     pub(crate) quit_guard: crate::tab_menu::QuitGuard,
+    /// The first window was closed: it is hidden, and its state lives on.
+    pub(crate) window_closed: bool,
     pub(crate) quit_confirmation: Option<crate::tab_menu::QuitConfirmation>,
     pub(crate) files: file_tab::Files,
     pub(crate) vim: crate::vim::Memory,
     pub(crate) file_discard: Option<file_tab::Discard>,
-    /// The Explorer tab to ask about before it closes with unsaved changes, and its workspace.
-    pub(crate) explorer_discard: Option<(String, (String, PluginPanelTarget))>,
+    /// Takes edits of an annotation that is already gone.
+    pub(crate) idle_annotation: TextEdit,
+    pub(crate) element_copy: Option<crate::browser_element::ElementCopy>,
+    pub(crate) explorer_tab_actions: crate::explorer_tabs::ExplorerTabActions,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
-    pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
-    pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
+    /// The Explorer's tabs of each workspace where they were changed.
+    pub(crate) explorer_strips: BTreeMap<String, crate::explorer_tabs::ExplorerTabs>,
+    pub(crate) closed_tabs: crate::closed_tabs::ClosedTabs,
+    /// The agents that reload, by the request that asked for it.
+    pub(crate) agent_reloads: BTreeMap<String, String>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) timeline_transforms:
         std::cell::RefCell<crate::timeline_transform::TimelineTransforms>,
@@ -2547,6 +2729,10 @@ pub struct State {
     )>,
     /// The connected host has reported its plugins, or failed to.
     pub(crate) plugins_listed: bool,
+    /// Whether the last request for them failed, so none of them was started.
+    pub(crate) plugin_list_failed: bool,
+    /// The screen that was open when the connection of its plugin went away.
+    held_screen: Option<PluginScreenRoute>,
     plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_pills: crate::plugin_composer::PluginPills,
     pub(crate) plugin_controls: crate::plugin_composer::PluginControls,
@@ -2557,6 +2743,9 @@ pub struct State {
     pub(crate) host_plugins: HostPlugins,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
     plugin_back_stack: Vec<Page>,
+    /// The plugins whose snapshot is of the connection that went away: they are shown until the
+    /// next one draws them again.
+    held_plugins: BTreeSet<String>,
     pub(crate) plugin_surfaces: Vec<PluginWorkspacePanelSnapshot>,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
@@ -2590,9 +2779,12 @@ pub struct State {
     pub(crate) badge_hold: crate::shortcuts::BadgeHold,
     pub(crate) sidebar_numbers: bool,
     pub(crate) onboarding: Onboarding,
+    pub(crate) onboarding_setup: onboarding::Setup,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
     pub(crate) bridge_lang: crate::i18n::LangHandle,
+    /// Tells the bridge at the end whether its daemon goes on without the app.
+    pub(crate) keep_daemon: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) appearance_drafts: AppearanceDrafts,
     /// The language Han text is drawn in (`i18n::text_language`); None outside the live app.
     pub(crate) text_language: Option<String>,
@@ -2603,11 +2795,18 @@ pub struct State {
     pub sidebar_open: bool,
     /// Preview only. A cancelled drag leaves the saved preference untouched.
     pub(crate) sidebar_drag_width: Option<f32>,
+    /// The Explorer's width in each workspace where it was changed.
+    pub(crate) explorer_widths: BTreeMap<String, f32>,
+    /// Preview only, as the sidebar's.
+    pub(crate) explorer_drag_width: Option<f32>,
     pub(crate) sidebar_host_search: TextEdit,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
     /// Workspace, pane (when split), source and drop target during a tab drag.
-    pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
+    /// Set while a tab is dragged, to where it would drop now.
+    pub(crate) tab_drag: Option<Option<(u64, crate::explorer_tabs::DropAt)>>,
+    /// From the pointer to the middle of the tab that is dragged.
+    pub(crate) tab_grab: [f32; 2],
     pub(crate) tab_wheel_scrolls:
         std::cell::RefCell<BTreeMap<String, Rc<Cell<crate::view::HorizontalWheelState>>>>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
@@ -2664,6 +2863,12 @@ pub struct State {
     pub usage_reports: Vec<UsageReportView>,
     /// Why the latest usage read failed, when it did.
     pub usage_error: Option<String>,
+    /// Whether the host answered with all of its usage, or that it could not tell.
+    pub(crate) usage_settled: bool,
+    /// How many lines the sidebar's usage had last.
+    pub(crate) usage_lines: u8,
+    /// The scripts in the menu of a compact header.
+    pub(crate) header_scripts_open: bool,
     /// The usage of each agent's account, read while its context window details are open.
     pub(crate) agent_usage: crate::agent_usage::AgentUsageStore,
     pub(crate) branch_switch: Option<BranchSwitch>,
@@ -2695,6 +2900,8 @@ pub struct State {
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
     /// Whether the first connected-host directory request has finished.
     pub(crate) connected_hosts_loaded: bool,
+    /// Whether the manager has told its connected hosts, unlike a request that failed.
+    pub(crate) connected_hosts_known: bool,
     pub managed_host: Option<String>,
     pub(crate) remote_settings: RemoteSettings,
     pub(crate) mcp: McpServers,
@@ -2702,6 +2909,10 @@ pub struct State {
     pub(crate) account: Option<Account>,
     pub(crate) account_views: u64,
     pub(crate) host_management: HostManagement,
+    /// How long each host took to answer when a host picker last opened.
+    pub(crate) host_latency: BTreeMap<String, std::time::Duration>,
+    /// Where the window last connected to, which stays while the connection is down.
+    pub(crate) last_endpoint: Option<String>,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
@@ -2719,13 +2930,12 @@ pub struct State {
     pub(crate) editor_detection: Option<Receiver<Vec<EditorTarget>>>,
     pub(crate) loaded_editor_icons: usize,
     pub(crate) update: crate::updates::flow::AppUpdate,
+    pub(crate) worktree_callout: crate::worktree_callout::WorktreeCallout,
     pub(crate) xcode_root: Option<String>,
     pub(crate) xcode_probe: Option<Receiver<bool>>,
     pub(crate) xcode_available: bool,
     /// The editor the open-in-editor primary half opens.
     pub preferred_editor: Option<String>,
-    /// The 履歴 page's list.
-    pub history: HistoryState,
     pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), PeerLookup>>,
     pub(crate) avatars: std::cell::RefCell<crate::accounts::Avatars>,
     /// The accounts of the displayed host and of the host of the remote agent, by host.
@@ -2756,7 +2966,10 @@ pub struct State {
     /// The refreshes asked for while a remote read was in flight, by `(server_id, agent_id)`,
     /// each run once when it ends (#528).
     remote_agent_refreshes: BTreeSet<(String, String)>,
+    /// The host's archived workspaces, latest first. The sidebar previews them and 検索 lists
+    /// them before its own request is answered.
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub(crate) archived_agents: crate::command_center::archived::AgentHead,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
         Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
@@ -2798,6 +3011,9 @@ pub struct State {
     /// A new window's one-shot target, resolved against its own directory.
     pub(crate) initial_project: Option<ProjectWindowTarget>,
     pub(crate) pending_agent_link: Option<crate::internal_link::AgentLink>,
+    /// The folder the window was opened for, until its project is there.
+    pub(crate) launch: Option<crate::open_project::Launch>,
+    pub(crate) cli_install: crate::cli_install::CliInstall,
     pub(crate) opened_plugin_notification: Option<crate::plugin_notifications::OpenedNotification>,
     pub(crate) directory_loaded: bool,
     /// Set until the host has listed its own workspaces.
@@ -2812,33 +3028,6 @@ pub struct State {
     pub compose: ComposerStore,
     pub(crate) dialogs: crate::file_dialog::Dialogs,
     next_timeline_seq: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Onboarding {
-    Pending,
-    Hidden,
-    Appearance,
-    Providers,
-    Projects,
-}
-
-impl State {
-    pub(crate) fn onboarding_decision(&self) -> Onboarding {
-        if self.onboarding != Onboarding::Pending
-            || !self.live_mode
-            || !self.is_connected()
-            || !self.projects_loaded
-        {
-            return self.onboarding;
-        }
-        if self.projects.is_empty() && self.prefs.get(crate::preferences::ONBOARDING_KEY).is_none()
-        {
-            Onboarding::Appearance
-        } else {
-            Onboarding::Hidden
-        }
-    }
 }
 
 impl Default for State {
@@ -3081,19 +3270,26 @@ impl Default for State {
             plugin_logs: BTreeMap::new(),
             plugin_log_states: BTreeMap::new(),
             plugin_icons: Default::default(),
-            explorer_open: false,
+            explorers_shown: BTreeMap::new(),
+            commits_shown: BTreeSet::new(),
+            explorer_over: false,
             explorer_on_workspace_page: true,
+            explorer_was_narrow: false,
             explorers: Default::default(),
             explorer_generation: 0,
             quit_guard: Default::default(),
+            window_closed: false,
             quit_confirmation: None,
             files: Default::default(),
             vim: Default::default(),
             file_discard: None,
-            explorer_discard: None,
+            idle_annotation: TextEdit::default(),
+            element_copy: None,
+            explorer_tab_actions: Default::default(),
             file_events: None,
-            explorer_agent_tabs: BTreeMap::new(),
-            explorer_panels: BTreeMap::new(),
+            explorer_strips: BTreeMap::new(),
+            closed_tabs: Default::default(),
+            agent_reloads: BTreeMap::new(),
             plugin_rows: Default::default(),
             timeline_transforms: Default::default(),
             plugin_navigation: std::cell::RefCell::new((
@@ -3103,6 +3299,8 @@ impl Default for State {
                 SidebarViewMount::default(),
             )),
             plugins_listed: false,
+            plugin_list_failed: false,
+            held_screen: None,
             plugin_compact: Default::default(),
             plugin_pills: Default::default(),
             plugin_controls: Default::default(),
@@ -3112,6 +3310,7 @@ impl Default for State {
             host_plugins: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
             plugin_back_stack: Vec::new(),
+            held_plugins: BTreeSet::new(),
             plugin_surfaces: Vec::new(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
@@ -3140,20 +3339,25 @@ impl Default for State {
             badge_hold: Default::default(),
             sidebar_numbers: false,
             onboarding: Onboarding::Pending,
+            onboarding_setup: onboarding::Setup::default(),
             projects_loaded: false,
             settings: AppSettings::default(),
             bridge_lang: Default::default(),
+            keep_daemon: Default::default(),
             appearance_drafts: AppearanceDrafts::from(&AppSettings::default()),
             text_language: None,
             applied_fonts: None,
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             sidebar_drag_width: None,
+            explorer_widths: BTreeMap::new(),
+            explorer_drag_width: None,
             sidebar_host_search: TextEdit::new(""),
             open_menu: None,
             switcher: None,
             layout: Default::default(),
             tab_drag: None,
+            tab_grab: [0.; 2],
             tab_wheel_scrolls: Default::default(),
             browsers: BTreeMap::new(),
             terminals: Default::default(),
@@ -3195,6 +3399,8 @@ impl Default for State {
             row_menu: None,
             closed_child_tabs: BTreeSet::new(),
             tab_parents: Vec::new(),
+            panel_openings: BTreeMap::new(),
+            layout_readers: Default::default(),
             pending_archives: BTreeMap::new(),
             archived_until_removed: BTreeSet::new(),
             tab_actions: Default::default(),
@@ -3207,6 +3413,10 @@ impl Default for State {
             open_created_workspace: None,
             usage_reports: mock_usage_reports(),
             usage_error: None,
+            // The usage above is all there is until a host has its own.
+            usage_settled: true,
+            usage_lines: 1,
+            header_scripts_open: false,
             agent_usage: Default::default(),
             branch_switch: None,
             base_search: Default::default(),
@@ -3234,12 +3444,15 @@ impl Default for State {
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
             connected_hosts_loaded: false,
+            connected_hosts_known: false,
             managed_host: None,
             remote_settings: RemoteSettings::default(),
             mcp: McpServers::default(),
             account: None,
             account_views: 0,
             host_management: HostManagement::default(),
+            host_latency: BTreeMap::new(),
+            last_endpoint: None,
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
@@ -3253,11 +3466,11 @@ impl Default for State {
             editor_detection: None,
             loaded_editor_icons: 0,
             update: Default::default(),
+            worktree_callout: Default::default(),
             xcode_root: None,
             xcode_probe: None,
             xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
-            history: HistoryState::NotLoaded,
             peer_senders: Default::default(),
             avatars: Default::default(),
             accounts: BTreeMap::new(),
@@ -3278,6 +3491,7 @@ impl Default for State {
             next_remote_request: 0,
             remote_agent_refreshes: BTreeSet::new(),
             sidebar_archived: Vec::new(),
+            archived_agents: Default::default(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
             command_center: None,
@@ -3306,6 +3520,8 @@ impl Default for State {
             live_mode: false,
             initial_project: None,
             pending_agent_link: None,
+            launch: None,
+            cli_install: Default::default(),
             opened_plugin_notification: None,
             directory_loaded: false,
             saved_directory: None,
@@ -3314,7 +3530,6 @@ impl Default for State {
             plugin_hover_points: BTreeMap::new(),
             plugin_pointer: None,
             chats: Default::default(),
-            forge_search: false,
             queue_supported: false,
             queues: Default::default(),
             bridge_commands: None,
@@ -3360,12 +3575,14 @@ impl State {
     /// Clears deterministic mock session data before the first live daemon projection arrives.
     pub(crate) fn enter_live_mode(&mut self) {
         self.live_mode = true;
-        self.explorer_open = false;
+        self.explorers_shown.clear();
+        self.commits_shown.clear();
+        self.explorer_over = false;
         self.explorers.clear();
         self.files.clear();
         self.publish_unsaved();
-        self.explorer_agent_tabs.clear();
-        self.explorer_panels.clear();
+        self.explorer_strips.clear();
+        self.explorer_widths.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
         };
@@ -3417,10 +3634,10 @@ impl State {
         self.open_created_workspace = None;
         self.usage_reports.clear();
         self.usage_error = None;
+        self.usage_settled = false;
         self.agent_usage.clear();
         self.git_actions.clear();
         self.branch_switch = None;
-        self.history = HistoryState::NotLoaded;
         self.timeline_pages.clear();
         self.find = Default::default();
         self.history_controls = Default::default();
@@ -3434,8 +3651,9 @@ impl State {
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
         let message = tr(self.settings.lang(), "ホストとの接続が切れました").to_owned();
         // A disconnect keeps a queued remote refresh so it can run once the host is back (#547).
-        self.fail_remote_agent_read(message.clone(), true);
-        self.fail_remote_message_send(message);
+        self.fail_remote_agent_read(message, true);
+        let unconfirmed = tr(self.settings.lang(), crate::composer::SEND_UNCONFIRMED);
+        self.fail_remote_message_send(unconfirmed.to_owned());
         self.remote_permission_responses.clear();
         self.remote_agent_disconnected();
         self.branch_switch = None;
@@ -3466,8 +3684,6 @@ impl State {
                 ),
             });
         }
-        self.history_controls.request = None;
-        self.history_controls.due = None;
         self.history_controls.recovery = Default::default();
         self.sidebar_archived.clear();
         self.sidebar_archive_request = None;
@@ -3478,13 +3694,6 @@ impl State {
                 title: tr(self.settings.lang(), "エージェントを開けませんでした").into(),
                 message: reason.to_owned(),
             });
-        }
-        if matches!(self.history, HistoryState::Loading) {
-            self.history = HistoryState::Failed(trf(
-                self.settings.lang(),
-                "デーモンとの接続が切れました: {0}",
-                &[reason],
-            ));
         }
         if let Some((workspace_id, _)) = &self.base_pending {
             let workspace_id = workspace_id.clone();
@@ -3539,7 +3748,7 @@ impl State {
         };
         let split = self
             .selected_workspace_layout()
-            .filter(|layout| matches!(layout.root, SplitNode::Group { .. }));
+            .filter(|layout| layout.is_split());
         let mut visible = self.chats.agents();
         if split.is_some() || !visible.is_empty() {
             let focused = match (self.chat_composer_key(), split) {
@@ -3676,7 +3885,139 @@ impl State {
         self.sync_settings_screen();
     }
 
+    /// The connection went away for a time: what the plugins drew, and what was typed into it,
+    /// stays until they draw again.
+    pub(crate) fn hold_plugin_snapshots(&mut self) {
+        self.plugin_compact.set(false);
+        self.close_plugin_pill();
+        self.plugin_pills.reset();
+        self.host_plugins.disconnected();
+        self.reset_file_panels();
+        self.plugins_listed = false;
+        self.plugin_select_open = None;
+        self.hold_plugins(|_| true);
+    }
+
+    /// Whether the plugin shows what it drew over an earlier connection.
+    pub(crate) fn is_plugin_held(&self, plugin_id: &str) -> bool {
+        self.held_plugins.contains(plugin_id)
+    }
+
+    /// Whether what is held of the plugin was drawn for this screen.
+    pub(crate) fn holds_screen(&self, route: &PluginScreenRoute) -> bool {
+        !self.held_plugins.contains(&route.plugin_id) || self.held_screen.as_ref() == Some(route)
+    }
+
+    /// Keeps what the plugins that `lost` names, by their ids in the window, have drawn. What
+    /// they would have to run goes.
+    fn hold_plugins(&mut self, lost: impl Fn(&str) -> bool) {
+        // Several failed attempts to connect in a row change nothing about it.
+        let held_before = match &self.page {
+            Page::PluginScreen(route) => self.held_plugins.contains(&route.plugin_id),
+            _ => false,
+        };
+        for plugin in &mut self.plugin_runtime_snapshots {
+            if lost(&plugin.plugin_id) {
+                plugin.composer.slash_commands.clear();
+                plugin.command_center_items.clear();
+                plugin.shortcuts = Default::default();
+                self.held_plugins.insert(plugin.plugin_id.clone());
+            }
+        }
+        match &self.page {
+            _ if held_before => {}
+            Page::PluginScreen(route) if lost(&route.plugin_id) => {
+                self.held_screen = Some(route.clone());
+            }
+            _ => {
+                self.held_screen.take_if(|route| lost(&route.plugin_id));
+            }
+        }
+        for (key, input) in &mut self.plugin_text_inputs {
+            if lost(key.split('\0').next().unwrap_or_default()) {
+                input.target = None;
+                input.in_flight = None;
+                input.held = true;
+            }
+        }
+    }
+
+    /// Whether the plugin will draw again once it is up, as far as the lists tell.
+    fn plugin_expected(&self, id: &str) -> bool {
+        if !self.plugin_allowed(id) {
+            return false;
+        }
+        match split_host_plugin(id) {
+            (plugin, Some(server)) => {
+                !self.host_is_removed(server)
+                    && self.host_plugins.runs(server, plugin) != Some(false)
+            }
+            (plugin, None) => {
+                !self.plugins_listed
+                    || !self.plugin_list_failed
+                        && self.plugins.iter().any(|listed| {
+                            listed.id == plugin
+                                && listed.enabled
+                                && listed.status == PluginStatus::Running
+                        })
+            }
+        }
+    }
+
+    /// Lets go of the held plugins that will not draw again.
+    pub(crate) fn drop_gone_plugins(&mut self) {
+        let gone: Vec<String> = self
+            .held_plugins
+            .iter()
+            .filter(|id| !self.plugin_expected(id))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.held_plugins.remove(&id);
+            self.plugin_surfaces.retain(|panel| panel.plugin_id != id);
+            self.plugin_runtime_snapshots
+                .retain(|plugin| plugin.plugin_id != id);
+        }
+    }
+
+    /// Why a plugin shows nothing (upstream `resolvePluginSurfacePlaceholder`).
+    pub(crate) fn plugin_placeholder(&self, plugin_id: &str) -> PluginPlaceholder {
+        if self.plugin_approval(plugin_id) == Some(false) {
+            return PluginPlaceholder::Blocked;
+        }
+        if self.live_mode {
+            match self.connection {
+                ConnectionStatus::Disconnected { .. } => return PluginPlaceholder::Offline,
+                ConnectionStatus::Connecting { .. } => return PluginPlaceholder::Loading,
+                ConnectionStatus::Connected { .. } => {}
+            }
+            let (_, server) = split_host_plugin(plugin_id);
+            if server.is_some_and(|id| self.host_is_away(id) || self.host_is_removed(id)) {
+                return PluginPlaceholder::Offline;
+            }
+            // Until then nobody is asked about the plugin either.
+            if !server.map_or(self.plugins_listed, |server| {
+                self.host_plugins.listed(server)
+            }) {
+                return PluginPlaceholder::Loading;
+            }
+        }
+        let settled = |plugin: &PluginRuntimeSnapshot| {
+            plugin.plugin_id == plugin_id
+                && !self.is_plugin_held(plugin_id)
+                && (plugin.started() || plugin.error.is_some())
+        };
+        if self.live_mode
+            && self.plugin_expected(plugin_id)
+            && !self.plugin_runtime_snapshots.iter().any(settled)
+        {
+            return PluginPlaceholder::Loading;
+        }
+        PluginPlaceholder::Unavailable
+    }
+
     pub(crate) fn clear_plugin_snapshots(&mut self) {
+        self.held_plugins.clear();
         self.plugin_compact.set(false);
         self.close_plugin_pill();
         self.plugin_pills.reset();
@@ -3770,9 +4111,11 @@ impl State {
             return;
         };
         let mut open_panels = BTreeSet::new();
+        let mut panel_tabs = BTreeMap::new();
         let mut workspace_id = String::new();
         let mut workspace_name = String::new();
-        if let Some(workspace) = self.selected_workspace() {
+        // A closed window has no panels.
+        if let Some(workspace) = self.selected_workspace().filter(|_| !self.window_closed) {
             workspace_id.clone_from(&workspace.id);
             workspace_name.clone_from(&workspace.name);
             for slot in self
@@ -3785,30 +4128,46 @@ impl State {
                     plugin_id,
                     panel_id,
                     agent_id,
+                    instance,
                 }) = slot
                 {
                     let target = PluginPanelTarget {
                         panel_id: panel_id.clone(),
                         agent_id: agent_id.clone(),
+                        instance: instance.clone(),
                     };
+                    let tab = self.panel_tab_input(plugin_id, &target);
+                    panel_tabs.insert((plugin_id.clone(), target.clone()), tab);
                     open_panels.insert((plugin_id.clone(), target, "workspace".into()));
                 }
             }
-            if self.page == Page::Workspace && self.explorer_open {
-                for (plugin, target) in self.open_explorer_agent_tabs() {
-                    open_panels.insert((plugin.clone(), target.clone(), "explorer".into()));
-                }
-                if let crate::explorer::ExplorerTab::Plugin {
-                    plugin_id,
-                    panel_id,
-                    agent_id: None,
-                } = self.explorer_tab()
-                {
-                    open_panels.insert((plugin_id, panel_id.as_str().into(), "explorer".into()));
+            if self.page == Page::Workspace && self.explorer_open() {
+                let shown = self.explorer_tab();
+                for tab in self.explorer_tabs() {
+                    let mounted = tab == shown;
+                    if let crate::explorer::ExplorerTab::Plugin {
+                        plugin_id,
+                        panel_id,
+                        agent_id,
+                        instance,
+                    } = tab
+                        && (mounted || agent_id.is_some() || !instance.is_default())
+                    {
+                        let target = PluginPanelTarget {
+                            panel_id,
+                            agent_id,
+                            instance,
+                        };
+                        let tab = self.panel_tab_input(&plugin_id, &target);
+                        panel_tabs.insert((plugin_id.clone(), target.clone()), tab);
+                        open_panels.insert((plugin_id, target, "explorer".into()));
+                    }
                 }
             }
         }
-        if let Some((plugin, screen)) = &self.mounted_settings_screen {
+        if let Some((plugin, screen)) = &self.mounted_settings_screen
+            && !self.window_closed
+        {
             open_panels.insert((plugin.clone(), screen.as_str().into(), "settings".into()));
         }
         let _ = commands.send(BridgeCommand::PluginWorkspaceInput {
@@ -3817,7 +4176,46 @@ impl State {
             workspace_id,
             workspace_name,
             open_panels,
+            panel_tabs,
         });
+    }
+
+    fn panel_tab_input(&self, plugin_id: &str, target: &PluginPanelTarget) -> PanelTabInput {
+        let tab = WorkspaceTab::PluginPanel {
+            plugin_id: plugin_id.to_owned(),
+            panel_id: target.panel_id.clone(),
+            agent_id: target.agent_id.clone(),
+            instance: target.instance.clone(),
+        };
+        let key = (
+            self.selected_workspace.clone(),
+            plugin_id.to_owned(),
+            target.clone(),
+        );
+        let opening = self.panel_openings.get(&key).cloned().unwrap_or_default();
+        PanelTabInput {
+            id: plugin_layout::tab_id(&crate::explorer::ExplorerTab::of(&WorkspaceTabSlot::Other(
+                tab,
+            ))),
+            instance: target.instance.clone(),
+            params: opening.params,
+            revision: opening.revision,
+        }
+    }
+
+    /// A panel's tab of a workspace opens, or shows again with other params.
+    pub(crate) fn note_panel_opening(
+        &mut self,
+        workspace: &str,
+        plugin_id: &str,
+        target: PluginPanelTarget,
+        params: PanelParams,
+    ) {
+        let key = (workspace.to_owned(), plugin_id.to_owned(), target);
+        let opening = self.panel_openings.entry(key).or_default();
+        opening.params = params;
+        opening.revision += 1;
+        self.layout.dirty = true;
     }
 
     /// Queues one nonblocking log read for a live plugin. The request is UI state only until the
@@ -4012,11 +4410,20 @@ impl State {
     }
 
     pub(crate) fn sync_explorer_page(&mut self) {
+        let narrow = self.narrow_window.get() == Some(true);
+        if self.explorer_was_narrow != narrow {
+            self.explorer_was_narrow = narrow;
+            if !self.explorer_open() {
+                self.leave_explorer();
+            }
+            self.ensure_explorer_root();
+            self.notify_plugin_workspace();
+        }
         let workspace = self.page == Page::Workspace;
         if self.explorer_on_workspace_page != workspace {
             self.explorer_on_workspace_page = workspace;
             self.sync_changes();
-            if self.explorer_open {
+            if self.explorer_open() {
                 self.notify_plugin_workspace();
             }
         }
@@ -4031,6 +4438,11 @@ impl State {
         let of_hosts: BTreeMap<_, _> = self
             .host_plugins
             .hosts()
+            .chain(
+                self.held_plugins
+                    .iter()
+                    .filter_map(|id| split_host_plugin(id).1),
+            )
             .map(|id| (id.to_owned(), self.prefs.approved_plugin_ids(id)))
             .collect();
         let allowed = |id: &String| {
@@ -4051,14 +4463,21 @@ impl State {
         self.plugin_runtime_snapshots = snapshots;
         self.publish_unsaved();
         self.sync_settings_screen();
-        for tabs in self.explorer_agent_tabs.values_mut() {
-            tabs.retain(|(id, _)| allowed(id));
+        let shown = self.explorer_tab();
+        for strip in self.explorer_strips.values_mut() {
+            strip.tabs.retain(|tab| {
+                !matches!(tab, crate::explorer::ExplorerTab::Plugin { plugin_id, .. } if !allowed(plugin_id))
+            });
         }
-        let had_plugin = self.explorer_panels.contains_key(&self.selected_workspace);
-        self.explorer_panels.retain(|_, (id, _)| allowed(id));
-        if had_plugin && !self.explorer_panels.contains_key(&self.selected_workspace) {
+        if shown != self.explorer_tab() {
             self.ensure_explorer_root();
         }
+        // The tab of one that is blocked says so, and offers to allow it.
+        let blocked = |id: &String| {
+            let (plugin, host) = split_host_plugin(id);
+            let host = host.unwrap_or(&server_id);
+            self.prefs.plugin_approval(host, plugin) == Some(false)
+        };
         let mut changed = false;
         let mut removed_panes = Vec::new();
         for (workspace, layout) in self.workspace_tabs.iter_mut() {
@@ -4067,7 +4486,7 @@ impl State {
                 pane.slots.retain(|tab| {
                     !matches!(tab,
                         WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {plugin_id, ..})
-                        if !allowed(plugin_id)
+                        if !allowed(plugin_id) && !blocked(plugin_id)
                     )
                 });
                 changed |= previous != pane.slots.len();
@@ -4097,7 +4516,8 @@ impl State {
     }
 
     fn update_plugin_approval(&mut self, plugin_id: &str, decision: Option<bool>) {
-        let Some(server_id) = host_id(self).map(str::to_owned) else {
+        let (plugin_id, server_id) = split_host_plugin(plugin_id);
+        let Some(server_id) = server_id.or_else(|| host_id(self)).map(str::to_owned) else {
             return;
         };
         self.prefs
@@ -4246,6 +4666,7 @@ impl State {
         }
         self.plugins = plugins;
         self.plugins_listed = true;
+        self.plugin_list_failed = false;
         // The page of another host's plugin does not depend on this list.
         let remote_page = self.managed_host.is_some() && self.plugin_page;
         let selection_valid = remote_page
@@ -4283,6 +4704,7 @@ impl State {
                 self.plugin_approval_completed = 0;
             }
         }
+        self.drop_gone_plugins();
         crate::plugin_themes::reconcile(self, true);
         self.reconcile_plugin_approvals();
         if self
@@ -4450,12 +4872,30 @@ impl State {
             if host_id(self).is_some() {
                 snapshots.retain(|plugin| self.plugin_snapshot_visible(plugin));
             }
+            let of_host = |id: &str| split_host_plugin(id).1 == host;
+            let returned: Vec<String> = self
+                .held_plugins
+                .iter()
+                .filter(|id| of_host(id))
+                .filter(
+                    |id| match snapshots.iter().find(|plugin| &plugin.plugin_id == *id) {
+                        Some(plugin) => plugin.started() || plugin.error.is_some(),
+                        None => !self.plugin_expected(id),
+                    },
+                )
+                .cloned()
+                .collect();
+            for id in &returned {
+                self.held_plugins.remove(id);
+            }
+            snapshots.retain(|plugin| !self.held_plugins.contains(&plugin.plugin_id));
             let previous = self.explorer_tab();
             if host.is_none() {
                 self.plugin_runtime_details
                     .retain(|id, _| snapshots.iter().any(|plugin| &plugin.plugin_id == id));
             }
-            let others = |id: &str| split_host_plugin(id).1 != host;
+            let held = &self.held_plugins;
+            let others = |id: &str| split_host_plugin(id).1 != host || held.contains(id);
             // Settings lists all non-settings panels. Keep navigation surfaces separate.
             self.plugin_surfaces
                 .retain(|panel| others(&panel.plugin_id));
@@ -4484,12 +4924,17 @@ impl State {
             crate::plugin_view::sync_plugin_text_inputs(
                 &self.plugin_runtime_snapshots,
                 &self.plugin_surfaces,
+                &self.held_plugins,
+                match &self.page {
+                    Page::PluginScreen(route) => Some(route),
+                    _ => None,
+                },
                 &mut self.plugin_text_inputs,
             );
             self.flush_pending_plugin_text_inputs();
             self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
-            if self.explorer_open && previous != self.explorer_tab() {
+            if self.explorer_open() && previous != self.explorer_tab() {
                 self.ensure_explorer_root();
                 self.notify_plugin_workspace();
             }
@@ -4583,16 +5028,17 @@ impl State {
     }
 
     pub(crate) fn finish_tab_archive(&mut self, id: &str, error: Option<String>) {
+        crate::closed_tabs::archive_finished(self, id, error.is_some());
         let Some((ws, pane_id, index)) = self.pending_archives.remove(id) else {
             return;
         };
         if let Some(message) = error {
             crate::sidebar_archive::toast(self, message);
             if let Some(layout) = self.workspace_tabs.get_mut(&ws) {
-                let dest = if layout.root.pane(pane_id).is_some() {
+                let dest = if layout.pane(pane_id).is_some() {
                     pane_id
                 } else {
-                    layout.focused_pane_id
+                    layout.main_pane_id()
                 };
                 let focused = dest == layout.focused_pane_id;
                 let pane = layout.pane_mut(dest).unwrap();
@@ -4620,6 +5066,10 @@ impl State {
     }
 
     pub(crate) fn fail_tab_archives(&mut self, reason: &str) {
+        self.closed_tabs.disconnected();
+        if !std::mem::take(&mut self.agent_reloads).is_empty() {
+            crate::sidebar_archive::toast(self, reason);
+        }
         let mut pending: Vec<_> = self
             .pending_archives
             .iter()
@@ -4642,6 +5092,11 @@ impl State {
                 .flat_map(|ws| &ws.agents)
                 .any(|a| a.id == *id)
         });
+        let connected = self.is_connected();
+        self.closed_tabs.listed(connected, |id| {
+            let mut agents = workspaces.iter().flat_map(|ws| &ws.agents);
+            agents.any(|agent| agent.id == id)
+        });
         // Move paging state only along with the rows it describes.
         let mut previous_pages = std::mem::take(&mut self.timeline_pages);
         for workspace in &mut workspaces {
@@ -4655,6 +5110,12 @@ impl State {
             else {
                 continue;
             };
+            // An agent that was just brought back is listed only later.
+            for agent in self.closed_tabs.reviving(&workspace.id) {
+                if !workspace.agents.iter().any(|a| a.id == agent.id) {
+                    workspace.agents.push(agent.clone());
+                }
+            }
             // The subscription can observe removal before the RPC reply.
             if !self.pending_archives.is_empty() {
                 for agent in &existing_workspace.agents {
@@ -4713,8 +5174,10 @@ impl State {
             file.close(self.bridge_commands.as_ref());
             false
         });
-        self.explorer_agent_tabs.retain(|id, _| retained(id));
-        self.explorer_panels.retain(|id, _| retained(id));
+        self.explorer_strips.retain(|id, _| retained(id));
+        self.explorer_widths.retain(|id, _| retained(id));
+        self.explorers_shown.retain(|id, _| retained(id));
+        self.commits_shown.retain(|id| retained(id));
         self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -4724,6 +5187,7 @@ impl State {
         });
         self.workspaces = workspaces;
         self.directory_loaded = true;
+        crate::closed_tabs::resume(self);
         let saved = self.saved_directory.take();
         if self.projects_loaded {
             self.sync_sidebar_order();
@@ -5057,21 +5521,19 @@ impl State {
             composer::provider_switch::delivered(self, &sent.key, sent.queued);
         }
         if sent.queued {
-            // A queued send already cleared the composer; newer input stays. Its sent
-            // attachments are gone from the composer too, so drop their thumbnails (#585).
-            for attachment in &sent.queued_attachments {
-                self.compose.thumbnails.remove(&attachment.id);
-            }
+            // A queued send already cleared the composer; newer input stays.
+            self.compose
+                .record_attachments(sent.message_id, sent.queued_attachments);
         } else {
-            if let Some(attachments) = self.compose.attachments.get_mut(&sent.key) {
-                attachments.retain(|item| !sent.attachments.contains(&item.id));
-                if attachments.is_empty() {
-                    self.compose.attachments.remove(&sent.key);
-                }
+            let held = self.compose.attachments.remove(&sent.key);
+            let (delivered, newer): (Vec<_>, Vec<_>) = held
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|item| sent.attachments.contains(&item.id));
+            if !newer.is_empty() {
+                self.compose.attachments.insert(sent.key.clone(), newer);
             }
-            for id in &sent.attachments {
-                self.compose.thumbnails.remove(id);
-            }
+            self.compose.record_attachments(sent.message_id, delivered);
             // An edit made while the send was in flight is newer than the reply.
             if self.composer_text(&sent.key) == sent.raw_text {
                 self.parked_composers.remove(&sent.key);
@@ -5646,9 +6108,9 @@ impl State {
         let mut tabs = BTreeSet::new();
         if in_workspace
             && let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
-            && matches!(layout.root, SplitNode::Group { .. })
+            && layout.is_split()
         {
-            for (pane, focused) in layout.panes() {
+            for (pane, focused) in self.viewed_panes() {
                 if !focused && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected {
                     tabs.insert(id.clone());
                 }
@@ -5735,6 +6197,17 @@ impl State {
             page.fail_older();
         }
         true
+    }
+
+    /// Reads what the host added to the conversation of an agent that it loaded again.
+    pub(crate) fn reread_timeline(&self, agent_id: &str) {
+        let shown = self.visible_agent_ids().any(|id| id == agent_id)
+            || self.chats.agents().contains(agent_id);
+        if shown && let Some(commands) = &self.bridge_commands {
+            let _ = commands.send(BridgeCommand::RetryTimeline {
+                agent_id: agent_id.to_owned(),
+            });
+        }
     }
 
     #[cfg(test)]
@@ -5907,6 +6380,8 @@ impl State {
         let TimelinePage {
             mut outline,
             mut retirements,
+            hydrated,
+            created,
             ..
         } = self.timeline_pages.remove(agent_id).unwrap_or_default();
         retirements.retain(|(epoch, _), _| Some(epoch.as_str()) == keep_epoch);
@@ -5916,6 +6391,8 @@ impl State {
             TimelinePage {
                 outline,
                 retirements,
+                hydrated,
+                created,
                 load: TimelineLoad::Loading,
                 ..Default::default()
             },
@@ -6057,7 +6534,6 @@ impl State {
             .map(|ws| &ws.id)
             .collect::<BTreeSet<_>>();
         self.layout.dirty = true;
-        self.layout.visits.retain(|id| workspace_ids.contains(id));
         let form = self.standalone_form();
         self.workspace_tabs
             .retain(|id, _| workspace_ids.contains(id) || (form && id.is_empty()));
@@ -6125,7 +6601,7 @@ impl State {
                 .any(|key| key.workspace_id == workspace.id)
             {
                 let dest = if workspace.id == self.selected_workspace {
-                    layout.focused_pane_id
+                    layout.main_pane_id()
                 } else {
                     layout.panes().next().unwrap().0.id
                 };
@@ -6212,6 +6688,7 @@ impl State {
                     agent_id: None,
                     title: MOCK_COUNTER_PANEL_TITLE.to_owned(),
                     icon: None,
+                    launch: PanelLaunch::default(),
                 })
                 .collect();
         }
@@ -6219,20 +6696,22 @@ impl State {
             .iter()
             .flat_map(|plugin| plugin.panels.iter())
             .filter(|panel| {
-                panel.workspace_id == self.selected_workspace
-                    && panel.location == "workspace"
-                    && panel.agent_id.is_none()
+                panel.workspace_id == self.selected_workspace && panel.registers("workspace")
             })
-            .map(|panel| PluginPanelEntry {
-                plugin_id: panel.plugin_id.clone(),
-                panel_id: panel.panel_id.clone(),
-                agent_id: panel.agent_id.clone(),
-                title: panel.title.clone(),
-                icon: panel.icon.clone(),
+            .filter_map(|panel| {
+                Some(PluginPanelEntry {
+                    plugin_id: panel.plugin_id.clone(),
+                    panel_id: panel.panel_id.clone(),
+                    agent_id: panel.agent_id.clone(),
+                    title: panel.title.clone(),
+                    icon: panel.icon.clone(),
+                    launch: panel.launch.clone()?,
+                })
             })
             .collect()
     }
 
+    /// The panels that the Explorer's menu opens.
     pub(crate) fn explorer_plugin_panels(
         &self,
     ) -> impl Iterator<Item = &PluginWorkspacePanelSnapshot> {
@@ -6241,8 +6720,27 @@ impl State {
             .flat_map(|plugin| &plugin.panels)
             .filter(|panel| {
                 panel.workspace_id == self.selected_workspace
-                    && panel.location == "explorer"
-                    && panel.agent_id.is_none()
+                    && panel.registers("explorer")
+                    && panel.launch.is_some()
+            })
+    }
+
+    /// What a plugin registered for one of the panels that is not an agent's. It is there while
+    /// the plugin runs, also when no tab shows the panel.
+    pub(crate) fn registered_panel(
+        &self,
+        plugin_id: &str,
+        panel_id: &str,
+    ) -> Option<&PluginWorkspacePanelSnapshot> {
+        self.plugin_runtime_snapshots
+            .iter()
+            .filter(|plugin| plugin.plugin_id == plugin_id)
+            .flat_map(|plugin| plugin.panels.iter())
+            .find(|panel| {
+                panel.panel_id == panel_id
+                    && ["workspace", "explorer"]
+                        .iter()
+                        .any(|at| panel.registers(at))
             })
     }
 
@@ -6251,6 +6749,7 @@ impl State {
         plugin_id: &str,
         panel_id: &str,
         agent_id: Option<&str>,
+        instance: &PanelInstance,
         location: &str,
     ) -> Option<&PluginWorkspacePanelSnapshot> {
         self.plugin_runtime_snapshots
@@ -6262,6 +6761,7 @@ impl State {
                     && panel.panel_id == panel_id
                     && panel.location == location
                     && panel.agent_id.as_deref() == agent_id
+                    && panel.instance == *instance
             })
     }
 
@@ -6290,12 +6790,19 @@ impl State {
             plugin_id,
             panel_id,
             agent_id,
+            instance,
         } = tab
         else {
             return None;
         };
-        self.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "workspace")
-            .filter(|panel| panel.modified)
+        self.plugin_panel(
+            plugin_id,
+            panel_id,
+            agent_id.as_deref(),
+            instance,
+            "workspace",
+        )
+        .filter(|panel| panel.modified)
     }
 
     pub(crate) fn plugin_agent_available(&self, agent_id: &str) -> bool {
@@ -6309,6 +6816,7 @@ impl State {
         plugin_id: &str,
         panel_id: &str,
         agent_id: Option<&str>,
+        instance: &PanelInstance,
     ) -> String {
         if !self.live_mode
             && plugin_id == MOCK_COUNTER_PLUGIN_ID
@@ -6316,7 +6824,14 @@ impl State {
         {
             return MOCK_COUNTER_PANEL_TITLE.to_owned();
         }
-        self.plugin_panel(plugin_id, panel_id, agent_id, "workspace")
+        if self.plugin_approval(plugin_id) == Some(false) {
+            return tr(self.settings.lang(), "このデバイスでブロックされています").to_owned();
+        }
+        self.plugin_panel(plugin_id, panel_id, agent_id, instance, "workspace")
+            .or_else(|| {
+                let registered = self.registered_panel(plugin_id, panel_id);
+                registered.filter(|_| agent_id.is_none())
+            })
             .map(PluginWorkspacePanelSnapshot::tab_title)
             .unwrap_or_else(|| crate::command_center::plugin_name(self, plugin_id).to_owned())
     }
@@ -6435,10 +6950,10 @@ impl State {
             return None;
         }
         let layout = self.selected_workspace_layout()?;
-        if !matches!(layout.root, SplitNode::Group { .. }) {
+        if !layout.is_split() {
             return None;
         }
-        layout.panes().find_map(|(pane, _)| {
+        self.viewed_panes().find_map(|(pane, _)| {
             let matches = match pane.selected.as_ref() {
                 Some(WorkspaceTabSlot::Agent(agent_id)) => *agent_id == owner.agent_id,
                 Some(WorkspaceTabSlot::Other(
@@ -6656,6 +7171,24 @@ impl State {
         }
     }
 
+    /// The composer in use, unless another view covers it. Settings leave the workspace beneath
+    /// them in use (upstream `isCommandCenterTarget`).
+    pub(crate) fn focused_composer_key(&self) -> Option<ComposerDraftKey> {
+        let chat = self.chat_composer_key();
+        let covered = matches!(
+            self.page,
+            Page::Schedules | Page::PluginScreen(_) | Page::ArchivedWorkspace
+        ) || self.remote_agent.is_none()
+            && match &self.active_tab {
+                ActiveTab::Agent => false,
+                ActiveTab::Other(tab) => !matches!(
+                    tab,
+                    WorkspaceTab::NewAgent { .. } | WorkspaceTab::NewWorkspace { .. }
+                ),
+            };
+        chat.or_else(|| self.workspace_composer_key().filter(|_| !covered))
+    }
+
     /// A view snapshot of `owner`'s editor for its keyed `TextArea`.
     pub(crate) fn composer_editor_snapshot(&self, owner: &ComposerDraftKey) -> TextEdit {
         if self.composer_owner.as_ref() == Some(owner) {
@@ -6782,6 +7315,7 @@ impl State {
             self.sync_timeline_selection(false);
         }
         self.sync_review();
+        self.carry_browser_elements();
         let selected = self.selected_composer_key();
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
@@ -7056,7 +7590,7 @@ fn mock_workspace(project_id: &str, project_name: &str) -> Workspace {
 }
 
 /// A merged mock pull request whose checks passed, as the screenshot's libesim rows show.
-fn mock_pull_request(number: u64) -> PullRequestHint {
+pub(crate) fn mock_pull_request(number: u64) -> PullRequestHint {
     PullRequestHint {
         number: Some(number),
         url: format!("https://github.com/example/libesim/pull/{number}"),
@@ -7339,6 +7873,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.uncover_workspace();
         state.close_remote_agent();
         state.initial_project = None;
         state.layout.explicit = true;
@@ -7357,6 +7892,11 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.link_menu = None;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
+        if !state.explorer_open()
+            && let Some(layout) = state.workspace_tabs.get_mut(workspace_id)
+        {
+            layout.focus(layout.main_pane_id());
+        }
         state.restore_workspace_tab();
         state.visit_workspace();
         state.sync_composer_owner();
@@ -7368,6 +7908,12 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
 
 /// Selects an agent session after verifying that it belongs to its workspace.
 pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
+    state.uncover_workspace();
+    show_agent(state, workspace_id, agent_id);
+}
+
+/// As [`select_agent`], but an Explorer that covers a narrow window stays there.
+pub(crate) fn show_agent(state: &mut State, workspace_id: &str, agent_id: &str) {
     state.history_controls.reopening = None;
     let exists = state
         .workspaces
@@ -7389,12 +7935,12 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             .panes()
             .find(|(p, _)| p.slots.iter().any(|s| s.agent_id() == Some(agent_id)))
             .map(|(p, _)| p.id)
-            .unwrap_or(layout.focused_pane_id);
+            .unwrap_or(layout.main_pane_id());
         if state.selected_workspace != workspace_id || owner != layout.focused_pane_id {
             state.tab_actions = Default::default();
             state.tab_drag = None;
         }
-        layout.focused_pane_id = owner;
+        layout.focus(owner);
         state.closed_child_tabs.remove(agent_id);
         // An explicit history selection can open a background agent.
         let tabs = &mut layout.focused_mut().slots;
@@ -7412,10 +7958,13 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             state.link_menu = None;
         }
         state.selected_workspace = workspace_id.to_owned();
-        state.ensure_explorer_root();
-        state.visit_workspace();
         state.selected_agent = agent_id.to_owned();
         state.active_tab = ActiveTab::Agent;
+        if owner == EXPLORER_PANE {
+            state.show_explorer_slot();
+        }
+        state.ensure_explorer_root();
+        state.visit_workspace();
         state.sync_composer_owner();
         state.retain_selected_workspace_plugin_panels();
         state.notify_selected_agent();
@@ -8083,6 +8632,10 @@ pub(crate) fn dispatch_plugin_ui_event_with_payload(
         });
         return false;
     }
+    // Its handlers went away with the connection, and the ids start over.
+    if state.held_plugins.contains(plugin_id) {
+        return false;
+    }
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
             .send(BridgeCommand::DispatchPluginUiEvent {
@@ -8131,6 +8684,10 @@ pub(crate) fn press_plugin_composer_pill(
             )
             .to_owned(),
         });
+        return;
+    }
+    // It has yet to start again.
+    if state.held_plugins.contains(plugin_id) {
         return;
     }
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
@@ -8209,8 +8766,85 @@ impl State {
 
     fn sidebar_width_at(&self, width: f32) -> f32 {
         let preferred = self.sidebar_drag_width.unwrap_or(self.sidebar_layout.width);
-        crate::sidebar_layout::visible_width(preferred, width)
+        let sidebar = crate::sidebar_layout::visible_width(preferred, width);
+        // The Explorer and the workspace come before it, once it is let go.
+        let beside = self.page == Page::Workspace
+            && self.explorer_visible()
+            && self.sidebar_drag_width.is_none()
+            && !crate::view::is_compact(width);
+        if beside && width - sidebar < self.explorer_minimum() + MIN_WORKSPACE_BODY {
+            return 0.0;
+        }
+        sidebar
     }
+
+    /// The least width of the Explorer, which a plugin's panel may raise.
+    pub(crate) fn explorer_minimum(&self) -> f32 {
+        use crate::explorer::ExplorerTab;
+        let asked = match self.explorer_tab() {
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id,
+                instance,
+            } => self
+                .plugin_panel(
+                    &plugin_id,
+                    &panel_id,
+                    agent_id.as_deref(),
+                    &instance,
+                    "explorer",
+                )
+                .and_then(|panel| panel.min_width),
+            ExplorerTab::Slot(WorkspaceTabSlot::Other(tab)) => tab
+                .file_id()
+                .and_then(|file| self.file_panel_min_width(&file)),
+            _ => None,
+        };
+        asked.map_or(MIN_EXPLORER, |width| (width as f32).max(MIN_EXPLORER))
+    }
+
+    /// How wide the Explorer is beside the workspace, which share the `available` width.
+    pub(crate) fn explorer_width(&self, available: f32) -> f32 {
+        let kept = self.explorer_widths.get(&self.selected_workspace).copied();
+        let wanted = self.explorer_drag_width.or(kept);
+        explorer_width(
+            wanted.unwrap_or(EXPLORER_WIDTH),
+            self.explorer_minimum(),
+            available,
+        )
+    }
+
+    pub(crate) fn resize_explorer(&mut self, width: f32) {
+        if self.selected_workspace.is_empty() || !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let workspace = self.selected_workspace.clone();
+        self.explorer_widths.insert(workspace, width);
+        self.mark_layout_dirty();
+    }
+}
+
+/// The Explorer's width where none was chosen.
+pub(crate) const EXPLORER_WIDTH: f32 = 320.0;
+const MIN_EXPLORER: f32 = 240.0;
+/// What the Explorer leaves of the workspace.
+const MIN_WORKSPACE_BODY: f32 = 360.0;
+
+/// Upstream `resolveExplorerSidebarWidth`.
+pub(crate) fn explorer_width(wanted: f32, minimum: f32, available: f32) -> f32 {
+    let maximum = (available - MIN_WORKSPACE_BODY).max(MIN_EXPLORER);
+    wanted.min(maximum).max(minimum.min(maximum))
+}
+
+#[test]
+fn a_panel_widens_the_explorer_without_crowding_the_workspace() {
+    assert_eq!(explorer_width(320., 240., 1000.), 320.);
+    assert_eq!(explorer_width(100., 240., 1000.), 240.);
+    assert_eq!(explorer_width(900., 240., 1000.), 640.);
+    assert_eq!(explorer_width(320., 500., 1000.), 500.);
+    assert_eq!(explorer_width(320., 900., 1000.), 640.);
+    assert_eq!(explorer_width(320., 900., 500.), 240.);
 }
 
 /// Shows or hides the left sidebar.
@@ -8437,6 +9071,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         .map(|pending| pending.previous_projects_loaded)
         .unwrap_or(state.projects_loaded);
     let requested = target.clone().unwrap_or_default();
+    crate::closed_tabs::archive_held(state, None);
     state.pending_timeline_link = None;
     state.link_menu = None;
     state.active_host = target.clone();
@@ -8478,6 +9113,11 @@ pub(crate) fn finish_host_switch(
         return;
     }
     let pending = state.pending_host_switch.take().unwrap();
+    // The switch dropped the usage. A connection that stays reports it only when asked; one
+    // that is new has asked already, and ignores this.
+    if let Some(commands) = &state.bridge_commands {
+        let _ = commands.send(BridgeCommand::RefreshUsage { force: false });
+    }
     if success {
         return;
     }
@@ -8539,9 +9179,11 @@ pub(crate) fn finish_host_switch(
             .iter()
             .any(|workspace| workspace.id == pending.previous_selected_workspace)
         && state.selected_workspace != pending.previous_selected_workspace
+        && !state.standalone_form()
     {
         select_workspace(state, &pending.previous_selected_workspace);
     }
+    composer::form_host::place(state);
 }
 
 /// Drops the displayed host's directory and selection; the next host's directory replaces them.
@@ -8559,13 +9201,17 @@ fn reset_displayed_host(state: &mut State) {
     state.open_created_workspace = None;
     state.creating_workspace = None;
     state.pending_archives.clear();
+    state.closed_tabs.host_left();
+    state.agent_reloads.clear();
     state.closed_child_tabs.clear();
     state.tab_parents.clear();
     state.expanded_groups.clear();
     state.sidebar_archived.clear();
     state.sidebar_archive_request = None;
-    state.history = HistoryState::NotLoaded;
     state.timeline_pages.clear();
+    state.usage_reports.clear();
+    state.usage_error = None;
+    state.usage_settled = false;
     crate::sidebar_labels::host_changed(state);
 }
 
@@ -8621,6 +9267,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         apply_daemon_handshake(state, &info, changed_host);
     }
     state.connected_hosts_loaded = false;
+    state.connected_hosts_known = false;
     if routed {
         // A routed session is carried through the manager, so the manager is still online.
         if let Some(manager) = state.manager_server_info.clone() {
@@ -8831,11 +9478,21 @@ pub(crate) struct ProviderSettings {
     pub adding: bool,
     pub catalog_search: TextEdit,
     pub adding_provider_id: Option<String>,
+    /// The open diagnostic report of the selected provider.
+    pub report: Option<ProviderReport>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderReport {
+    /// The running request, whose answer is the only one shown.
+    pub request_id: Option<String>,
+    pub text: Option<String>,
 }
 
 impl ProviderSettings {
     pub fn select(&mut self, id: Option<String>) {
         self.selected = id;
+        self.report = None;
         self.adding = false;
         self.adding_provider_id = None;
         self.confirm_remove = false;
@@ -8845,6 +9502,7 @@ impl ProviderSettings {
 
     pub fn open_add(&mut self) {
         self.selected = None;
+        self.report = None;
         self.adding = true;
         self.error = None;
         self.confirm_remove = false;
@@ -8866,6 +9524,38 @@ pub(crate) fn request_host_providers(state: &mut State) {
         .is_some_and(|id| state.provider_writes.borrow().contains_key(id));
     state.host_providers = None;
     load_host_providers(state);
+}
+
+/// Opens the selected provider's diagnostic report, or runs it again.
+pub(crate) fn request_provider_report(state: &mut State) {
+    let lang = state.settings.lang();
+    let Some(provider) = state.provider_settings.selected.clone() else {
+        return;
+    };
+    let mut report = state.provider_settings.report.take().unwrap_or_default();
+    if report.request_id.is_none() {
+        let request_id = paseo_client::new_request_id();
+        let sent = state.settings_online()
+            && state
+                .settings_target_server_id()
+                .map(str::to_owned)
+                .is_some_and(|server_id| {
+                    send_host_command(
+                        state,
+                        BridgeCommand::FetchProviderReport {
+                            server_id,
+                            provider,
+                            request_id: request_id.clone(),
+                        },
+                    )
+                });
+        if sent {
+            report.request_id = Some(request_id);
+        } else {
+            report.text = Some(tr(lang, "ホストが利用できません").into());
+        }
+    }
+    state.provider_settings.report = Some(report);
 }
 
 /// Reconnects keep the editor for the current host. Host switches reset it separately.
@@ -8906,6 +9596,8 @@ fn load_host_providers(state: &mut State) {
             source: None,
             description: None,
             authentication: None,
+            docs_url: None,
+            checked_at: None,
         }]))
     } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
         && state.settings_online()
@@ -8923,6 +9615,7 @@ fn load_host_providers(state: &mut State) {
 /// Opens the Settings page in place of the workspace shell, on its 一般 section as upstream's
 /// `/settings` route redirects to `general` on desktop.
 pub(crate) fn open_settings(state: &mut State) {
+    state.cli_install.refresh();
     state.confirm_restart = false;
     state.remote_settings.confirm_update = false;
     state.history_controls.reopening = None;
@@ -8950,6 +9643,9 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         request_host_providers(state);
     }
     state.remote_settings.devices.confirm = None;
+    state.remote_settings.devices.relay_consent = false;
+    state.remote_settings.skills.confirm = None;
+    state.remote_settings.skills.draft = None;
     state.cancel_access();
     state.remote_settings.devices.access.invite = None;
     state.close_mcp_sheet();
@@ -8974,6 +9670,9 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         state.plugin_page = false;
     }
     state.shortcut_capture = None;
+    if section == SettingsSection::General {
+        state.cli_install.refresh();
+    }
     state.settings_section = section;
     state.settings_list = false;
     state.fetch_host_remote_data();
@@ -9067,6 +9766,7 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
     state.settings = prefs.app_settings();
     apply_language(state);
     state.sidebar_layout = prefs.sidebar_layout();
+    state.usage_lines = prefs.usage_lines();
     state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.reviews.drafts = prefs.review_drafts();
@@ -9128,6 +9828,7 @@ pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
         .workspace_tabs
         .entry(state.selected_workspace.clone())
         .or_default();
+    let tab = layout.tab_showing(tab);
     let slot = WorkspaceTabSlot::Other(tab.clone());
     let owner = layout
         .panes()
@@ -9136,7 +9837,8 @@ pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     if let Some(id) = owner {
         state.focus_pane(id);
     } else {
-        layout.focused_mut().slots.push(slot);
+        layout.main_mut().slots.push(slot);
+        state.leave_explorer();
     }
     state.compose.pending_selection = None;
     state.layout.dirty = true;
@@ -9231,6 +9933,7 @@ pub(crate) fn open_draft_tab(state: &mut State, draft: Option<composer::DraftCon
 }
 
 /// Validate the action before navigating. Only an agent registration keeps the action's agent.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_requested_panel(
     state: &mut State,
     plugin_id: &str,
@@ -9239,6 +9942,7 @@ pub(crate) fn open_requested_panel(
     agent_id: Option<&str>,
     agent_panel: bool,
     location: &str,
+    launch: PanelLaunch,
 ) {
     if host_id(state).is_some() && !state.plugin_allowed(plugin_id) {
         return;
@@ -9264,40 +9968,84 @@ pub(crate) fn open_requested_panel(
         return;
     }
     let target = workspace.id.clone();
-    let agent_id = agent_id.filter(|_| agent_panel).map(str::to_owned);
+    let opened = PluginPanelTarget {
+        panel_id: panel_id.to_owned(),
+        agent_id: agent_id.filter(|_| agent_panel).map(str::to_owned),
+        instance: PanelInstance {
+            key: launch.key,
+            copy: 0,
+        },
+    };
     state.page = Page::Workspace;
     state.sync_settings_screen();
     select_workspace(state, &target);
-    if location == "explorer" {
-        state.explorer_open = true;
-        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
-            plugin_id: plugin_id.into(),
-            panel_id: panel_id.into(),
-            agent_id,
-        });
-    } else {
-        open_targeted_panel_tab(state, plugin_id, panel_id, agent_id);
-    }
+    open_targeted_panel_tab(
+        state,
+        plugin_id,
+        opened,
+        launch.params,
+        location == "explorer",
+    );
 }
 
+/// Opens a panel that needs no params.
 pub(crate) fn open_plugin_panel_tab(state: &mut State, plugin_id: &str, panel_id: &str) {
-    open_targeted_panel_tab(state, plugin_id, panel_id, None);
+    launch_plugin_panel(state, plugin_id, panel_id, false);
+}
+
+pub(crate) fn launch_plugin_panel(
+    state: &mut State,
+    plugin_id: &str,
+    panel_id: &str,
+    explorer: bool,
+) {
+    let registered = state.registered_panel(plugin_id, panel_id);
+    let launch = registered.and_then(|panel| panel.launch.clone());
+    let launch = launch.unwrap_or_default();
+    let target = PluginPanelTarget {
+        panel_id: panel_id.to_owned(),
+        agent_id: None,
+        instance: PanelInstance {
+            key: launch.key,
+            copy: 0,
+        },
+    };
+    open_targeted_panel_tab(state, plugin_id, target, launch.params, explorer);
 }
 
 fn open_targeted_panel_tab(
     state: &mut State,
     plugin_id: &str,
-    panel_id: &str,
-    agent_id: Option<String>,
+    mut target: PluginPanelTarget,
+    params: PanelParams,
+    explorer: bool,
 ) {
-    open_workspace_tab(
-        state,
-        WorkspaceTab::PluginPanel {
-            plugin_id: plugin_id.to_owned(),
-            panel_id: panel_id.to_owned(),
+    let workspace = state.selected_workspace.clone();
+    state.adopt_panel_tab(&workspace, plugin_id, &mut target);
+    state.note_panel_opening(&workspace, plugin_id, target.clone(), params);
+    let PluginPanelTarget {
+        panel_id,
+        agent_id,
+        instance,
+    } = target;
+    let plugin_id = plugin_id.to_owned();
+    if explorer {
+        state.set_explorer_open(true);
+        state.select_explorer_tab(crate::explorer::ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
             agent_id,
-        },
-    );
+            instance,
+        });
+        return;
+    }
+    let tab = WorkspaceTab::PluginPanel {
+        plugin_id,
+        panel_id,
+        agent_id,
+        instance,
+    };
+    open_workspace_tab(state, tab);
     state.notify_plugin_workspace();
 }
 
@@ -9318,10 +10066,10 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 /// Closes one of the selected workspace's non-agent tabs; closing the active one moves to the
 /// tab it was opened from, or to its neighbor.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
-    if let WorkspaceTab::File { path } = tab
-        && state.file_tab(path).is_some_and(file_tab::Model::unsaved)
+    if let Some(file) = tab.file_id()
+        && state.file_tab(&file).is_some_and(file_tab::Model::unsaved)
     {
-        state.request_file_discard(path);
+        state.request_file_discard(&file);
         return;
     }
     if state.modified_plugin_panel(tab).is_some() {
@@ -9332,6 +10080,7 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 }
 
 pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) {
+    crate::tab_menu::remember_closed(state, &[WorkspaceTabSlot::Other(tab.clone())], &[]);
     crate::tab_menu::finish_close(state, vec![WorkspaceTabSlot::Other(tab.clone())], false);
 }
 
@@ -9354,10 +10103,8 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
         state.history_controls.archived_reads.remove(agent_id);
         state.history_controls.archived_tabs.remove(agent_id);
     }
-    if let WorkspaceTab::File { path } = tab
-        && let Some(file) = state
-            .files
-            .remove(&(state.selected_workspace.clone(), path.clone()))
+    if let Some(id) = tab.file_id()
+        && let Some(file) = state.files.remove(&(state.selected_workspace.clone(), id))
     {
         file.close(state.bridge_commands.as_ref());
     }
@@ -9374,7 +10121,13 @@ pub(crate) fn remove_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     }
     state.publish_unsaved();
     state.sync_composer_owner();
-    if matches!(tab, WorkspaceTab::PluginPanel { .. }) {
+    if let WorkspaceTab::PluginPanel { .. } = tab {
+        let panel = crate::explorer::ExplorerTab::of(&WorkspaceTabSlot::Other(tab.clone()));
+        let location = match pane_id {
+            EXPLORER_PANE => "explorer",
+            _ => "workspace",
+        };
+        state.panel_closed(&state.selected_workspace.clone(), &panel, location);
         state.notify_plugin_workspace();
     }
     if let WorkspaceTab::Browser { browser_id } = tab {
@@ -9413,6 +10166,7 @@ pub(crate) fn sample_permission(state: &State) -> PendingPermission {
         agent_id: state.selected_agent.clone(),
         tool_name: "Bash".to_owned(),
         summary: "Run cargo test -p paseo-desktop".to_owned(),
+        description: None,
         detail: "The mock agent requests permission to run the desktop crate's test suite. Approving or denying only records UI intent.".to_owned(),
     }
 }

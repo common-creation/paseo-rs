@@ -7,7 +7,7 @@ use rune_kit::{HoverCard, Menu, MenuItem, Placement};
 use super::{TurnFooter, synced_loader};
 use crate::i18n::tr;
 use crate::icons;
-use crate::state::turn_overlay::{StatsSource, TurnOverlay};
+use crate::state::turn_overlay::{StatsSource, TurnOverlay, enters_card};
 use crate::state::{ForkTarget, State, fork_turn_for};
 use crate::theme::{self, Theme, metrics, type_scale};
 
@@ -204,7 +204,18 @@ pub(super) fn stats_button(
         t,
     )
     .on_hover_change(changed(StatsSource::Trigger))
-    .on_focus_change(changed(StatsSource::Focus));
+    .on_focus_change(changed(StatsSource::Focus))
+    .on_key({
+        let key = footer.key.clone();
+        // Nothing in this card takes focus, so the button keeps it.
+        move |state: &mut State, event, _| {
+            let enters = enters_card(event);
+            if enters {
+                state.turn_overlay.enter_stats(&key);
+            }
+            enters
+        }
+    });
     let mut card = HoverCard::new(format!("{}-stats", footer.key))
         .trigger(button)
         .open(open)
@@ -313,6 +324,21 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find(DETAILS).is_some());
         assert!(!rt.state.turn_overlay.expire(1.0));
+    }
+
+    #[test]
+    fn a_key_opens_the_stats_again_after_escape() {
+        let mut rt = runtime(scenes::turn_stats_scene);
+        rt.update(|_, tx| tx.focus(STATS_BUTTON, true));
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(0.0);
+        assert!(rt.find(DETAILS).is_none());
+        rt.key(KeyEvent::from(Key::Down));
+        rt.frame(0.0);
+        assert!(rt.find(DETAILS).is_some());
+        assert!(!rt.state.turn_overlay.expire(f64::MAX));
+        rt.update(|_, tx| assert_eq!(tx.focused(), Some(STATS_BUTTON)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Route framing runs inside the carrier's normal negotiated transport.
-use super::{CLOSE_TIMEOUT, ClientError, DaemonWriter};
-use futures_util::SinkExt;
+use super::{CLOSE_TIMEOUT, ClientError, DaemonReader, DaemonWriter, PEER_CLOSE_GRACE};
+use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::{
     SessionInboundMessage, SessionOutboundMessage, WSInboundMessage, WSOutboundMessage,
     decode_host_route_frame, decode_ws_outbound, encode_host_route_frame, encode_ws_inbound,
@@ -132,8 +132,29 @@ fn extract_route(id: &str, message: LogicalMessage) -> Result<Option<WireFrame>,
     Ok(Some(frame))
 }
 
-pub(super) async fn close(writer: DaemonWriter, route: Option<Box<Route>>) {
+pub(super) async fn close(
+    writer: DaemonWriter,
+    route: Option<Box<Route>>,
+    draining: Option<DaemonReader>,
+) {
     close_with_route_id(writer, route.map(|route| route.id)).await;
+    if let Some(reader) = draining {
+        wait_for_peer_close(reader).await;
+    }
+}
+
+/// Holds the connection until the daemon answers the close frame. It answers only after it read
+/// every message sent before. An SSH process buffers bytes outside the socket and would
+/// otherwise lose the messages still in it.
+pub(super) async fn wait_for_peer_close(mut reader: DaemonReader) {
+    let _ = timeout(PEER_CLOSE_GRACE, async {
+        while let Some(Ok(message)) = reader.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 pub(super) async fn close_with_route_id(mut writer: DaemonWriter, route_id: Option<String>) {

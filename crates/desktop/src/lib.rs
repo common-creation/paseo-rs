@@ -16,25 +16,34 @@ mod agent_profile_appearance;
 mod agent_usage;
 mod app_icon;
 mod archive_warnings;
+mod archived_workspace;
 mod autocomplete;
 pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
 mod browser;
 pub(crate) mod browser_automation;
+mod browser_element;
 pub mod browser_proxy;
 mod browser_tabs;
 pub mod browser_webview;
+mod changelog;
+mod code_comments;
 mod code_keys;
+mod cli_install;
+mod closed_tabs;
 mod command_center;
+mod commits;
 mod completion;
 pub mod composer;
+mod app_log;
 pub mod daemon_host;
 mod diagnostics;
 mod diff_highlight;
 pub mod document_frame;
 mod editors;
 mod explorer;
+mod explorer_tabs;
 mod external_links;
 mod file_dialog;
 mod file_find;
@@ -44,6 +53,7 @@ mod find;
 mod forge_url;
 mod front_matter;
 mod host_appearance;
+mod host_route;
 pub mod i18n;
 pub mod icons;
 mod import_session;
@@ -56,6 +66,7 @@ mod markdown_html;
 mod mcp_apps;
 mod model_browser;
 mod notifications;
+mod open_project;
 mod plugin_bundle_cache;
 mod plugin_composer;
 #[cfg(test)]
@@ -65,6 +76,8 @@ mod plugin_funding;
 mod plugin_icons;
 mod plugin_notifications;
 mod plugin_panel;
+#[cfg(test)]
+mod plugin_placeholder_tests;
 mod plugin_shortcuts;
 mod plugin_sidebar_view;
 mod plugin_themes;
@@ -90,9 +103,11 @@ mod sidebar_layout_tests;
 pub mod sidebar_model;
 mod sidebar_project_menu;
 mod sidebar_rows;
+mod sideways;
 pub mod state;
 mod tab_menu;
 mod terminal;
+mod terminal_files;
 mod terminal_links;
 #[doc(hidden)]
 pub mod test_support;
@@ -111,7 +126,9 @@ mod updates;
 mod view;
 mod vim;
 mod window_size;
+mod windows;
 mod workspace_switcher;
+mod worktree_callout;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -141,7 +158,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 && !(event.mods.ctrl && event.mods.shift)
                 && !(cfg!(target_os = "macos") && event.mods.cmd)
             {
-                return false;
+                return state.browser_annotation_key_pressed(event);
             }
             if shortcuts::preview(state, event, tx) {
                 return true;
@@ -226,6 +243,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let file_scroll = state.poll_file_scroll(tx);
     let file_saved = state.poll_autosave(seconds, tx);
     let fonts_changed = view::poll_fonts(state, tx);
+    let launch_changed = open_project::poll(state, tx);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
@@ -235,6 +253,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         || file_scroll
         || file_saved
         || fonts_changed
+        || launch_changed
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {
@@ -261,13 +280,20 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
                 rune::QuitResponse::Defer => rune::CloseResponse::Defer,
             }
         })
-        .on_quit_request(|state, tx| focus_on_defer(tab_menu::request_quit(state), tx))
+        .on_quit_request(|state, tx| {
+            // The first window stays after it closed. The windows that show ask about their edits.
+            if state.window_closed {
+                return rune::QuitResponse::Quit;
+            }
+            focus_on_defer(tab_menu::request_quit(state), tx)
+        })
         .on_ime(terminal::on_ime)
         .on_modifiers(|state, mods, tx| {
             shortcuts::badge_modifiers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);
         })
         .on_focus(|state, focused, _| {
+            state.quit_guard.windows.focus(focused);
             if !focused {
                 state.switcher = None;
                 state.badge_hold = Default::default();
@@ -408,6 +434,13 @@ fn run_fallback(id: &str, state: &mut State, tx: &mut Tx) -> bool {
             tx.focus(&key, false);
         }
         INTERRUPT => state::interrupt_selected_agent(state),
+        // The form in use keeps its draft: the user chooses another project for it.
+        NEW_WORKSPACE if composer::form_host::shown(state) => {
+            let creating = |key| state.compose.creating.contains_key(&key);
+            if !state.workspace_composer_key().is_some_and(creating) {
+                state::set_open_menu(state, Some(state::ShellMenu::WorkspaceProject));
+            }
+        }
         NEW_WORKSPACE => sidebar_actions::new_workspace(state),
         SIDEBAR => state::toggle_sidebar(state),
         COMMAND_CENTER => sidebar_actions::toggle_command_center(state),
@@ -579,6 +612,7 @@ pub fn start_with(
         return Ok(());
     }
     let (home, mut rune_args) = home_override_from_args(args)?;
+    let instance = instance_id(home.as_deref());
     let mut pending_agent_link = None;
     rune_args.retain(|arg| {
         if let Some(link) = internal_link::parse_agent_link(arg) {
@@ -602,26 +636,39 @@ pub fn start_with(
     let app = if headless {
         app(spec())
     } else {
+        rune::url_schemes(["paseo"]);
+        let shared = std::env::var_os("PASEO_DISABLE_SINGLE_INSTANCE_LOCK").is_none_or(|v| v != "1");
+        if shared && !rune::single_instance(&instance) {
+            return Ok(());
+        }
+        let launch = open_project::folder_argument(&rune_args);
+        if launch.is_some() {
+            rune_args.pop();
+        }
+        app_log::start(&bridge::default_home());
         #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
         load_shell_env(&rune_args);
         app_icon::install();
-        // Dynamic Rune windows otherwise keep the event loop alive after the
-        // primary (which owns any managed daemon) closes.
         browser_tabs::install(live_app(), move || {
             let mut state = State::default();
             state.pending_agent_link = pending_agent_link;
+            state.launch = launch.map(open_project::Launch::new);
             state
         })
         .on_open_url(|state, url, _| {
             if let Some(link) = internal_link::parse_agent_link(url) {
-                state.pending_agent_link = Some(link);
-                internal_link::resolve(state);
+                windows::open_in_front(state, |state, _| {
+                    state.pending_agent_link = Some(link);
+                    internal_link::resolve(state);
+                });
             }
         })
-        .on_close(|state, tx| {
-            window_size::flush(state);
-            tx.quit();
-        })
+        .on_open_files(|state, paths, _| open_project::folders_opened(state, paths))
+        .on_open_args(|state, launch, _| open_project::launched_again(state, launch.args()))
+        .keep_running()
+        // Its web views go too, as those of a closed window.
+        .release_gpu_when_closed()
+        .on_close(windows::first_closed)
     };
     let app = if cfg!(debug_assertions) {
         app.args(rune_args)
@@ -632,10 +679,61 @@ pub fn start_with(
     Ok(())
 }
 
+/// One process runs per user, and one more for each `--home`.
+fn instance_id(home: Option<&str>) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut id = "dev.paseo-rs.desktop".to_owned();
+    if cfg!(debug_assertions) {
+        id.push_str(".debug");
+    }
+    if let Some(home) = home {
+        let mut hasher = std::hash::DefaultHasher::new();
+        home.hash(&mut hasher);
+        id.push_str(&format!(".h{:x}", hasher.finish()));
+    }
+    id
+}
+
+/// A signal asked this process to end.
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Quits the app in the ordinary way, which also stops its daemon, when the system or a terminal
+/// ends it with a signal.
+#[cfg(unix)]
+pub(crate) fn quit_on_signals(waker: rune::Waker) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let wait = async || -> std::io::Result<()> {
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = hangup.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    };
+    let _ = std::thread::Builder::new()
+        .name("quit-signals".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if runtime.is_ok_and(|runtime| runtime.block_on(wait()).is_ok()) {
+                QUIT_REQUESTED.store(true, Ordering::Relaxed);
+                waker();
+            }
+        });
+}
+
 fn live_app() -> App<State> {
     let mut spec = spec_with_size(window_size::restore_size());
     spec.setup = Some(live::setup);
     spec.poll = Some(|state, seconds, tx| {
+        if QUIT_REQUESTED.swap(false, Ordering::Relaxed) {
+            tx.quit();
+        }
         let loaded = state.projects_loaded;
         let changed = live::poll(state, seconds, tx);
         if changed {
@@ -666,17 +764,21 @@ fn project_window(
     project: String,
     workspace_id: Option<String>,
 ) -> rune::WindowSpec<State> {
-    static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
-    let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
-    let app = browser_tabs::install(app, move || {
+    additional_window(app, move || {
         let mut state = State::for_project_window(project, workspace_id);
         state.quit_guard = guard;
         state
     })
-    .on_close(|state, tx| {
-        window_size::flush(state);
-        live::disconnect_bridge(state, tx);
-    });
+}
+
+/// A window besides the primary one. `init` gives its state the primary's quit guard.
+fn additional_window(
+    app: App<State>,
+    init: impl FnOnce() -> State + 'static,
+) -> rune::WindowSpec<State> {
+    static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
+    let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
+    let app = browser_tabs::install(app, init).on_close(windows::additional_closed);
     rune::WindowSpec::from_app(key, app)
 }
 

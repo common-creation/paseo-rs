@@ -12,7 +12,9 @@ use std::sync::Arc;
 use paseo_core::registry::{RegistryPaths, WorkspaceKind, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
-    CheckoutCommitRequestPayload, CheckoutDiffCompare, CheckoutDiffGetRequestPayload,
+    CheckoutCommitFileDiffRequestPayload, CheckoutCommitFileDiffResponsePayload,
+    CheckoutCommitRequestPayload, CheckoutCommitsListRequestPayload,
+    CheckoutCommitsListResponsePayload, CheckoutDiffCompare, CheckoutDiffGetRequestPayload,
     CheckoutDiffGetResponsePayload, CheckoutDiffSubscriptionPayload,
     CheckoutDiscardChangesRequestPayload, CheckoutError, CheckoutMergeFromBaseRequestPayload,
     CheckoutMergeRequestPayload, CheckoutMutationResponsePayload,
@@ -23,7 +25,7 @@ use paseo_protocol::{
 };
 
 use super::watch::{CheckoutWatch, DIFF_DEBOUNCE};
-use super::{ForgePollClaim, GIT_SNAPSHOT_TTL, GitRuntimeService, branch, diff, mutation};
+use super::{ForgePollClaim, GIT_SNAPSHOT_TTL, GitRuntimeService, branch, commits, diff, mutation};
 use crate::router::SessionContext;
 use crate::services::access::grant::Needs;
 use crate::services::workspace::WorkspaceUpdatePublisher;
@@ -238,6 +240,69 @@ impl GitRuntimeService {
                 files,
                 error,
                 diff_too_large,
+            }),
+        })
+        .await;
+    }
+
+    pub(crate) async fn handle_commits_list(
+        &self,
+        ctx: &SessionContext,
+        payload: CheckoutCommitsListRequestPayload,
+    ) {
+        let CheckoutCommitsListRequestPayload { cwd, request_id } = payload;
+        let resolved = expand_tilde(&cwd);
+        let snapshot = self.refresh_git(&resolved, None).await;
+        let outcome = blocking(move || {
+            let facts = snapshot.git.as_ref();
+            let facts = facts.ok_or_else(|| mutation::not_git_repo(&resolved))?;
+            commits::list(&resolved, facts).map_err(mutation::unknown)
+        })
+        .await;
+        let ((base, commits), error) = match outcome {
+            Ok(listed) => (listed, None),
+            Err(error) => (Default::default(), Some(error)),
+        };
+        ctx.send_session(SessionOutboundMessage::CheckoutCommitsListResponse {
+            payload: Box::new(CheckoutCommitsListResponsePayload {
+                cwd,
+                base_ref: RequiredNullable::from(base),
+                commits,
+                error: RequiredNullable::from(error),
+                request_id,
+            }),
+        })
+        .await;
+    }
+
+    pub(crate) async fn handle_commit_file_diff(
+        &self,
+        ctx: &SessionContext,
+        payload: CheckoutCommitFileDiffRequestPayload,
+    ) {
+        let CheckoutCommitFileDiffRequestPayload {
+            cwd,
+            sha,
+            path,
+            request_id,
+        } = payload;
+        let (commit, file) = (sha.clone(), path.clone());
+        let outcome = in_repo(expand_tilde(&cwd), move |cwd| {
+            commits::file(cwd, &commit, &file).map_err(mutation::unknown)
+        })
+        .await;
+        let (file, error) = match outcome {
+            Ok(file) => (file, None),
+            Err(error) => (None, Some(error)),
+        };
+        ctx.send_session(SessionOutboundMessage::CheckoutCommitFileDiffResponse {
+            payload: Box::new(CheckoutCommitFileDiffResponsePayload {
+                cwd,
+                sha,
+                path,
+                file: RequiredNullable::from(file),
+                error: RequiredNullable::from(error),
+                request_id,
             }),
         })
         .await;

@@ -333,6 +333,7 @@ fn event(item: &Value, web: &str, kind: ActivityKind) -> Result<Activity, String
         url: text(item, "html_url")
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{web}#{anchor}-{id}")),
+        updated_at: None,
         message: None,
     })
 }

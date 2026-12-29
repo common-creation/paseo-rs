@@ -13,7 +13,7 @@ use paseo_protocol::{
     TodoItem, ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -34,7 +34,8 @@ use super::common::{
 };
 use super::import::user_message;
 use super::manifest::{
-    AUTO_ACCEPT, OPENCODE_MODES, ResolvedProviderConfig, apply_merged_env, auto_accept,
+    AUTO_ACCEPT, OPENCODE_MODES, ProviderKind, ResolvedProviderConfig, apply_merged_env,
+    auto_accept,
 };
 use super::session::{ProviderCatalogData, ProviderLaunchSpec, StoredPrompt, wrapped_command};
 use super::stream::{StreamedText, assistant_chunk};
@@ -61,40 +62,65 @@ enum OpenCodeApiVersion {
     V2,
 }
 
+trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
+
 #[derive(Clone)]
 struct HttpTarget {
     host: String,
     port: u16,
+    /// How the certificate is checked, for `https`.
+    tls: Option<Arc<rustls::ClientConfig>>,
     base_path: String,
     basic_auth: Option<String>,
 }
 
 impl HttpTarget {
     fn from_url(url: &str, password: Option<&str>) -> Result<Self, String> {
-        let stripped = url
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("Unsupported OpenCode server URL (expected http://): {url}"))?;
-        let (host_port, path) = match stripped.split_once('/') {
-            Some((hp, rest)) => (hp, format!("/{}", rest.trim_end_matches('/'))),
-            None => (stripped, String::new()),
+        // Upstream `resolveExternalOpenCodeServer`. The message must not repeat them.
+        let authority = url.split_once("//").map_or(url, |(_, rest)| rest);
+        let authority = authority.split(['/', '?', '#']).next();
+        if authority.is_some_and(|authority| authority.contains('@')) {
+            return Err(
+                "The OpenCode server URL must not contain credentials; use PASEO_OPENCODE_SERVER_PASSWORD"
+                    .into(),
+            );
+        }
+        let parsed = url::Url::parse(url)
+            .map_err(|error| format!("Invalid OpenCode server URL ({error}): {url}"))?;
+        let tls = match parsed.scheme() {
+            "http" => None,
+            "https" => Some(paseo_core::tls::client_config().map_err(|e| e.to_string())?),
+            _ => {
+                return Err(format!(
+                    "Unsupported OpenCode server URL (expected http:// or https://): {url}"
+                ));
+            }
         };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (
-                h.to_owned(),
-                p.parse::<u16>()
-                    .map_err(|_| format!("Invalid port in OpenCode URL: {url}"))?,
-            ),
-            None => (host_port.to_owned(), 80),
-        };
+        let host = parsed.host_str().unwrap_or_default().to_owned();
+        let port = parsed.port_or_known_default().unwrap_or_default();
         let basic_auth = password
             .filter(|p| !p.is_empty())
             .map(|p| base64_encode(format!("opencode:{p}").as_bytes()));
         Ok(Self {
             host,
             port,
-            base_path: if path == "/" { String::new() } else { path },
+            tls,
+            base_path: parsed.path().trim_end_matches('/').to_owned(),
             basic_auth,
         })
+    }
+
+    async fn connect(&self) -> Result<Box<dyn Connection>, String> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let failed = |error| format!("Failed to connect to OpenCode at {addr}: {error}");
+        let stream = TcpStream::connect(&addr).await.map_err(failed)?;
+        let Some(tls) = &self.tls else {
+            return Ok(Box::new(stream));
+        };
+        let name = paseo_core::tls::server_name(&self.host).map_err(failed)?;
+        let stream = tokio_rustls::TlsConnector::from(tls.clone()).connect(name, stream);
+        Ok(Box::new(stream.await.map_err(failed)?))
     }
 
     async fn request_json(
@@ -131,9 +157,7 @@ impl HttpTarget {
             .unwrap_or_default();
 
         let fut = async {
-            let mut stream = TcpStream::connect(&addr)
-                .await
-                .map_err(|e| format!("Failed to connect to OpenCode at {addr}: {e}"))?;
+            let mut stream = self.connect().await?;
             let mut req = format!(
                 "{method} {full_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n"
             );
@@ -217,9 +241,7 @@ impl HttpTarget {
     async fn connect_sse(&self, path: &str) -> Result<EventStream, String> {
         let addr = format!("{}:{}", self.host, self.port);
         let full_path = format!("{}{path}", self.base_path);
-        let mut stream = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| format!("Failed to connect OpenCode SSE at {addr}: {e}"))?;
+        let mut stream = self.connect().await?;
         let mut req = format!(
             "GET {full_path} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n"
         );
@@ -279,7 +301,7 @@ async fn read_headers<R: AsyncBufReadExt + Unpin>(
 }
 
 /// The server-sent events of a response.
-struct EventStream<R = BufReader<TcpStream>> {
+struct EventStream<R = BufReader<Box<dyn Connection>>> {
     reader: R,
     chunked: bool,
     /// What is left of the current chunk.
@@ -386,6 +408,32 @@ fn server_env<const N: usize>(env: &BTreeMap<String, String>, keys: [&str; N]) -
     keys.into_iter()
         .filter_map(value)
         .find(|value| !value.trim().is_empty())
+}
+
+/// The address of the server that takes the sessions, when it is not one that Paseo starts.
+/// Such a provider needs no OpenCode on this machine.
+pub async fn opencode_server_url(
+    provider: &ResolvedProviderConfig,
+) -> Option<Result<String, String>> {
+    if provider.kind != ProviderKind::OpenCode {
+        return None;
+    }
+    if let Some(url) = server_env(&provider.env, SERVER_URL_ENV) {
+        let url = url.trim();
+        return Some(HttpTarget::from_url(url, None).map(|_| url.to_owned()));
+    }
+    if !provider.opencode_service {
+        return None;
+    }
+    let HttpTarget {
+        host,
+        port,
+        tls,
+        base_path,
+        ..
+    } = v2::service::running(&provider.env, [2, 0, 10]).await?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    Some(Ok(format!("{scheme}://{host}:{port}{base_path}")))
 }
 
 impl Server {
@@ -1901,6 +1949,10 @@ fn url_encode(input: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../../client/tests/support/tls_proxy.rs"]
+mod tls_proxy;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2014,6 +2066,10 @@ mod tests {
 
     #[test]
     fn only_this_machine_is_local() {
+        let secret = HttpTarget::from_url("http://me:secret@127.0.0.1:4096/base", None);
+        let error = secret.err().unwrap();
+        assert!(error.contains("credentials") && !error.contains("secret"));
+        assert!(HttpTarget::from_url("http://127.0.0.1:4096/@base", None).is_ok());
         let local = |url: &str| HttpTarget::from_url(url, None).unwrap().is_local();
         for url in [
             "http://localhost:1",
@@ -2026,5 +2082,70 @@ mod tests {
         // Addresses kept for documentation (RFC 5737), and a name.
         assert!(!local("http://192.0.2.1:1"));
         assert!(!local("http://example.org:1"));
+    }
+
+    #[test]
+    fn a_server_url_names_its_port_or_the_usual_one() {
+        for (url, host, port, tls, base_path) in [
+            ("http://example.org", "example.org", 80, false, ""),
+            ("https://example.org/", "example.org", 443, true, ""),
+            (
+                "HTTPS://example.org:4096/a/b/",
+                "example.org",
+                4096,
+                true,
+                "/a/b",
+            ),
+            ("https://[::1]", "[::1]", 443, true, ""),
+        ] {
+            let target = HttpTarget::from_url(url, None).unwrap();
+            assert_eq!((target.host.as_str(), target.port), (host, port), "{url}");
+            assert_eq!((target.tls.is_some(), &*target.base_path), (tls, base_path));
+        }
+        for url in [
+            "ftp://example.org",
+            "example.org:4096",
+            "http://example.org:x",
+        ] {
+            assert!(HttpTarget::from_url(url, None).is_err(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_server_answers_and_streams_events() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy =
+            tls_proxy::TlsProxy::start(listener.local_addr().unwrap(), &["localhost"]).await;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+                }
+                let answer = if request.starts_with("GET /base/event ") {
+                    "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\":\"ready\"}\n\n"
+                } else {
+                    assert!(request.starts_with("GET /base/api/info "), "{request}");
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"up\":true}"
+                };
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let url = format!("https://localhost:{}/base", proxy.addr().port());
+        let mut target = HttpTarget::from_url(&url, None).unwrap();
+        let info = async |target: &HttpTarget| {
+            target
+                .request_json("GET", "/api/info", None, HTTP_TIMEOUT)
+                .await
+        };
+        // The certificate of the server is unknown to this machine.
+        let refused = info(&target).await.unwrap_err();
+        assert!(refused.contains("certificate"), "{refused}");
+        target.tls = Some(paseo_core::tls::client_config_with_roots(proxy.roots()).unwrap());
+        assert_eq!(info(&target).await.unwrap(), json!({"up": true}));
+        let mut events = target.connect_sse("/event").await.unwrap();
+        let event = events.next(HTTP_TIMEOUT).await;
+        assert_eq!(event, Some(json!({"type": "ready"})));
     }
 }

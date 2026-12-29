@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 5;
 
+/// The Explorer's pane. It is docked beside the split tree, whose ids count up from zero.
+pub(crate) const EXPLORER_PANE: u64 = 1 << 62;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitDirection {
@@ -28,6 +31,12 @@ pub struct WorkspaceLayout<P = Pane> {
     /// The pane that supporting views open in, once something did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_pane_id: Option<u64>,
+    /// The workspace's tabs that are in the Explorer. Its strip has their place between its own.
+    #[serde(skip, default = "Pane::explorer")]
+    pub(crate) explorer: Pane,
+    /// The pane that had the focus before the Explorer.
+    #[serde(skip)]
+    pub(super) main_pane_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +66,8 @@ impl Default for WorkspaceLayout {
             root: SplitNode::Pane(Pane::default()),
             focused_pane_id: 0,
             side_pane_id: None,
+            explorer: Pane::explorer(),
+            main_pane_id: 0,
         }
     }
 }
@@ -82,7 +93,14 @@ impl<P> SplitNode<P> {
 }
 
 impl Pane {
-    pub(super) fn select(&mut self, slot: Option<Slot>) {
+    pub(super) fn explorer() -> Self {
+        Self {
+            id: EXPLORER_PANE,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn select(&mut self, slot: Option<Slot>) {
         if self.selected == slot {
             return;
         }
@@ -116,7 +134,7 @@ impl Pane {
         }
     }
 
-    fn detach(&mut self, index: usize) -> Slot {
+    pub(crate) fn detach(&mut self, index: usize) -> Slot {
         let slot = self.slots.remove(index);
         self.history
             .retain(|s| s != &slot && self.slots.contains(s));
@@ -184,7 +202,7 @@ impl SplitNode {
         }
     }
 
-    pub(super) fn pane(&self, target: u64) -> Option<&Pane> {
+    pub(crate) fn pane(&self, target: u64) -> Option<&Pane> {
         match self.pane_node(target)? {
             Self::Pane(pane) => Some(pane),
             Self::Group { .. } => None,
@@ -224,7 +242,16 @@ impl SplitNode {
         }
     }
 
-    fn split(&mut self, target: u64, axis: SplitDirection, new_id: u64, depth: usize) -> bool {
+    /// Puts an empty pane next to `target`, `before` or after it. It takes `share` of its place.
+    fn split(
+        &mut self,
+        target: u64,
+        axis: SplitDirection,
+        before: bool,
+        share: f64,
+        new_id: u64,
+        depth: usize,
+    ) -> bool {
         let new_pane = || {
             Self::Pane(Pane {
                 id: new_id,
@@ -237,8 +264,16 @@ impl SplitNode {
                 *self = Self::Group {
                     id: new_id + 1,
                     direction: axis,
-                    children: vec![Self::Pane(old), new_pane()],
-                    sizes: vec![0.5, 0.5],
+                    children: if before {
+                        vec![new_pane(), Self::Pane(old)]
+                    } else {
+                        vec![Self::Pane(old), new_pane()]
+                    },
+                    sizes: if before {
+                        vec![share, 1.0 - share]
+                    } else {
+                        vec![1.0 - share, share]
+                    },
                 };
                 true
             }
@@ -251,15 +286,17 @@ impl SplitNode {
                 if *direction == axis
                     && let Some(i) = children.iter().position(|c| c.id() == target)
                 {
-                    children.insert(i + 1, new_pane());
-                    sizes[i] /= 2.0;
-                    sizes.insert(i + 1, sizes[i]);
+                    let at = if before { i } else { i + 1 };
+                    children.insert(at, new_pane());
+                    let new = sizes[i] * share;
+                    sizes[i] -= new;
+                    sizes.insert(at, new);
                     normalize(sizes);
                     return true;
                 }
                 children
                     .iter_mut()
-                    .any(|c| c.split(target, axis, new_id, depth + 1))
+                    .any(|c| c.split(target, axis, before, share, new_id, depth + 1))
             }
             _ => false,
         }
@@ -313,18 +350,67 @@ impl SplitNode {
 }
 
 impl WorkspaceLayout {
-    /// Leaves in display order, paired with whether each has keyboard focus.
+    /// Leaves in display order and the Explorer's pane once it has tabs, paired with whether each
+    /// has keyboard focus.
     pub fn panes(&self) -> impl Iterator<Item = (&Pane, bool)> {
+        let explorer = Some(&self.explorer).filter(|p| !p.slots.is_empty());
         self.root
             .leaves()
+            .chain(explorer)
             .map(|p| (p, self.focused_pane_id == p.id))
     }
 
-    pub fn focused(&self) -> &Pane {
-        self.root.pane(self.focused_pane_id).expect("focused leaf")
+    /// The open tab that opening `tab` shows: the first one of its content, or itself.
+    pub(crate) fn tab_showing(&self, tab: WorkspaceTab) -> WorkspaceTab {
+        let mut slots = self.panes().flat_map(|(pane, _)| &pane.slots);
+        let open = slots.find_map(|slot| match slot {
+            Slot::Other(open) if open.stands_for(&tab) => Some(open.clone()),
+            _ => None,
+        });
+        open.unwrap_or(tab)
     }
 
-    pub(super) fn pane_mut(&mut self, id: u64) -> Option<&mut Pane> {
+    /// Whether the workspace shows more than one pane, whose elements then carry their ids.
+    pub(crate) fn is_split(&self) -> bool {
+        matches!(self.root, SplitNode::Group { .. })
+            || !self.explorer.slots.is_empty()
+            || self.focused_pane_id == EXPLORER_PANE
+    }
+
+    pub(crate) fn pane(&self, id: u64) -> Option<&Pane> {
+        if id == EXPLORER_PANE {
+            return Some(&self.explorer);
+        }
+        self.root.pane(id)
+    }
+
+    pub fn focused(&self) -> &Pane {
+        self.pane(self.focused_pane_id).expect("focused leaf")
+    }
+
+    /// The focused pane, or the one that was before the Explorer. Tabs open here.
+    pub(crate) fn main_pane_id(&self) -> u64 {
+        if self.focused_pane_id != EXPLORER_PANE {
+            return self.focused_pane_id;
+        }
+        let first = || self.root.leaves().next().expect("a leaf").id;
+        let main = self.root.pane(self.main_pane_id);
+        main.map_or_else(first, |pane| pane.id)
+    }
+
+    pub(crate) fn main_mut(&mut self) -> &mut Pane {
+        self.pane_mut(self.main_pane_id()).expect("main leaf")
+    }
+
+    pub(crate) fn focus(&mut self, id: u64) {
+        self.main_pane_id = self.main_pane_id();
+        self.focused_pane_id = id;
+    }
+
+    pub(crate) fn pane_mut(&mut self, id: u64) -> Option<&mut Pane> {
+        if id == EXPLORER_PANE {
+            return Some(&mut self.explorer);
+        }
         match self.root.node_mut(id)? {
             SplitNode::Pane(pane) => Some(pane),
             _ => None,
@@ -335,7 +421,11 @@ impl WorkspaceLayout {
         self.pane_mut(self.focused_pane_id).expect("focused leaf")
     }
 
-    pub(super) fn remove_pane(&mut self, id: u64) -> Option<Pane> {
+    pub(crate) fn remove_pane(&mut self, id: u64) -> Option<Pane> {
+        if id == EXPLORER_PANE {
+            self.focused_pane_id = self.main_pane_id();
+            return Some(std::mem::replace(&mut self.explorer, Pane::explorer()));
+        }
         let (removed, fallback) = self.root.remove(id)?;
         if id == self.focused_pane_id {
             self.focused_pane_id = fallback;
@@ -349,14 +439,16 @@ impl WorkspaceLayout {
     /// empty composer can already occupy a pane without any explicit slots.
     pub(crate) fn update_panes(&mut self, mut update: impl FnMut(&mut Pane)) -> Vec<u64> {
         let mut emptied = Vec::new();
-        self.root.for_each_pane_mut(&mut |pane| {
+        let mut update = |pane: &mut Pane| {
             let occupied = !pane.slots.is_empty();
             update(pane);
             pane.repair_selection();
             if occupied && pane.slots.is_empty() {
                 emptied.push(pane.id);
             }
-        });
+        };
+        self.root.for_each_pane_mut(&mut update);
+        update(&mut self.explorer);
         for &id in &emptied {
             self.remove_pane(id);
         }
@@ -469,10 +561,28 @@ impl State {
             return None;
         }
         let layout = self.selected_workspace_layout()?;
-        if layout.focused_pane_id != *id {
+        if layout.main_pane_id() != *id {
             return None;
         }
         layout.root.pane_node(*id)
+    }
+
+    /// The pane that shows alone: the one with the focus in the focus mode and in a narrow window
+    /// (upstream `resolveSplitLayoutRoot`).
+    fn lone_pane(&self) -> Option<u64> {
+        let alone = self.focus_mode() || self.narrow_window.get() == Some(true);
+        let layout = self.selected_workspace_layout().filter(|_| alone)?;
+        Some(layout.main_pane_id())
+    }
+
+    /// The part of the split tree that is on screen.
+    pub(crate) fn shown_root(&self) -> Option<&SplitNode> {
+        let layout = self.selected_workspace_layout()?;
+        let shown = match self.lone_pane() {
+            Some(id) => layout.root.pane_node(id),
+            None => self.maximized_pane(),
+        };
+        Some(shown.unwrap_or(&layout.root))
     }
 
     pub(crate) fn toggle_pane_maximized(&mut self, id: u64) {
@@ -486,10 +596,45 @@ impl State {
         }
     }
 
-    pub fn visible_agent_ids(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn focused_pane_id(&self) -> Option<u64> {
+        Some(self.selected_workspace_layout()?.focused_pane_id)
+    }
+
+    /// The pane of the selected workspace that has the tab.
+    pub(crate) fn pane_of(&self, slot: &Slot) -> Option<u64> {
+        let mut panes = self.selected_workspace_layout()?.panes();
+        panes
+            .find(|(pane, _)| pane.slots.contains(slot))
+            .map(|(pane, _)| pane.id)
+    }
+
+    /// The panes of the selected workspace, without the Explorer's while something else shows
+    /// there.
+    pub(crate) fn viewed_panes(&self) -> impl Iterator<Item = (&Pane, bool)> {
+        let explorer = self.explorer_shows_slot();
+        let alone = self.lone_pane();
         self.selected_workspace_layout()
             .into_iter()
-            .flat_map(|layout| self.maximized_pane().unwrap_or(&layout.root).leaves())
+            .flat_map(|layout| layout.panes())
+            .filter(move |(pane, _)| match pane.id {
+                EXPLORER_PANE => explorer,
+                id => alone.is_none_or(|alone| alone == id),
+            })
+    }
+
+    pub(crate) fn visible_panes(&self) -> impl Iterator<Item = &Pane> {
+        let explorer = self
+            .selected_workspace_layout()
+            .map(|layout| &layout.explorer)
+            .filter(|_| self.explorer_shows_slot());
+        self.shown_root()
+            .into_iter()
+            .flat_map(SplitNode::leaves)
+            .chain(explorer)
+    }
+
+    pub fn visible_agent_ids(&self) -> impl Iterator<Item = &str> {
+        self.visible_panes()
             .filter_map(|p| p.selected.as_ref()?.listed_agent())
     }
 
@@ -528,12 +673,17 @@ impl State {
             PaneDirection::Down => SplitDirection::Vertical,
             _ => return false,
         };
+        self.leave_explorer();
         let workspace = self.selected_workspace.clone();
         let Some(layout) = self.workspace_tabs.get_mut(&workspace) else {
             return false;
         };
         let max = layout.root.max_id();
-        if max > u64::MAX - 2 || !layout.root.split(layout.focused_pane_id, axis, max + 1, 1) {
+        if max > u64::MAX - 2
+            || !layout
+                .root
+                .split(layout.focused_pane_id, axis, false, 0.5, max + 1, 1)
+        {
             return false;
         }
         self.keep_implicit_composer();
@@ -550,7 +700,7 @@ impl State {
         self.workspace_tabs
             .get_mut(&self.selected_workspace)
             .unwrap()
-            .focused_pane_id = id;
+            .focus(id);
         self.selected_agent.clear();
         self.tab_actions = Default::default();
         self.tab_drag = None;
@@ -558,9 +708,12 @@ impl State {
 
     /// The pane at the workspace's right edge where supporting views open, made when there is
     /// none (upstream `ensureSidePane`). A new one is empty: the caller gives it a tab.
-    pub(super) fn ensure_side_pane(&mut self) -> Option<u64> {
-        let workspace = self.selected_workspace.clone();
-        let layout = self.workspace_tabs.entry(workspace.clone()).or_default();
+    pub(crate) fn ensure_side_pane(&mut self) -> Option<u64> {
+        self.ensure_side_pane_of(&self.selected_workspace.clone())
+    }
+
+    pub(crate) fn ensure_side_pane_of(&mut self, workspace: &str) -> Option<u64> {
+        let layout = self.workspace_tabs.entry(workspace.to_owned()).or_default();
         if let Some(id) = layout.side_pane_id {
             return Some(id);
         }
@@ -568,9 +721,11 @@ impl State {
         if max > u64::MAX - 2 || layout.root.depth() >= MAX_DEPTH {
             return None;
         }
-        self.keep_implicit_composer();
-        self.forget_pane_toolbar_density(&workspace, max + 1);
-        let layout = self.workspace_tabs.get_mut(&workspace)?;
+        if workspace == self.selected_workspace {
+            self.keep_implicit_composer();
+        }
+        self.forget_pane_toolbar_density(workspace, max + 1);
+        let layout = self.workspace_tabs.get_mut(workspace)?;
         let main = std::mem::replace(&mut layout.root, SplitNode::Pane(Pane::default()));
         layout.root = SplitNode::Group {
             id: max + 2,
@@ -596,7 +751,7 @@ impl State {
             return;
         }
         let open = |slot: &Slot| {
-            slot == tab || slot.agent_id().is_some() && slot.agent_id() == tab.agent_id()
+            slot.stands_for(tab) || slot.agent_id().is_some() && slot.agent_id() == tab.agent_id()
         };
         let layout = self.selected_workspace_layout();
         if layout.is_some_and(|l| l.panes().any(|(pane, _)| pane.slots.iter().any(open))) {
@@ -623,8 +778,10 @@ impl State {
     pub(crate) fn move_to_side_pane(&mut self, tab: &Slot) {
         self.focus_side_pane_for(tab);
         let owner = self.selected_workspace_layout().and_then(|layout| {
-            let (pane, _) = layout.panes().find(|(pane, _)| pane.slots.contains(tab))?;
-            Some((pane.id, pane.slots.iter().position(|slot| slot == tab)?))
+            layout.panes().find_map(|(pane, _)| {
+                let index = pane.slots.iter().position(|slot| slot.stands_for(tab))?;
+                Some((pane.id, index))
+            })
         });
         let Some((source, index)) = owner else {
             return;
@@ -643,7 +800,7 @@ impl State {
         if emptied {
             layout.remove_pane(source);
         }
-        layout.focused_pane_id = side;
+        layout.focus(side);
         let pane = layout.focused_mut();
         pane.slots.push(slot.clone());
         pane.select(Some(slot));
@@ -654,7 +811,7 @@ impl State {
     }
 
     /// Gives the composer of a pane without tabs one of its own, so that it stays with the pane.
-    fn keep_implicit_composer(&mut self) {
+    pub(super) fn keep_implicit_composer(&mut self) {
         let layout = self.selected_workspace_layout();
         if layout.is_some_and(|layout| layout.focused().slots.is_empty()) {
             let key = ComposerDraftKey::empty_workspace(&self.selected_workspace);
@@ -691,15 +848,28 @@ impl State {
         let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) else {
             return false;
         };
-        if id == layout.focused_pane_id || layout.root.pane(id).is_none() {
+        if id == layout.focused_pane_id || layout.pane(id).is_none() {
             return false;
         }
-        layout.focused_pane_id = id;
+        layout.focus(id);
+        if id == EXPLORER_PANE {
+            self.show_explorer_slot();
+        }
         self.pane_changed();
         true
     }
 
+    /// Gives the keys back to the pane that had them before the Explorer.
+    pub(crate) fn leave_explorer(&mut self) {
+        if let Some(layout) = self.selected_workspace_layout()
+            && layout.focused_pane_id == EXPLORER_PANE
+        {
+            self.focus_pane(layout.main_pane_id());
+        }
+    }
+
     pub fn focus_adjacent_pane(&mut self, direction: PaneDirection) -> bool {
+        self.leave_explorer();
         self.selected_workspace_layout()
             .and_then(|l| l.adjacent(direction))
             .is_some_and(|id| self.focus_pane(id))
@@ -707,11 +877,11 @@ impl State {
 
     // A Rust new-agent tab can own real work. Only a pristine one stands in
     // for upstream's disposable new_tab.
-    fn placeholder(&self, pane: &Pane) -> Option<ComposerDraftKey> {
+    pub(super) fn placeholder(&self, workspace: &str, pane: &Pane) -> Option<ComposerDraftKey> {
         let [Slot::Other(WorkspaceTab::NewAgent { id })] = pane.slots.as_slice() else {
             return None;
         };
-        let key = ComposerDraftKey::draft_tab(&self.selected_workspace, *id);
+        let key = ComposerDraftKey::draft_tab(workspace, *id);
         (self.pristine_draft(&key) && !self.compose.creating.contains_key(&key)).then_some(key)
     }
 
@@ -728,6 +898,7 @@ impl State {
     }
 
     pub fn move_active_tab_to_adjacent_pane(&mut self, direction: PaneDirection) -> bool {
+        self.leave_explorer();
         let Some(layout) = self.selected_workspace_layout() else {
             return false;
         };
@@ -743,21 +914,58 @@ impl State {
         let Some(index) = layout.focused().slots.iter().position(|s| s == &active) else {
             return false;
         };
-        if self.placeholder(layout.focused()).is_some() {
+        let (workspace, source) = (self.selected_workspace.clone(), layout.focused_pane_id);
+        if self.placeholder(&workspace, layout.focused()).is_some() {
             return self.close_pane();
         }
-        let placeholder = layout.root.pane(target).and_then(|p| self.placeholder(p));
-        let layout = self
-            .workspace_tabs
-            .get_mut(&self.selected_workspace)
-            .unwrap();
-        let source = layout.focused_pane_id;
-        let slot = layout.focused_mut().detach(index);
-        let emptied = layout.focused().slots.is_empty();
+        self.move_slot(&workspace, source, index, target, None);
+        true
+    }
+
+    /// Clears a pane whose only tab stands in for the one that comes now. The draft that it was
+    /// is let go once the pane shows the other one.
+    pub(super) fn take_placeholder(
+        &mut self,
+        workspace: &str,
+        pane: u64,
+    ) -> Option<ComposerDraftKey> {
+        let layout = self.workspace_tabs.get_mut(workspace)?;
+        let key = layout.pane(pane).cloned();
+        let key = self.placeholder(workspace, &key?)?;
+        let layout = self.workspace_tabs.get_mut(workspace)?;
+        let pane = layout.pane_mut(pane)?;
+        pane.slots.clear();
+        pane.history.clear();
+        pane.selected = None;
+        Some(key)
+    }
+
+    pub(super) fn forget_placeholder(&mut self, key: &ComposerDraftKey) {
+        self.compose.forget_draft(key);
+        self.parked_composers.remove(key);
+        self.compose.fullscreen_owners.remove(key);
+    }
+
+    /// Moves a tab to another pane and focuses it there, `before` one of its tabs or at the end.
+    pub(crate) fn move_slot(
+        &mut self,
+        workspace: &str,
+        source: u64,
+        index: usize,
+        target: u64,
+        before: Option<&Slot>,
+    ) {
+        let layout = self.workspace_tabs.get(workspace).expect("source layout");
+        let pane = layout.pane(target);
+        let placeholder = pane.and_then(|pane| self.placeholder(workspace, pane));
+        let layout = self.workspace_tabs.get_mut(workspace).unwrap();
+        let pane = layout.pane_mut(source).expect("source pane");
+        let slot = pane.detach(index);
+        let emptied = pane.slots.is_empty();
         if emptied {
             layout.remove_pane(source);
         }
-        layout.focused_pane_id = target;
+        layout.focus(target);
         let pane = layout.focused_mut();
         if let Some(key) = placeholder {
             pane.slots.clear();
@@ -765,24 +973,51 @@ impl State {
             self.parked_composers.remove(&key);
             self.compose.fullscreen_owners.remove(&key);
         }
-        pane.slots.push(slot.clone());
+        let place = pane.slots.iter().position(|open| Some(open) == before);
+        pane.slots
+            .insert(place.unwrap_or(pane.slots.len()), slot.clone());
         pane.select(Some(slot));
         if emptied {
-            let ws = self.selected_workspace.clone();
-            self.forget_pane_toolbar_density(&ws, source);
+            self.forget_pane_toolbar_density(workspace, source);
         }
-        self.pane_changed();
-        true
+        if workspace == self.selected_workspace {
+            self.pane_changed();
+        }
+    }
+
+    /// Makes an empty pane at a side of `target` for a tab that comes there. It takes `share` of
+    /// its place.
+    pub(crate) fn split_beside(
+        &mut self,
+        workspace: &str,
+        target: u64,
+        side: PaneDirection,
+        share: f64,
+    ) -> Option<u64> {
+        let axis = match side {
+            PaneDirection::Left | PaneDirection::Right => SplitDirection::Horizontal,
+            PaneDirection::Up | PaneDirection::Down => SplitDirection::Vertical,
+        };
+        let before = matches!(side, PaneDirection::Left | PaneDirection::Up);
+        let layout = self.workspace_tabs.get_mut(workspace)?;
+        let max = layout.root.max_id();
+        let split = |root: &mut SplitNode| root.split(target, axis, before, share, max + 1, 1);
+        if max >= EXPLORER_PANE - 2 || !split(&mut layout.root) {
+            return None;
+        }
+        self.forget_pane_toolbar_density(workspace, max + 1);
+        Some(max + 1)
     }
 
     pub fn close_pane(&mut self) -> bool {
+        self.leave_explorer();
         let Some(layout) = self.selected_workspace_layout() else {
             return false;
         };
-        if layout.panes().nth(1).is_none() {
+        if matches!(layout.root, SplitNode::Pane(_)) {
             return false;
         }
-        let placeholder = self.placeholder(layout.focused());
+        let placeholder = self.placeholder(&self.selected_workspace, layout.focused());
         if placeholder.is_none() && !layout.focused().slots.is_empty() {
             return crate::tab_menu::request_pane_close(self);
         }
@@ -891,6 +1126,57 @@ mod tests {
         assert!(!s.can_maximize_pane());
         s.toggle_focus_mode();
         assert!(s.maximized_pane().is_none());
+    }
+
+    #[test]
+    fn only_the_focused_pane_shows_in_the_focus_mode_and_in_a_narrow_window() {
+        let shown = |s: &State| {
+            let agents = |slots: Vec<Option<&Slot>>| -> Vec<String> {
+                let agents = slots
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|slot| slot.agent_id());
+                agents.map(str::to_owned).collect()
+            };
+            let visible = agents(s.visible_panes().map(|p| p.selected.as_ref()).collect());
+            let viewed = agents(s.viewed_panes().map(|(p, _)| p.selected.as_ref()).collect());
+            assert_eq!(visible, viewed);
+            visible
+        };
+        let mut s = two_agents();
+        assert_eq!(shown(&s), [B, A]);
+        s.toggle_focus_mode();
+        assert_eq!(shown(&s), [A]);
+        // The focus takes the view along.
+        assert!(s.focus_adjacent_pane(Left));
+        assert_eq!(shown(&s), [B]);
+        s.toggle_focus_mode();
+        assert_eq!(shown(&s), [B, A]);
+
+        let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let panes: Vec<_> = rt
+            .state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .collect();
+        let keys: Vec<_> = panes[..2]
+            .iter()
+            .map(|(p, _)| format!("pane-{}", p.id))
+            .collect();
+        let on_screen = |rt: &rune::Runtime<State>| -> Vec<bool> {
+            keys.iter().map(|key| rt.find(key).is_some()).collect()
+        };
+        assert_eq!(on_screen(&rt), [true, true]);
+        rt.update(|s, _| s.toggle_focus_mode());
+        rt.frame(0.);
+        assert_eq!(on_screen(&rt), [true, false]);
+        rt.update(|s, _| s.toggle_focus_mode());
+        rt.set_viewport((590., 800.), 1.);
+        rt.frame(0.);
+        assert_eq!(on_screen(&rt), [true, false]);
+        assert_eq!(shown(&rt.state), [B]);
     }
 
     #[test]

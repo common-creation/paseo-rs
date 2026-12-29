@@ -177,6 +177,208 @@ async fn a_paired_client_talks_to_the_daemon_and_the_relay_learns_nothing() {
 }
 
 #[tokio::test]
+async fn a_pairing_link_replaces_a_saved_host_only_once_it_works() {
+    let Setup {
+        relay,
+        daemon,
+        _home,
+    } = start(enabled(true), |_| {}).await;
+    until(|| relay.is_daemon_waiting()).await;
+    let home = tempfile::tempdir().unwrap();
+    let manager = start_daemon_with_options(daemon_config(&home), Default::default())
+        .await
+        .unwrap();
+    let stored = || {
+        let rows = std::fs::read(home.path().join("hosts.json")).unwrap();
+        let rows: Value = serde_json::from_slice(&rows).unwrap();
+        rows[0]["connection"].as_str().unwrap().to_owned()
+    };
+    let offer = offer(&daemon).await;
+    let mut saved = offer.clone();
+    saved.protected = true;
+    let saved = saved.uri(Some("secret"));
+    let add = json!({"type": "hosts.add.request", "input": {"connection": saved}});
+    let id = call(&manager, add).await["host"]["registrationId"].clone();
+    let update = async |link: String, replace: bool| {
+        let patch = json!({"connection": link, "replaceIdentity": replace, "pairing": true});
+        let update = json!({"type": "hosts.update.request", "registrationId": id, "patch": patch});
+        call(&manager, update).await
+    };
+
+    let mut nowhere = offer.clone();
+    nowhere.relay.endpoint = "127.0.0.1:1".into();
+    let mut stranger = offer.clone();
+    stranger.daemon_public_key_b64 = paseo_relay::DaemonKeyPair::generate()
+        .unwrap()
+        .public_key_b64()
+        .to_owned();
+    for (link, replace, code) in [
+        (nowhere.uri(None), false, "host_offline"),
+        // The daemon hangs up on whoever has another key for it.
+        (stranger.uri(None), true, "host_offline"),
+        (
+            format!("tcp://{}", daemon.local_addr()),
+            false,
+            "invalid_connection",
+        ),
+    ] {
+        let answer = update(link, replace).await;
+        assert_eq!(answer["code"], code, "{answer}");
+        assert_eq!(stored(), saved);
+    }
+
+    // The saved host is another daemon than the one of the link.
+    until(|| {
+        let rows = std::fs::read(home.path().join("hosts.json")).unwrap();
+        let rows: Value = serde_json::from_slice(&rows).unwrap();
+        rows[0]["serverId"] == offer.server_id.as_str()
+    })
+    .await;
+    let mut other = offer.clone();
+    other.server_id = "srv_other".into();
+    let answer = update(other.uri(None), false).await;
+    assert_eq!(answer["code"], "server_id_mismatch", "{answer}");
+    assert_eq!(stored(), saved);
+
+    let mut moved = offer.clone();
+    moved.relay.endpoint = format!("localhost:{}", relay.addr.port());
+    let answer = update(moved.uri(None), false).await;
+    assert!(answer["host"].is_object(), "{answer}");
+    moved.protected = true;
+    assert_eq!(stored(), moved.uri(Some("secret")));
+    // Another identity never gets the password.
+    let answer = update(offer.uri(None), true).await;
+    assert!(answer["host"].is_object(), "{answer}");
+    assert_eq!(stored(), offer.uri(None));
+    shutdown_cleanly(manager).await;
+    shutdown_cleanly(daemon).await;
+}
+
+#[tokio::test]
+async fn a_pairing_link_adds_a_way_to_a_saved_host() {
+    let Setup {
+        relay,
+        daemon,
+        _home,
+    } = start(enabled(true), |_| {}).await;
+    until(|| relay.is_daemon_waiting()).await;
+    let home = tempfile::tempdir().unwrap();
+    let manager = start_daemon_with_options(daemon_config(&home), Default::default())
+        .await
+        .unwrap();
+    let hosts = async || {
+        let list = json!({"type": "hosts.list.request"});
+        call(&manager, list).await["directory"]["hosts"].clone()
+    };
+    let settled = async |condition: &dyn Fn(&Value) -> bool| {
+        bounded(async {
+            loop {
+                let hosts = hosts().await;
+                if condition(&hosts) {
+                    return hosts;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    };
+    let add = async |connection: &str| {
+        let add = json!({"type": "hosts.add.request", "input": {"connection": connection}});
+        call(&manager, add).await["host"]["registrationId"].clone()
+    };
+    let update = async |id: &Value, patch: Value| {
+        let update = json!({"type": "hosts.update.request", "registrationId": id, "patch": patch});
+        call(&manager, update).await
+    };
+    let offer = offer(&daemon).await;
+    let direct = format!("tcp://{}", daemon.local_addr());
+    let link = offer.description();
+
+    // The same daemon twice: the second is refused until a link brings them together.
+    let first = add(&direct).await;
+    settled(&|hosts| hosts[0]["status"] == "online").await;
+    let second = add(&offer.uri(None)).await;
+    settled(&|hosts| hosts[1]["error"]["code"] == "duplicate_host").await;
+    let pairing = json!({"connection": offer.uri(None), "pairing": true});
+    let named = json!({"label": "Named"});
+    update(&first, named).await;
+    let answer = update(&second, pairing).await;
+    assert_eq!(answer["host"]["routes"], json!([link, direct]), "{answer}");
+    assert_eq!(answer["host"]["label"], "Named");
+    let merged = settled(&|hosts| hosts[0]["status"] == "online").await;
+    assert_eq!(merged.as_array().unwrap().len(), 1, "{merged}");
+    assert_eq!(merged[0]["registrationId"], second);
+    assert_eq!(update(&first, json!({})).await["code"], "host_unknown");
+
+    // It finds the way that still works, also after a restart.
+    let nowhere = json!({"connection": "tcp://127.0.0.1:1"});
+    let rows = home.path().join("hosts.json");
+    shutdown_cleanly(manager).await;
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&rows).unwrap()).unwrap();
+    saved[0]["others"] = json!([direct]);
+    saved[0]["connection"] = nowhere["connection"].clone();
+    std::fs::write(&rows, saved.to_string()).unwrap();
+    let manager = start_daemon_with_options(daemon_config(&home), Default::default())
+        .await
+        .unwrap();
+    let found = bounded(async {
+        loop {
+            let list = json!({"type": "hosts.list.request"});
+            let host = call(&manager, list).await["directory"]["hosts"][0].clone();
+            if host["status"] == "online" {
+                return host;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(found["targetDescription"], direct);
+
+    // Another way leaves the connection alone that is in use.
+    let patch = json!({"connection": offer.uri(None), "pairing": true, "enabled": true});
+    let update = json!({"type": "hosts.update.request", "registrationId": second, "patch": patch});
+    let more = call(&manager, update).await["host"].clone();
+    assert_eq!(more["routes"][0], link, "{more}");
+    assert_eq!(more["status"], "online");
+    assert_eq!(more["connectedAt"], found["connectedAt"]);
+    assert_eq!(more["targetDescription"], direct);
+
+    let drop = async |name: &str| {
+        let patch = json!({"removeRoute": name});
+        let update =
+            json!({"type": "hosts.update.request", "registrationId": second, "patch": patch});
+        call(&manager, update).await
+    };
+    drop("tcp://127.0.0.1:1").await;
+    // A new password is for all ways.
+    let patch = json!({"connection": offer.uri(Some("new")), "pairing": true});
+    let update = json!({"type": "hosts.update.request", "registrationId": second, "patch": patch});
+    call(&manager, update).await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(&rows).unwrap()).unwrap();
+    assert_eq!(
+        saved[0]["others"],
+        json!([format!("{direct}?password=new")])
+    );
+    bounded(async {
+        loop {
+            let list = json!({"type": "hosts.list.request"});
+            let hosts = call(&manager, list).await["directory"]["hosts"].clone();
+            if hosts[0]["status"] == "online" {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let left = drop(&link).await;
+    assert_eq!(left["host"]["routes"], Value::Null, "{left}");
+    assert_eq!(left["host"]["status"], "online");
+    assert_eq!(drop(&direct).await["code"], "invalid_connection");
+    shutdown_cleanly(manager).await;
+    shutdown_cleanly(daemon).await;
+}
+
+#[tokio::test]
 async fn the_relay_is_switched_on_and_off_while_the_daemon_runs() {
     let Setup {
         relay,

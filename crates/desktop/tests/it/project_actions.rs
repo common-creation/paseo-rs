@@ -72,6 +72,7 @@ pub(super) fn spawn_bridge(home: &std::path::Path) -> BridgeHandle {
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )
@@ -105,7 +106,7 @@ async fn add_project_suggests_and_registers_empty_projects() {
             .unwrap();
         result.recv_timeout(TIMEOUT).unwrap()
     };
-    let AddProjectResult::Recent(recent) = request(AddProjectAction::Recent).unwrap() else {
+    let AddProjectResult::Recent(recent) = request(AddProjectAction::Recent(None)).unwrap() else {
         panic!("expected recent projects")
     };
     assert_eq!(recent.len(), 1);

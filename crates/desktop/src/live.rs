@@ -16,7 +16,8 @@ use crate::state::{
 };
 use crate::{composer, editors, sidebar_actions};
 
-const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// Longer than the bridge waits for its daemon.
+const QUIT_WAIT: Duration = Duration::from_secs(18);
 /// The outer limit on quitting, long enough to install an update. Everything else in
 /// `quit_cleanup` has its own, shorter limit.
 pub(crate) const QUIT_DEADLINE: Duration = Duration::from_secs(60);
@@ -54,7 +55,7 @@ pub(crate) fn onboarding_store_readable(path: &std::path::Path) -> bool {
     }
 }
 
-/// Only the primary window owns the notification click waker: it lives for the whole app, so a
+/// Only the primary window owns the notification click waker: its state lives for the whole app, so a
 /// project window closing later cannot leave a dead waker behind.
 fn registers_click_waker(role: WindowRole) -> bool {
     role == WindowRole::Primary
@@ -68,18 +69,21 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
     state.enter_live_mode();
     state.attention.enable_os_notifications();
-    let role = if state.initial_project.is_some() {
-        WindowRole::Project
-    } else {
-        WindowRole::Primary
-    };
+    state.attention.track_permission(waker.clone());
+    let role = state.quit_guard.role;
+    state.cli_install = crate::cli_install::CliInstall::find();
     if registers_click_waker(role) {
         crate::notifications::set_click_waker(waker.clone());
+        #[cfg(unix)]
+        crate::quit_on_signals(waker.clone());
     }
     state.compose.set_waker(waker.clone());
     state.editors.clear();
     state.preferred_editor = None;
-    let options = BridgeOptions::default();
+    let options = BridgeOptions {
+        keep_daemon: state.keep_daemon.clone(),
+        ..Default::default()
+    };
     state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
@@ -218,7 +222,9 @@ fn browser_host_availability_is_per_window() {
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     state.prune_workspace_browsers(true);
     let mut changed = composer::poll_lightbox(&mut state.compose);
+    crate::windows::poll(state, tx);
     changed |= crate::notifications::drain_click(state, tx);
+    changed |= crate::notifications::poll_permission(state);
     let (expired, next_load) = state.poll_browser_loads();
     changed |= expired;
     if let Some(remaining) = next_load {
@@ -240,6 +246,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::sidebar_rows::poll_finder(state, tx);
     changed |= crate::sidebar_actions::poll_editor_launches(state);
     changed |= crate::updates::flow::poll(state, tx);
+    changed |= crate::changelog::poll(state, tx);
     if !state.pending_editors.is_empty() {
         tx.wake_after(Duration::from_millis(50));
     }
@@ -326,15 +333,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 result,
             } => crate::notifications::remote_cleared(state, &server_id, &agent_id, result),
-            BridgeEvent::ForgeSupported(supported) => {
-                state.forge_search = supported;
-                if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
-                {
-                    crate::state::set_open_menu(state, None);
-                }
-            }
             BridgeEvent::AttachmentResults(id, results) => {
-                composer::search::finish(state, id, results)
+                if !composer::auto_attach::finish(state, &id, &results) {
+                    composer::search::finish(state, id, results)
+                }
             }
             BridgeEvent::QueueSupported(supported) => {
                 state.queue_supported = supported;
@@ -412,9 +414,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
                 endpoint,
                 connect_listen,
-                local_daemon: _,
+                local_daemon,
                 home,
             } => {
+                if local_daemon {
+                    state.row_actions.own_daemon = Some(server_id.clone());
+                }
                 state.connect_drafts(&server_id, &endpoint);
                 state.connect_layout(&server_id, &endpoint);
                 state.supports_rewind = supports_rewind;
@@ -448,6 +453,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::ActivityLog { server_id, payload } => {
                 state.support.activity(&server_id, *payload);
+            }
+            BridgeEvent::HostLatency { server_id, latency } => {
+                match latency {
+                    Some(latency) => state.host_latency.insert(server_id, latency),
+                    None => state.host_latency.remove(&server_id),
+                };
             }
             BridgeEvent::DiagnosticsLatency {
                 server_id,
@@ -729,6 +740,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 repo_root,
                 result,
             } => {
+                if let Ok((config, _)) = &result {
+                    crate::worktree_callout::config_received(state, &server_id, &repo_root, config);
+                }
                 state.apply_project_config(&server_id, &repo_root, result);
             }
             BridgeEvent::RemoteSettings {
@@ -767,6 +781,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             settings.error = Some(error);
                         }
                     }
+                    if state.page == crate::state::Page::Settings
+                        && state.settings_section == crate::state::SettingsSection::Tools
+                    {
+                        state.refresh_skills();
+                    }
                 }
                 // Remote settings can supply the host features a pending browser tab waits for (#652).
                 state.retry_pending_browser_proxies();
@@ -800,8 +819,31 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     {
                         settings.select(Some(added_id));
                     }
+                    let mut entries = entries;
+                    // A refresh empties a provider's models until it answers.
+                    if let (Ok(entries), Some(Ok(shown))) = (&mut entries, &state.host_providers) {
+                        for entry in entries {
+                            if entry.status == "loading"
+                                && entry.models.is_empty()
+                                && let Some(shown) = shown.iter().find(|shown| shown.id == entry.id)
+                            {
+                                entry.models.clone_from(&shown.models);
+                            }
+                        }
+                    }
                     state.host_providers = Some(entries);
                 }
+            }
+            BridgeEvent::ProviderReport { request_id, text } => {
+                if let Some(report) = &mut state.provider_settings.report
+                    && report.request_id.as_ref() == Some(&request_id)
+                {
+                    report.request_id = None;
+                    report.text = Some(text);
+                }
+            }
+            BridgeEvent::ResumeCommand(command) => {
+                crate::tab_menu::copy_resume_command(state, tx, command);
             }
             BridgeEvent::ConnectedHosts { server_id, result } => {
                 if let Ok(directory) = &result
@@ -879,6 +921,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::ConnectionChanged(status) => {
+                state.support.log_connection(&status);
                 state.pending_timeline_link = None;
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 if let Some(refusal) = &mut state.refusal
@@ -911,8 +954,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 // A new session opens its own terminal connection.
                 crate::terminal::disconnected(state);
+                if let ConnectionStatus::Connected { endpoint }
+                | ConnectionStatus::Connecting { endpoint } = &status
+                {
+                    state.last_endpoint = Some(endpoint.clone());
+                }
                 state.connection = status;
                 if !connected {
+                    state.host_latency.clear();
                     state.remote_settings = Default::default();
                     state.mcp_disconnected();
                     state.remote_agent_disconnected();
@@ -925,6 +974,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     use crate::state::SettingsSection;
                     crate::state::confirm_daemon_restart(state);
+                    if crate::host_route::picker_open(state) {
+                        crate::host_route::measure(state);
+                    }
                     if state.page == crate::state::Page::Settings
                         && state.settings_section == SettingsSection::Providers
                     {
@@ -944,7 +996,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     if state.page == crate::state::Page::Schedules {
                         state.schedules_refresh();
                     }
-                    state.onboarding = state.onboarding_decision();
+                    state.decide_onboarding();
                     composer::retry_message_images(state);
                     state.reconnect_explorer();
                     composer::retry_uploads(state);
@@ -966,7 +1018,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         &[&reason],
                     ));
                     state.requested_rows.clear();
-                    state.clear_plugin_snapshots();
+                    state.hold_plugin_snapshots();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                     state.fail_explorer(&reason);
@@ -1047,7 +1099,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.projects = projects;
                 // The bridge emits Projects only after the initial workspace listing.
                 state.projects_loaded = true;
-                state.onboarding = state.onboarding_decision();
+                composer::form_host::place(state);
+                state.decide_onboarding();
             }
             BridgeEvent::WorkspacePinFinished {
                 workspace_id,
@@ -1176,16 +1229,34 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::HistoryFailed {
                 request_id,
                 message,
-            } => sidebar_actions::history_failed(state, &request_id, message),
-            BridgeEvent::HistoryRefreshed { request_id } => {
-                sidebar_actions::reconcile_history_open(state, Some(&request_id))
+            } => {
+                if !crate::tab_menu::reloaded(state, &request_id, Err(&message))
+                    && !crate::closed_tabs::failed(state, &request_id, &message)
+                {
+                    sidebar_actions::history_failed(state, &request_id, message);
+                }
             }
-            BridgeEvent::UsageReports { reports } => {
+            BridgeEvent::HistoryRefreshed {
+                request_id,
+                diverged,
+            } => {
+                if !crate::tab_menu::reloaded(state, &request_id, Ok(diverged))
+                    && !crate::closed_tabs::refreshed(state, &request_id, diverged)
+                {
+                    sidebar_actions::reconcile_history_open(state, Some(&request_id));
+                }
+            }
+            // The host being left still answers until the switch is done.
+            BridgeEvent::UsageReports { .. } | BridgeEvent::UsageFailed { .. }
+                if state.pending_host_switch.is_some() => {}
+            BridgeEvent::UsageReports { reports, complete } => {
                 state.usage_reports = reports;
                 state.usage_error = None;
+                state.usage_settled |= complete;
             }
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
+                state.usage_settled = true;
             }
             BridgeEvent::AgentUsageReport {
                 agent,
@@ -1245,8 +1316,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::AgentTimelineCurrent { agent_id } => {
                 let page = state.timeline_pages.entry(agent_id).or_default();
-                page.history_ready = true;
-                page.load = TimelineLoad::Idle;
+                page.synced();
             }
             BridgeEvent::AgentTimelineFailed {
                 agent_id,
@@ -1393,7 +1463,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.request_plugin_update_preview();
                 }
             }
-            BridgeEvent::PluginListUnavailable => state.plugins_listed = true,
+            BridgeEvent::PluginListUnavailable => {
+                state.plugins_listed = true;
+                state.plugin_list_failed = true;
+                state.drop_gone_plugins();
+            }
             BridgeEvent::PluginSidebarView(event) => {
                 crate::plugin_sidebar_view::apply(state, event);
             }
@@ -1527,6 +1601,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.compose.toast = Some(composer::Toast::new(toast));
                 }
             }
+            BridgeEvent::PluginLayoutCall(call) => state.answer_plugin_layout(*call),
             BridgeEvent::PluginComposerCall(call) => {
                 if !state.plugin_on_display(&call.plugin_id) {
                     let error = "The plugin's host is not displayed.";
@@ -1548,6 +1623,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 agent_panel,
                 location,
+                launch,
             } => {
                 crate::state::open_requested_panel(
                     state,
@@ -1557,6 +1633,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     agent_id.as_deref(),
                     agent_panel,
                     &location,
+                    launch,
                 );
             }
             BridgeEvent::PluginPanelsUpdated { plugins } => {
@@ -1566,6 +1643,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.update_host_plugins(&server_id, update)
             }
             BridgeEvent::Error { title, message } => {
+                crate::app_log::note(&format!("{title}: {message}"));
                 state.visible_error = Some(VisibleError { title, message });
             }
             BridgeEvent::Refused(refusal) => {
@@ -1779,7 +1857,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.sync_chats();
     state.sync_host_plugins();
+    crate::worktree_callout::sync(state);
     changed |= crate::completion::poll(state, tx);
+    changed |= composer::auto_attach::poll(state, tx);
     changed |= poll_editors(state, tx);
     // Apply queued directory updates before expiring pending history opens.
     changed |= sidebar_actions::poll_history(state, tx);
@@ -1828,6 +1908,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::plugin_notifications::poll(state, tx);
     crate::notifications::poll(state, tx);
     changed |= crate::terminal::poll(state, seconds, tx);
+    state.publish_layouts();
     state.flush_layout();
     changed
 }
@@ -1934,6 +2015,7 @@ pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
 
 /// Closing an individual window does not run Rune's application quit cleanup.
 pub(crate) fn disconnect_bridge(state: &mut State, _tx: &mut Tx) {
+    crate::closed_tabs::archive_held(state, None);
     if let Some(commands) = state.bridge_commands.take() {
         let _ = commands.send(BridgeCommand::Shutdown);
     }
@@ -1947,9 +2029,14 @@ pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx)
     state.flush_layout();
     crate::window_size::flush(state);
     state.flush_saved_timelines();
+    let update = crate::updates::flow::unfinished(state);
+    state.keep_daemon.store(
+        state.settings.keep_daemon_running,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    crate::app_log::note("quitting");
     disconnect_bridge(state, tx);
     let bridge = state.bridge_done.take();
-    let update = crate::updates::flow::unfinished(state);
     if bridge.is_none() && update.is_none() {
         cleanup.finish();
         return;
@@ -2109,7 +2196,7 @@ mod host_tests {
         state.bridge_events = Some(incoming);
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         let send = |rt: &mut Runtime<State>, event: BridgeEvent| {
-            rt.state.page = Page::History;
+            rt.state.page = Page::Schedules;
             events.send(event).unwrap();
             rt.update(|state, tx| {
                 poll(state, 0.0, tx);
@@ -2165,7 +2252,7 @@ mod host_tests {
 
         send(&mut rt, open_agent(&host, "missing"));
         assert!(rt.state.pending_agent_link.is_none());
-        assert_eq!(rt.state.page, Page::History);
+        assert_eq!(rt.state.page, Page::Schedules);
         assert_eq!(rt.state.selected_workspace, original);
         let archived = crate::state::HistoryEntry {
             archive: None,
@@ -2179,7 +2266,7 @@ mod host_tests {
             cwd: "/repo".into(),
             updated: "2026-12-01T00:00:00Z".into(),
         };
-        rt.state.history = crate::state::HistoryState::Loaded(vec![archived]);
+        rt.state.history_controls.archived = crate::state::HistoryState::Loaded(vec![archived]);
         send(&mut rt, open_agent(&host, "archived"));
         assert_eq!(rt.state.page, Page::Workspace);
         let tabs = &rt.state.history_controls.archived_tabs;

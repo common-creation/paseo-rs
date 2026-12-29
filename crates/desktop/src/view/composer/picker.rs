@@ -252,15 +252,10 @@ impl<'a> List<'a> {
             for toggle in &view.toggles {
                 let key = toggle.key.clone();
                 let target = target.clone();
-                let glyph = match key.as_str() {
-                    "fast_mode" => &icons::ZAP,
-                    "ultracode" => &icons::WORKFLOW,
-                    _ => &icons::SETTINGS_2,
-                };
                 self.item(
                     self.keys.get(&format!("composer-feature-{key}")),
                     toggle.label.clone(),
-                    Some(Leading::Icon(glyph)),
+                    Some(Leading::Icon(toggle_icon(&key))),
                     toggle.value,
                     None,
                     move |s| composer::toggle_option_target(s, &target, &key),

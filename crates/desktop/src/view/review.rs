@@ -1,5 +1,6 @@
 //! Review comments inside the working diff, and the button that sends them to an agent.
 use paseo_protocol::ReviewCommentSide;
+use paseo_protocol::checkout::DiffLineType;
 use rune::{El, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea};
 
@@ -16,10 +17,22 @@ const INPUT_KEY: &str = "review-editor-input";
 pub(super) struct FileReview<'a> {
     pub(super) lang: Lang,
     pub(super) path: &'a str,
+    /// Whether lines can be commented on.
+    pub(super) writable: bool,
     pub(super) comments: &'a [Comment],
     pub(super) editor: Option<&'a Editor>,
     pub(super) t: &'a Theme,
     pub(super) kit: &'a Kit,
+}
+
+/// The column of the line numbers, with a line at its end.
+pub(super) fn number_column(width: f32, t: &Theme) -> El {
+    row()
+        .w(width + 1.)
+        .justify_end()
+        // The line is drawn over it.
+        .pr(8.)
+        .border_sides([0., 1., 0., 0.], t.border)
 }
 
 impl FileReview<'_> {
@@ -33,27 +46,35 @@ impl FileReview<'_> {
         })
     }
 
-    /// Line numbers that start a comment when pressed.
+    /// The number of a line, which starts a comment when pressed.
     pub(super) fn gutter(
         &self,
-        numbers: String,
+        kind: DiffLineType,
         width: f32,
         side: ReviewCommentSide,
         line: u64,
     ) -> El {
         let t = self.t;
         let code = type_scale::code();
+        let color = match kind {
+            DiffLineType::Add => t.status_success,
+            DiffLineType::Remove => t.status_danger,
+            _ => t.foreground_muted,
+        };
+        let number = text(line.to_string()).font(code).color(color);
+        let gutter = number_column(width, t).child(number);
+        if !self.writable {
+            return gutter;
+        }
         let target = Target {
             file_path: self.path.to_owned(),
             side,
             line_number: line,
         };
-        let mut gutter = el()
+        let mut gutter = gutter
             .key(format!("review-add-{side:?}-{line}-{}", self.path))
             .role("button")
-            .label(tr(self.lang, "レビューコメントを追加"))
-            .w(width)
-            .child(text(numbers).font(code).color(t.foreground_muted));
+            .label(tr(self.lang, "レビューコメントを追加"));
         if self.comments_at(side, line).next().is_some() {
             gutter = gutter.fill(t.surface2);
         }

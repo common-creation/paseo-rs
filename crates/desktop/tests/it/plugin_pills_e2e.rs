@@ -214,6 +214,7 @@ fn a_plugin_pill_follows_the_agent_and_opens_its_history() {
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: false,
             daemon_launcher: offline_daemon::launcher(),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

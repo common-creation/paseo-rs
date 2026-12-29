@@ -121,6 +121,7 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                 .then(|| connected_hosts::host_card(state, t)),
         )
         .child(host_controls(state, t, kit))
+        .children((remote.is_none() && state.managed_host.is_none()).then(|| app_daemon(state, t)))
         .children(host_appearance::host_appearance_section(
             state, t, kit, layer,
         ));
@@ -178,6 +179,34 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
             t,
         )),
     )
+}
+
+/// The daemon that the app starts on this computer.
+fn app_daemon(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let title = tr(lang, "終了後もデーモンを実行し続ける");
+    let keep = state.settings.keep_daemon_running;
+    section("settings-app-daemon", tr(lang, "このアプリのデーモン"), t).child(card(
+        "settings-app-daemon-card",
+        vec![setting_row(
+            title,
+            Some(tr(lang, "Paseo を終了してもデーモンは実行し続けます").into()),
+            Some(switch(
+                "settings-keep-daemon-running",
+                title,
+                keep,
+                false,
+                t,
+                move |s| {
+                    crate::state::update_settings(s, |settings| {
+                        settings.keep_daemon_running = !keep;
+                    });
+                },
+            )),
+            t,
+        )],
+        t,
+    ))
 }
 
 fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
@@ -453,7 +482,14 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
             error,
         ));
     }
-    section("settings-host-actions", tr(lang, "ホスト"), t).child(card(
+    let link = docs_link(
+        "settings-host-docs",
+        tr(lang, "詳細設定"),
+        tr(lang, "高度なデーモン設定を開く"),
+        "https://paseo.sh/docs/configuration",
+        t,
+    );
+    linked_section("settings-host-actions", tr(lang, "ホスト"), link, t).child(card(
         "settings-host-actions-card",
         rows,
         t,
@@ -576,6 +612,7 @@ mod tests {
                 .features
                 .insert("connectedHosts".into());
             s.connected_hosts = crate::state::sample_connected_hosts();
+            s.connected_hosts_known = true;
         });
         rt.frame(0.0);
         (rt, rx)
@@ -646,6 +683,9 @@ mod tests {
                         | BridgeCommand::Terminal(_)
                         | BridgeCommand::WatchMcpServers(_)
                         | BridgeCommand::RunHostPlugins(_)
+                        | BridgeCommand::ListCommands(_)
+                        | BridgeCommand::MeasureLatency { .. }
+                        | BridgeCommand::HostProjectConfigRead { .. }
                 )
             })
         };
@@ -991,14 +1031,152 @@ mod tests {
         rt.click("connected-host-password");
         rt.paste("secret");
         rt.click("connected-host-add-confirm");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            BridgeCommand::AddConnectedHost {
-                server_id: "test-host".into(),
-                connection: format!("{link}&password=secret"),
-                label: None
+        // The user sees where the link leads first, and can go back to it.
+        assert!(rx.try_recv().is_err());
+        let shown = |rt: &rune::Runtime<State>, value: &str| {
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some(value))
+        };
+        for value in ["srv", "k", "relay.example:443"] {
+            assert!(shown(&rt, value), "{value}");
+        }
+        rt.click("host-confirmation-cancel");
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-add-confirm");
+        rt.click("host-confirmation-connect");
+        let add = BridgeCommand::AddConnectedHost {
+            server_id: "test-host".into(),
+            connection: format!("{link}&password=secret"),
+            label: None,
+        };
+        assert_eq!(rx.try_recv().unwrap(), add);
+        // Trying again after a failure does not ask again.
+        rt.update(|s, _| {
+            crate::state::apply_connected_host_change(s, "test-host".into(), Err("offline".into()))
+        });
+        rt.frame(0.0);
+        rt.click("connected-host-add-confirm");
+        assert_eq!(rx.try_recv().unwrap(), add);
+    }
+
+    fn identity(link: &str) -> paseo_protocol::HostRelayIdentity {
+        let endpoint = paseo_client::parse_daemon_endpoint(link).unwrap();
+        let paseo_client::DaemonTransport::Relay(offer) = endpoint.transport else {
+            panic!("a relay link");
+        };
+        paseo_protocol::HostRelayIdentity {
+            server_id: offer.server_id.clone(),
+            key_fingerprint: offer.key_fingerprint(),
+            key_hash: offer.key_hash(),
+            connection_hash: offer.connection_hash(),
+            other_connections: None,
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_connected_host_joins_its_other_registration() {
+        let link = "relay://relay.example:443/srv?key=saved&ssl=true";
+        for twice in [false, true] {
+            let (mut rt, rx) = connected_hosts_settings();
+            rt.update(|s, _| {
+                let features = &mut s.server_info.as_mut().unwrap().features;
+                features.insert(paseo_protocol::HOST_PAIRING_UPDATES_FEATURE.into());
+                let server_id = paseo_protocol::RequiredNullable::value("srv".into());
+                let host = &mut s.connected_hosts[0];
+                host.relay = Some(identity(link));
+                host.server_id = server_id.clone();
+                if twice {
+                    s.connected_hosts[1].server_id = server_id;
+                }
+            });
+            rt.click("connected-host-add");
+            rt.click("add-host-method-pair-link");
+            rt.paste(link);
+            rt.click("connected-host-add-confirm");
+            assert_eq!(rt.state.host_management.adding.is_some(), twice);
+            let sent = rx.try_recv();
+            assert_eq!(
+                matches!(&sent, Ok(BridgeCommand::UpdateConnectedHost { registration_id, .. })
+                    if registration_id == "reg-online"),
+                twice,
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_saved_host_changes_it_after_asking() {
+        let saved = "relay://relay.example:443/srv?key=saved&ssl=true";
+        let second = saved.replace("relay.example", "second.example");
+        for (link, asks, replaces) in [
+            (saved.to_owned(), false, false),
+            (second.clone(), false, false),
+            (format!("{saved}&invite=x"), false, false),
+            (saved.replace("&ssl=true", ""), true, false),
+            (saved.replace("relay.example", "other.example"), true, false),
+            (saved.replace("key=saved", "key=other"), true, true),
+        ] {
+            let (mut rt, rx) = connected_hosts_settings();
+            rt.update(|s, _| {
+                let host = &mut s.connected_hosts[1];
+                host.server_id = paseo_protocol::RequiredNullable::value("srv".into());
+                host.relay = Some(paseo_protocol::HostRelayIdentity {
+                    other_connections: Some(vec![identity(&second).connection_hash]),
+                    ..identity(saved)
+                });
+                // Another registration of the daemon has no key to compare.
+                s.connected_hosts[0].server_id = host.server_id.clone();
+                s.connected_hosts_known = false;
+            });
+            rt.click("connected-host-add");
+            rt.click("add-host-method-pair-link");
+            rt.paste(&link);
+            // Nothing is sent while the saved hosts are unknown.
+            rt.click("connected-host-add-confirm");
+            assert!(rt.state.host_management.error.is_some());
+            assert!(rx.try_recv().is_err());
+            rt.update(|s, _| s.connected_hosts_known = true);
+            // A daemon that cannot tell the keys apart never replaces one.
+            rt.click("connected-host-add-confirm");
+            assert!(rt.state.host_management.error.is_some());
+            assert!(rt.find("host-confirmation-connect").is_none());
+            assert!(rx.try_recv().is_err());
+            rt.update(|s, _| {
+                let features = &mut s.server_info.as_mut().unwrap().features;
+                features.insert(paseo_protocol::HOST_PAIRING_UPDATES_FEATURE.into());
+            });
+            rt.click("connected-host-add-confirm");
+            assert_eq!(rt.find("host-confirmation-connect").is_some(), asks);
+            if asks {
+                assert!(rx.try_recv().is_err());
+                let texts: Vec<_> = rt
+                    .elements()
+                    .iter()
+                    .filter_map(|el| el.text.clone())
+                    .collect();
+                let shows = |key: &str| texts.iter().any(|text| &**text == key);
+                assert_eq!(
+                    (shows("save d"), shows("othe r")),
+                    (true, replaces),
+                    "{link}"
+                );
+                rt.click("host-confirmation-connect");
             }
-        );
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                BridgeCommand::UpdateConnectedHost {
+                    server_id: "test-host".into(),
+                    registration_id: "reg-offline".into(),
+                    enabled: Some(true),
+                    label: None,
+                    connection: Some(crate::bridge::HostConnectionChange {
+                        connection: link,
+                        replace_identity: replaces,
+                    }),
+                }
+            );
+        }
     }
 
     #[test]
@@ -1024,7 +1202,8 @@ mod tests {
                 server_id: "test-host".into(),
                 registration_id: "reg-online".into(),
                 enabled: Some(false),
-                label: None
+                label: None,
+                connection: None,
             }
         );
     }
@@ -1041,7 +1220,52 @@ mod tests {
             rx.try_recv().unwrap(),
             BridgeCommand::RemoveConnectedHost {
                 server_id: "test-host".into(),
-                registration_id: "reg-online".into()
+                registration_id: "reg-online".into(),
+                route: None,
+            }
+        );
+    }
+
+    #[test]
+    fn one_of_several_ways_to_a_host_can_be_removed() {
+        let (mut rt, rx) = connected_hosts_settings();
+        let ways = ["relay://relay.example:443/srv", "build.local:6767"];
+        assert!(
+            rt.find("connected-host-route-reg-online-build.local:6767")
+                .is_none()
+        );
+        rt.update(|s, _| s.connected_hosts[0].routes = Some(ways.map(String::from).to_vec()));
+        rt.frame(0.0);
+        let texts = |rt: &rune::Runtime<State>| -> Vec<String> {
+            let elements = rt.elements();
+            elements
+                .iter()
+                .filter_map(|el| el.text.as_deref().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(
+            texts(&rt)
+                .iter()
+                .filter(|text| *text == "使用中の経路")
+                .count(),
+            1
+        );
+        rt.click("connected-host-route-remove-reg-online-build.local:6767");
+        rt.click("connected-host-cancel");
+        assert!(rt.state.host_management.removing_route.is_none());
+        rt.click("connected-host-route-remove-reg-online-build.local:6767");
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.starts_with("build.local:6767を削除"))
+        );
+        rt.click("connected-host-remove-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RemoveConnectedHost {
+                server_id: "test-host".into(),
+                registration_id: "reg-online".into(),
+                route: Some("build.local:6767".into()),
             }
         );
     }
@@ -1148,5 +1372,18 @@ mod tests {
             node.author_id() == Some("settings-daemon-update") && node.is_disabled()
         }));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_daemon_of_the_app_can_go_on_after_the_app() {
+        let (mut rt, _commands) = daemon_settings(false);
+        assert!(!rt.state.settings.keep_daemon_running);
+        rt.click("settings-keep-daemon-running");
+        assert!(rt.state.settings.keep_daemon_running);
+        let saved = rt.state.prefs.get(crate::preferences::APP_SETTINGS_KEY);
+        assert_eq!(saved.unwrap()["daemon"]["keepRunningAfterQuit"], true);
+        rt.frame(0.1);
+        rt.click("settings-keep-daemon-running");
+        assert!(!rt.state.settings.keep_daemon_running);
     }
 }

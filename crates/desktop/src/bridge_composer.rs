@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use paseo_client::{
@@ -26,7 +26,7 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 
-use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT};
+use crate::bridge::{BridgeEvent, SEND_AGENT_MESSAGE_TIMEOUT, UploadSource};
 use crate::composer::{
     self, AgentConfig, ComposerImage, ConfigChange, ContextUsage, DraftControlsQuery, ForkSetup,
     ImageSource, ListedControls, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage,
@@ -301,8 +301,8 @@ pub(crate) async fn send_message_request(
         uploaded,
     } = images;
     // Image uploads follow the other attachments.
-    let attachments: Vec<AgentAttachment> =
-        message.attachments.into_iter().chain(uploaded).collect();
+    let attachments = known_attachments(client, message.attachments);
+    let attachments: Vec<AgentAttachment> = attachments.into_iter().chain(uploaded).collect();
     if let Some(switch) = message.switch {
         return provider_switch_request(
             request_id,
@@ -329,6 +329,54 @@ pub(crate) async fn send_message_request(
             attachments: (!attachments.is_empty()).then_some(NormalizedAttachments(attachments)),
         },
     )))
+}
+
+/// A host without the `forgeSearch` feature knows only the attachments of GitHub (upstream
+/// `splitComposerAttachmentsForSubmit`).
+pub(crate) fn known_attachments(
+    client: &DaemonClient,
+    attachments: Vec<AgentAttachment>,
+) -> Vec<AgentAttachment> {
+    if client.supports_forge_search() {
+        return attachments;
+    }
+    attachments.into_iter().map(as_github).collect()
+}
+
+fn as_github(attachment: AgentAttachment) -> AgentAttachment {
+    match attachment {
+        AgentAttachment::ForgeIssue {
+            number,
+            title,
+            url,
+            body,
+            ..
+        } => AgentAttachment::GitHubIssue {
+            mime_type: paseo_protocol::GitHubIssueMime,
+            number,
+            title,
+            url,
+            body,
+        },
+        AgentAttachment::ForgeChangeRequest {
+            number,
+            title,
+            url,
+            body,
+            base_ref_name,
+            head_ref_name,
+            ..
+        } => AgentAttachment::GitHubPr {
+            mime_type: paseo_protocol::GitHubPrMime,
+            number,
+            title,
+            url,
+            body,
+            base_ref_name,
+            head_ref_name,
+        },
+        other => other,
+    }
 }
 
 /// `agent.provider.switch.request`: the message that takes the agent to another provider.
@@ -374,6 +422,7 @@ pub(crate) async fn create_agent(
     let draft_id = request.draft_id.clone();
     let requested_id = request.agent_id.clone();
     let lifecycle = client.supports_creation_lifecycle();
+    request.attachments = known_attachments(client, request.attachments);
     let agent_id = match UuidString::new(requested_id.clone()) {
         Ok(agent_id) => agent_id,
         Err(error) => {
@@ -841,12 +890,19 @@ fn decode_image_content(content: &str) -> Option<Vec<u8>> {
 pub(crate) async fn upload_file(
     client: &mut DaemonClient,
     attachment_id: u64,
-    path: PathBuf,
+    source: UploadSource,
     file_name: String,
     mime_type: String,
     lang: &LangHandle,
 ) -> BridgeEvent {
-    let result = match read_file(path, lang).await {
+    let read: Result<Arc<[u8]>, String> = match source {
+        UploadSource::File(path) => read_file(path, lang).await.map(Into::into),
+        UploadSource::Bytes(bytes) if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES => {
+            Err(tr(lang.get(), "ファイルサイズが50 MBを超えています").to_owned())
+        }
+        UploadSource::Bytes(bytes) => Ok(bytes),
+    };
+    let result = match read {
         Ok(bytes) => client
             .upload_file(&file_name, &mime_type, &bytes, None)
             .await
@@ -919,9 +975,15 @@ pub(crate) async fn fetch_provider_entries(
     cwd: Option<&str>,
     lang: &LangHandle,
 ) -> Result<Vec<ProviderSnapshotEntry>, String> {
-    fetch_snapshot(client, cwd, None, Some(lang))
-        .await?
-        .resolved_entries()
+    let snapshot = fetch_snapshot(client, cwd, None, Some(lang)).await?;
+    let mut entries = snapshot.resolved_entries()?;
+    // A snapshot reports the times apart from its entries, to keep its hash.
+    if let Some(mut times) = snapshot.fetched_at {
+        for entry in &mut entries {
+            entry.fetched_at = times.remove(&entry.provider).or(entry.fetched_at.take());
+        }
+    }
+    Ok(entries)
 }
 
 async fn fetch_snapshot(
@@ -1238,58 +1300,18 @@ async fn pull_requests(
     query: String,
 ) -> Result<Vec<paseo_protocol::ForgeSearchItem>, String> {
     use paseo_protocol::{ForgeSearchItemKind, ForgeSearchKind, ForgeSearchRequest};
-    let modern = client.supports_forge_search();
     let request = ForgeSearchRequest {
         cwd,
         query,
         limit: Some(20),
-        kinds: Some(vec![if modern {
-            ForgeSearchKind::ChangeRequest
-        } else {
-            ForgeSearchKind::GithubPr
-        }]),
+        kinds: Some(vec![ForgeSearchKind::ChangeRequest]),
         request_id: new_request_id(),
     };
-    let (auth, error, mut items) = if modern {
-        let response = client
-            .forge_search(request)
-            .await
-            .map_err(|e| e.to_string())?;
-        (response.auth_state, response.error.0, response.items)
-    } else {
-        let id = request.request_id.clone();
-        let SessionOutboundMessage::GithubSearchResponse { payload } = client
-            .request(SessionInboundMessage::GithubSearch(Box::new(request)), &id)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("GitHub からの応答が不正です".into());
-        };
-        let enabled = payload
-            .features_enabled
-            .or(payload.github_features_enabled)
-            .unwrap_or(true);
-        let auth = payload.auth_state.unwrap_or_else(|| {
-            if enabled {
-                "authenticated"
-            } else {
-                "unauthenticated"
-            }
-            .into()
-        });
-        let items = payload
-            .items
-            .into_iter()
-            .filter_map(|mut item| {
-                if item["kind"] != "pr" {
-                    return None;
-                }
-                item["kind"] = "change_request".into();
-                serde_json::from_value(item).ok()
-            })
-            .collect();
-        (Some(auth), payload.error.0, items)
-    };
+    let response = client
+        .forge_search(request)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (auth, error, mut items) = (response.auth_state, response.error.0, response.items);
     match auth.as_deref() {
         Some("authenticated") => (),
         Some("cli_missing") => return Err("GitHub CLI (gh) がインストールされていません。".into()),
@@ -1329,6 +1351,19 @@ pub(super) async fn branch_query(
                     if payload.cwd == cwd =>
                 {
                     Ok(crate::composer::default_base_ref(&payload))
+                }
+                Ok(_) => Err(tr(lang.get(), "ホストから予期しない応答がありました").into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
+        BranchQuery::RemoteUrl { cwd, reply, .. } => {
+            let message = paseo_client::checkout_status_request(&id, &cwd);
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::CheckoutStatusResponse { payload })
+                    if payload.cwd == cwd =>
+                {
+                    Ok(payload.remote_url.into_option())
                 }
                 Ok(_) => Err(tr(lang.get(), "ホストから予期しない応答がありました").into()),
                 Err(error) => Err(error.to_string()),

@@ -15,13 +15,19 @@ workspace = true
 
 [dependencies]
 jsonschema = { workspace = true }
+paseo-core = { path = "../core" }
 paseo-protocol = { path = "../protocol" }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 unicode-normalization = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
+rustls-pki-types = { workspace = true }
 tempfile = "3.20"

@@ -1020,6 +1020,88 @@ fn queue_lone_surrogate_rows_remain_readable_without_rewriting_storage() {
 }
 
 #[test]
+fn assistant_chunks_continue_their_message_across_notices_only() {
+    let temp = temp_home();
+    let path = temp.path().join("paseo.db");
+    let database = open_daemon_database(&path, &[TIMELINE_SCHEMA]).expect("open");
+    let timeline = SqliteTimelineBackend::new(&database);
+    let notice = || {
+        TimelineEntry::new(json!({"type": "notification", "level": "info", "message": "Working"}))
+    };
+    let no_id = |text: &str| {
+        let mut entry = TimelineEntry::new(json!({"type": "assistant_message", "text": text}));
+        entry.turn_id = Some("turn-1".to_owned());
+        entry
+    };
+    let same = || assistant_chunk(" world", "turn-1");
+    let split = |between: &'static str| vec!["Hello", between, " world"];
+    let cases = [
+        (vec![notice()], same(), vec!["Hello world", "notification"]),
+        (
+            vec![notice(), notice()],
+            same(),
+            vec!["Hello world", "notification", "notification"],
+        ),
+        (vec![notice()], no_id(" world"), split("notification")),
+        (
+            vec![notice()],
+            assistant_chunk(" world", "turn-2"),
+            split("notification"),
+        ),
+        (
+            vec![user_message("wait", "c")],
+            same(),
+            split("user_message"),
+        ),
+        (
+            vec![user_message("wait", "c")],
+            no_id(" world"),
+            split("user_message"),
+        ),
+        (
+            vec![user_message("wait", "c"), notice()],
+            same(),
+            vec!["Hello", "user_message", "notification", " world"],
+        ),
+    ];
+    for (index, (between, last, expected)) in cases.into_iter().enumerate() {
+        let entries = [
+            vec![assistant_chunk("Hello", "turn-1")],
+            between,
+            vec![last],
+        ]
+        .concat();
+        let shown = |rows: Vec<paseo_core::timeline::ProjectedTimelineRow>| {
+            rows.iter()
+                .map(|row| {
+                    let item = &row.row.item;
+                    let assistant = item["type"] == json!("assistant_message");
+                    let key = if assistant { "text" } else { "type" };
+                    item[key].as_str().expect("text").to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        // One at a time, as they stream, and in one batch.
+        let streamed = TimelineScope::root(format!("streamed-{index}"));
+        let batch = TimelineScope::root(format!("batch-{index}"));
+        for scope in [&streamed, &batch] {
+            timeline
+                .create(scope, &TimelineSeed::default())
+                .expect("create");
+        }
+        for entry in &entries {
+            timeline
+                .append(&streamed, std::slice::from_ref(entry))
+                .expect("append");
+        }
+        timeline.append(&batch, &entries).expect("append");
+        for scope in [&streamed, &batch] {
+            assert_eq!(shown(timeline.read_rows(scope).expect("rows")), expected);
+        }
+    }
+}
+
+#[test]
 fn timeline_appends_projects_orders_and_survives_reopen() {
     let temp = temp_home();
     let path = temp.path().join("paseo.db");

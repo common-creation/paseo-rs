@@ -978,6 +978,7 @@ impl PluginRuntimeController {
                                     plugin_id: plugin_id.clone(),
                                     instance,
                                     metadata,
+                                    builtin: None,
                                 })
                                 .collect::<Vec<_>>(),
                         ),

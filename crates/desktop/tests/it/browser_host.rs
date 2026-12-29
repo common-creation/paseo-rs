@@ -56,6 +56,7 @@ async fn connect_window(home: &Path, enabled: bool) -> BridgeHandle {
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

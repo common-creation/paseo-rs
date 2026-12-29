@@ -264,6 +264,7 @@ async fn unrecognized_daemon_frames_do_not_disconnect_the_bridge() {
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: true,
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

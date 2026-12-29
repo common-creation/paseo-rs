@@ -5,7 +5,9 @@
 use super::*;
 use paseo_plugin_ui::{PluginEntities, PluginHostSummary};
 
-use crate::state::{HostPluginUpdate, HostPluginsWanted, host_plugin_id, split_host_plugin};
+use crate::state::{
+    HostPluginUpdate, HostPluginsWanted, InstalledHostPlugin, host_plugin_id, split_host_plugin,
+};
 
 pub(super) struct PluginHosts {
     /// Runs the plugins of the manager.
@@ -241,7 +243,8 @@ impl PluginHosts {
         let own = |id: &str| own_id(id, host);
         let mut command = command.clone();
         match &mut command {
-            Command::CompactChanged(_) => {}
+            // Plugins of any host may have read one while it was displayed.
+            Command::CompactChanged(_) | Command::LayoutsChanged => {}
             Command::NavigationChanged {
                 current_screen,
                 sidebar_view,
@@ -262,12 +265,18 @@ impl PluginHosts {
                 workspace_id,
                 workspace_name,
                 open_panels,
+                panel_tabs,
                 ..
             } => {
                 let panels = std::mem::take(open_panels).into_iter();
                 let panels = panels.filter(|(_, _, place)| displayed || place == "settings");
                 *open_panels = panels
                     .filter_map(|(plugin, target, place)| Some((own(&plugin)?, target, place)))
+                    .collect();
+                *panel_tabs = std::mem::take(panel_tabs)
+                    .into_iter()
+                    .filter(|_| displayed)
+                    .filter_map(|((plugin, target), tab)| Some(((own(&plugin)?, target), tab)))
                     .collect();
                 if !displayed {
                     let id = host.unwrap_or(&self.connector.manager_id);
@@ -388,6 +397,10 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             frame,
             text,
         },
+        BridgeEvent::PluginLayoutCall(mut call) => {
+            call.plugin_id = host_plugin_id(server_id, &call.plugin_id);
+            BridgeEvent::PluginLayoutCall(call)
+        }
         BridgeEvent::PluginComposerCall(mut call) => {
             call.plugin_id = host_plugin_id(server_id, &call.plugin_id);
             BridgeEvent::PluginComposerCall(call)
@@ -431,6 +444,7 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             agent_id,
             agent_panel,
             location,
+            launch,
         } => BridgeEvent::OpenPluginPanel {
             plugin_id: host_plugin_id(server_id, &plugin_id),
             panel_id,
@@ -438,6 +452,7 @@ fn named(server_id: &str, event: BridgeEvent) -> Option<BridgeEvent> {
             agent_id,
             agent_panel,
             location,
+            launch,
         },
         BridgeEvent::OpenPluginBrowser {
             plugin_id,
@@ -540,11 +555,23 @@ async fn run(
                 control_events,
             ));
             kept.tell(&supervisor);
-            let list = |plugins: &[PluginInstallation]| {
-                let names = plugins.iter().map(|p| (p.id.clone(), p.title.clone()));
+            let list = |plugins: Option<&[PluginInstallation]>| {
+                let Some(plugins) = plugins else {
+                    let event = BridgeEvent::HostPlugins {
+                        server_id: server_id.clone(),
+                        update: HostPluginUpdate::Unlisted,
+                    };
+                    emit(&events, &waker, event);
+                    return;
+                };
+                let plugins = plugins.iter().map(|plugin| InstalledHostPlugin {
+                    id: plugin.id.clone(),
+                    name: plugin.title.clone(),
+                    running: plugin.enabled && plugin.status == PluginStatus::Running,
+                });
                 let event = BridgeEvent::HostPlugins {
                     server_id: server_id.clone(),
-                    update: HostPluginUpdate::Installed(names.collect()),
+                    update: HostPluginUpdate::Installed(plugins.collect()),
                 };
                 emit(&events, &waker, event);
             };
@@ -564,12 +591,11 @@ async fn run(
             if ended {
                 return;
             }
-            let plugins = Vec::new();
-            emit(
-                &events,
-                &waker,
-                BridgeEvent::PluginPanelsUpdated { plugins },
-            );
+            let event = BridgeEvent::HostPlugins {
+                server_id: server_id.clone(),
+                update: HostPluginUpdate::Lost,
+            };
+            emit(&events, &waker, event);
             if since.elapsed() > AUXILIARY_RECONNECT_MAX {
                 backoff = AUXILIARY_RECONNECT_INITIAL;
             }
@@ -597,7 +623,7 @@ async fn serve(
     mut replies: tokio_mpsc::Receiver<ControlEvent>,
     commands: &mut tokio_mpsc::UnboundedReceiver<PluginPanelCommand>,
     kept: &mut Kept,
-    list: impl Fn(&[PluginInstallation]),
+    list: impl Fn(Option<&[PluginInstallation]>),
 ) -> (bool, PluginPanelSupervisor) {
     // A legacy host sends its statuses without being asked.
     let observed = client.observe_events(&MANAGER_STATUS_EVENTS, None).await;
@@ -635,9 +661,10 @@ async fn serve(
                     }
                     starting = None;
                     let plugins: Vec<_> = plugins.into_iter().map(plugin_installation).collect();
-                    list(&plugins);
+                    list(Some(&plugins));
                     supervisor.send(PluginPanelCommand::PluginsReplaced(plugins));
                 }
+                Some(ControlEvent::PluginListFailed { .. }) => list(None),
                 Some(ControlEvent::PluginCatalogLoaded { plugins }) => {
                     supervisor.send(PluginPanelCommand::CatalogLoaded(plugins));
                 }

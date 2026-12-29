@@ -56,6 +56,7 @@ fn bridge_options(home: &TempDir) -> BridgeOptions {
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
         usage_reports: true,
+        ..Default::default()
     }
 }
 
@@ -1067,6 +1068,7 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            panel_tabs: Default::default(),
             theme: Default::default(),
             host_label: "Fixture host".into(),
             open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),

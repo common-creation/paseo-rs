@@ -377,7 +377,12 @@ fn request_restart(state: &mut State, tx: &mut Tx) {
     state.update.discarded = 0;
     match crate::tab_menu::request_quit(state) {
         rune::QuitResponse::Quit => restart(state, tx),
-        rune::QuitResponse::Defer => state.update.confirming = true,
+        rune::QuitResponse::Defer => {
+            state.update.confirming = true;
+            if state.window_closed {
+                crate::windows::show(state);
+            }
+        }
     }
 }
 

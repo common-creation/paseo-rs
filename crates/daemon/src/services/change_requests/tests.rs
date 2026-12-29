@@ -175,6 +175,7 @@ fn comment(id: &str) -> Activity {
         id: id.into(),
         kind: ActivityKind::Comment,
         url: format!("{URL}#{id}"),
+        updated_at: None,
         message: None,
     }
 }
@@ -466,6 +467,73 @@ fn new_commit_repeats_check_transitions_but_never_repeats_seen_activity() {
             "Checks passed on ghi."
         ]
     );
+}
+
+fn events(group: &mut Group) -> Vec<String> {
+    let digest = group.pending_digest.take();
+    digest.map_or(Vec::new(), |digest| digest.recipients[0].events.clone())
+}
+
+#[test]
+fn an_edited_comment_is_reported_once() {
+    let cr = ResolvedChangeRequest {
+        forge: "github".into(),
+        url: URL.into(),
+    };
+    let at = |time: &str| {
+        let mut data = baseline();
+        data.activity[0].updated_at = Some(format!("2026-11-27T{time}:00Z"));
+        data
+    };
+    let window = Duration::from_secs(1);
+    let mut group = Group::baseline(&cr, at("10:00"));
+    group.add("a");
+    assert!(!group.update(at("10:00"), window));
+    assert!(group.update(at("11:00"), window));
+    assert!(!group.update(at("11:00"), window));
+    assert_eq!(events(&mut group), [format!("Updated comment: {URL}#old")]);
+    // The committed time survives a restart, and an older read does not reset it.
+    let mut group: Group = serde_json::from_value(serde_json::to_value(&group).unwrap()).unwrap();
+    assert!(!group.update(at("10:00"), window));
+    assert!(!group.update(at("11:00"), window));
+    assert!(group.update(at("12:00"), window));
+    assert_eq!(events(&mut group), [format!("Updated comment: {URL}#old")]);
+
+    // A baseline written before edit times were stored is reconciled once.
+    let mut stored = serde_json::to_value(&group).unwrap();
+    stored.as_object_mut().unwrap().remove("activityUpdatedAt");
+    let mut group: Group = serde_json::from_value(stored).unwrap();
+    assert!(group.update(at("12:00"), window));
+    assert!(!group.update(at("12:00"), window));
+    assert_eq!(
+        events(&mut group),
+        [format!(
+            "Existing review activity reconciled after watcher upgrade; recheck current status: {URL}"
+        )]
+    );
+}
+
+#[test]
+fn checks_that_settle_after_a_reported_failure_are_reported() {
+    let cr = ResolvedChangeRequest {
+        forge: "github".into(),
+        url: URL.into(),
+    };
+    let mut running = failed();
+    running.snapshot.checks.push(Check {
+        id: "slow".into(),
+        name: "slow".into(),
+        state: CheckState::Pending,
+        url: None,
+    });
+    let mut group = Group::baseline(&cr, running.clone());
+    group.add("a");
+    let mut settled = running;
+    settled.snapshot.checks[1].state = CheckState::Passed;
+    let window = Duration::from_secs(1);
+    assert!(group.update(settled.clone(), window));
+    assert!(!group.update(settled, window));
+    assert_eq!(events(&mut group), ["Checks settled with failures on abc."]);
 }
 
 #[tokio::test]

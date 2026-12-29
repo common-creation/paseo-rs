@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use paseo_core::paths::resolve_path_string;
-use paseo_core::{ensure_private_directory, write_private_file_atomic};
+use paseo_core::{ensure_private_directory, rename_with_windows_retry, write_private_file_atomic};
 use paseo_protocol::{
     PluginInstallation, PluginListingDetail, PluginListingIndex, PluginRegistryIdentity,
     PluginSourceIdentity, PluginUpdatePreviewOutcome,
@@ -580,7 +580,7 @@ impl ManagedPluginSources {
             .to_path_buf();
         let source = candidate.version_root.clone();
         let destination = version_root.clone();
-        tokio::task::spawn_blocking(move || std::fs::rename(&source, &destination))
+        tokio::task::spawn_blocking(move || rename_with_windows_retry(&source, &destination))
             .await
             .map_err(|error| format!("plugin placement task failed: {error}"))?
             .map_err(|error| format!("failed to place plugin installation: {error}"))?;

@@ -44,7 +44,7 @@ pub(super) struct Jump {
 }
 
 impl TimelinePage {
-    fn record_window(&mut self, window: &TimelineWindow) {
+    pub(super) fn record_window(&mut self, window: &TimelineWindow) {
         if self.start_cursor.is_none() {
             self.start_cursor = Some(window.start_cursor.clone());
             self.has_older = window.has_older;
@@ -129,6 +129,11 @@ impl TimelinePage {
             .map(|range| range.start)
             .chain(self.start_cursor.iter().map(|at| at.seq))
             .skip(1)
+    }
+
+    /// The last row before the latest rows that are missing.
+    pub(super) fn latest_gap(&self) -> Option<u64> {
+        self.retained.last().map(|range| range.end)
     }
 
     pub(super) fn oldest(&self) -> Option<u64> {
@@ -221,6 +226,7 @@ impl State {
         self.merge_live_agent_history(&saved.agent_id, entries, false);
         if let Some(page) = self.timeline_pages.get_mut(&saved.agent_id) {
             page.unsaved = false;
+            page.hydrated = true;
         }
     }
 
@@ -402,7 +408,7 @@ impl State {
     /// `key` as the focused pane's timeline prefixes it.
     fn timeline_key(&self, key: &str) -> String {
         let pane_id = self.selected_workspace_layout().and_then(|layout| {
-            matches!(layout.root, super::SplitNode::Group { .. }).then_some(layout.focused_pane_id)
+            layout.is_split().then_some(layout.focused_pane_id)
         });
         crate::view::pane_key(pane_id, key)
     }

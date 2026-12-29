@@ -6,8 +6,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use paseo_protocol::{AgentTimelineItem, McpToolIdentity, ToolCallDetail, ToolCallStatus};
 use serde_json::{Value, json};
 
-use super::common::{assistant_message, map_tool_detail, new_id, reasoning_item, tool_call_item};
+use super::common::{
+    assistant_message, map_tool_detail, new_id, reasoning_item, tool_call_item, with_mcp,
+};
 use super::omp::subagents::task_detail;
+use super::pi::mcp_tools;
 
 use crate::ProviderImageStore;
 use crate::provider_image::Image;
@@ -77,6 +80,16 @@ pub(crate) fn content_text(content: &Value, separator: &str) -> String {
     }
 }
 
+/// Adds the purpose that OMP reports beside the arguments of a call (upstream `withOmpToolIntent`).
+/// An argument named `i` belongs to the tool.
+pub(crate) fn with_intent(mut item: AgentTimelineItem, intent: Option<&str>) -> AgentTimelineItem {
+    if let (AgentTimelineItem::ToolCall { metadata, .. }, Some(intent)) = (&mut item, intent) {
+        let metadata = metadata.get_or_insert_default();
+        metadata.insert("intent".to_owned(), json!(intent));
+    }
+    item
+}
+
 /// The row of a message that Pi, OMP or one of their extensions added.
 pub(crate) fn custom_message(message: &Value, text: String, call_id: String) -> AgentTimelineItem {
     let name = message["customType"].as_str().map(str::trim);
@@ -108,8 +121,12 @@ pub(crate) struct ReplyStream {
     completed: HashSet<u64>,
     /// Only the start of a call carries its arguments.
     calls: HashMap<String, Value>,
+    /// The purposes that OMP gives beside the arguments.
+    intents: HashMap<String, String>,
     /// The MCP tools behind the names of tools that Paseo runs for the session.
     bridged: HashMap<String, McpToolIdentity>,
+    /// The MCP servers that Pi connects to itself.
+    servers: Vec<String>,
     /// OMP's own tools have rows of their own.
     omp: bool,
     /// Where the images that tools return go.
@@ -120,6 +137,15 @@ impl ReplyStream {
     /// The server and tool behind a name OMP uses.
     pub(crate) fn bridged(&self, name: &str) -> Option<&McpToolIdentity> {
         self.bridged.get(name)
+    }
+
+    /// Pi with Paseo's own tools, which keep their plain names.
+    pub(crate) fn pi(bridged: HashMap<String, McpToolIdentity>, servers: Vec<String>) -> Self {
+        Self {
+            bridged,
+            servers,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn omp(bridged: HashMap<String, McpToolIdentity>) -> Self {
@@ -133,6 +159,7 @@ impl ReplyStream {
     pub(crate) fn reset(&mut self) {
         *self = Self {
             bridged: std::mem::take(&mut self.bridged),
+            servers: std::mem::take(&mut self.servers),
             omp: self.omp,
             images: self.images.take(),
             ..Self::default()
@@ -258,6 +285,19 @@ impl ReplyStream {
     }
 
     fn tool_call(&mut self, event: &Value) -> AgentTimelineItem {
+        let id = event["toolCallId"].as_str().unwrap_or("tool");
+        if let Some(intent) = event["intent"].as_str().filter(|_| self.omp) {
+            self.intents.insert(id.to_owned(), intent.to_owned());
+        }
+        let intent = if event["type"] == "tool_execution_end" {
+            self.intents.remove(id)
+        } else {
+            self.intents.get(id).cloned()
+        };
+        with_intent(self.tool_row(event), intent.as_deref())
+    }
+
+    fn tool_row(&mut self, event: &Value) -> AgentTimelineItem {
         let call_id = event["toolCallId"].as_str().unwrap_or("tool").to_owned();
         let name = event["toolName"].as_str().unwrap_or("tool").to_owned();
         if let Some(args) = event.get("args").filter(|args| !args.is_null()) {
@@ -287,25 +327,35 @@ impl ReplyStream {
             })
             .filter(|output| !output.is_empty());
         let error = output.clone().filter(|_| status == ToolCallStatus::Failed);
-        if let Some(tool) = self.bridged.get(&name) {
+        let details = result.map_or(&Value::Null, |result| &result["details"]);
+        // The result of a Pi tool can name another server than the one its name suggests.
+        let elsewhere = !self.omp
+            && details["server"].is_string()
+            && (details["server"] != "paseo" || details["tool"] != name);
+        if let Some(tool) = self.bridged.get(&name).filter(|_| !elsewhere) {
             let detail = ToolCallDetail::Unknown {
                 input: args,
                 output: result.cloned().unwrap_or(Value::Null),
             };
-            let name = format!("{} / {}", tool.server, tool.tool);
-            let mut item = tool_call_item(call_id, name, status, detail, error);
-            if let AgentTimelineItem::ToolCall { mcp, .. } = &mut item {
-                *mcp = Some(Box::new(tool.clone()));
-            }
-            return item;
+            let name = if self.omp {
+                format!("{} / {}", tool.server, tool.tool)
+            } else {
+                name
+            };
+            let item = tool_call_item(call_id, name, status, detail, error);
+            return with_mcp(item, Some(tool.clone()));
         }
         let detail = if self.omp && name == "task" {
-            let details = result.map_or(&Value::Null, |result| &result["details"]);
             task_detail(&args, output.as_deref(), details)
         } else {
             map_tool_detail(&name, &args, output.as_deref())
         };
-        tool_call_item(call_id, name, status, detail, error)
+        let (name, mcp) = if self.omp {
+            (name, None)
+        } else {
+            mcp_tools::identify(name, &args, details, &self.servers)
+        };
+        with_mcp(tool_call_item(call_id, name, status, detail, error), mcp)
     }
 }
 
@@ -362,6 +412,57 @@ mod tests {
                 assistant_chunk("lo".into(), Some("r1".into())),
             ]
         );
+    }
+
+    #[test]
+    fn omp_calls_keep_the_purpose_reported_beside_their_arguments() {
+        let start = json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "bash",
+            "args": {"command": "ls", "i": "own"}, "intent": "List files"});
+        let update = json!({"type": "tool_execution_update", "toolCallId": "c", "toolName": "bash",
+            "partialResult": "a"});
+        let end = json!({"type": "tool_execution_end", "toolCallId": "c", "toolName": "bash",
+            "result": "a"});
+        let mut plain = start.clone();
+        plain.as_object_mut().unwrap().remove("intent");
+        let mut replies = ReplyStream::omp(HashMap::new());
+        let mut metadata = |event: &Value| json!(replies.items(event)[0])["metadata"].take();
+        for event in [&start, &update, &end] {
+            assert_eq!(metadata(event), json!({"intent": "List files"}));
+        }
+        assert_eq!(metadata(&plain), Value::Null);
+        let pi = ReplyStream::default().items(&start);
+        assert_eq!(json!(pi[0])["metadata"], Value::Null);
+    }
+
+    #[test]
+    fn pi_calls_name_the_mcp_tool_that_ran() {
+        let own = McpToolIdentity {
+            server: "paseo".into(),
+            tool: "list_agents".into(),
+        };
+        let bridged = HashMap::from([("list_agents".to_owned(), own)]);
+        let mut replies = ReplyStream::pi(bridged, vec!["files".into()]);
+        replies.reset();
+        let mut shown = |event: Value| {
+            let row = json!(replies.items(&event)[0]);
+            json!([row["name"], row["mcp"]])
+        };
+        let files = json!({"server": "files", "tool": "read"});
+        let start = json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "mcp",
+            "args": {"tool": "files_read"}});
+        assert_eq!(shown(start), json!(["files.read", files]));
+        let other = json!({"server": "other", "tool": "x"});
+        let end = |name: &str| {
+            json!({"type": "tool_execution_end", "toolCallId": "c", "toolName": name,
+                "result": {"content": [], "details": other}})
+        };
+        assert_eq!(shown(end("mcp")), json!(["other.x", other]));
+        let start = |name: &str| json!({"type": "tool_execution_start", "toolCallId": "d", "toolName": name});
+        assert_eq!(
+            shown(start("list_agents")),
+            json!(["list_agents", {"server": "paseo", "tool": "list_agents"}])
+        );
+        assert_eq!(shown(end("list_agents")), json!(["list_agents", null]));
     }
 
     #[test]

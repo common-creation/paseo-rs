@@ -21,6 +21,7 @@ pub enum ProviderKind {
     Pi,
     Omp,
     Antigravity,
+    MistralVibe,
     Muse,
     GenericAcp,
     /// Contributed by a plugin, whose host process runs it.
@@ -37,6 +38,7 @@ impl ProviderKind {
             Self::Pi => "pi",
             Self::Omp => "omp",
             Self::Antigravity => "antigravity",
+            Self::MistralVibe => "mistral-vibe",
             Self::Muse => "muse",
             Self::GenericAcp => "acp",
             Self::Plugin => "plugin",
@@ -52,6 +54,7 @@ impl ProviderKind {
             "pi" => Some(Self::Pi),
             "omp" => Some(Self::Omp),
             "antigravity" => Some(Self::Antigravity),
+            "mistral-vibe" => Some(Self::MistralVibe),
             "muse" => Some(Self::Muse),
             _ => None,
         }
@@ -293,6 +296,14 @@ pub const ANTIGRAVITY_MODES: &[BuiltinModeDef] = &[
     },
 ];
 
+/// How the modes look that Vibe lists itself.
+pub(super) const VIBE_MODES: &[(&str, &str, &str)] = &[
+    ("ask", "Shield", "safe"),
+    ("accept-edits", "ShieldPlus", "moderate"),
+    ("smart-approve", "ShieldCheck", "moderate"),
+    ("auto-approve", "ShieldOff", "dangerous"),
+];
+
 pub const MUSE_MODES: &[BuiltinModeDef] = &[
     BuiltinModeDef {
         id: "onRequest",
@@ -426,6 +437,20 @@ pub const DEFAULT_PROVIDER_DEFS: &[BuiltinProviderDef] = &[
         kind: ProviderKind::Antigravity,
         default_mode_id: Some("full-access"),
         modes: ANTIGRAVITY_MODES,
+        launch_wrap: true,
+    },
+    BuiltinProviderDef {
+        id: "mistral-vibe",
+        label: "Mistral Vibe",
+        description: "Mistral's open-source coding assistant",
+        docs_url: "https://paseo.sh/docs/providers/mistral-vibe",
+        install_url: "https://docs.mistral.ai/mistral-vibe/introduction/install",
+        default_command: &["vibe-acp"],
+        enabled_by_default: true,
+        requires_configuration: false,
+        kind: ProviderKind::MistralVibe,
+        default_mode_id: None,
+        modes: &[],
         launch_wrap: true,
     },
     BuiltinProviderDef {
@@ -1043,6 +1068,10 @@ fn locate_on(
     let mut dirs: Vec<PathBuf> = lookup("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
+    if !windows {
+        let user_bin = lookup("XDG_BIN_HOME").filter(|dir| !dir.is_empty());
+        dirs.extend(user_bin.map(PathBuf::from));
+    }
     dirs.extend(home.map(|home| home.join(".local").join("bin")));
     if !windows {
         dirs.extend(
@@ -1061,12 +1090,12 @@ pub(crate) fn provider_env(env: &BTreeMap<String, String>, key: &str) -> Option<
         .ok()
 }
 
-/// Probe `<executable> [args...] --version` with a short timeout and return the first line.
-pub async fn probe_cli_version(
+/// What `<executable> [args...] --version` prints, given a short time.
+pub(super) async fn cli_version_output(
     executable: &Path,
     prefix_args: &[String],
     env: &BTreeMap<String, String>,
-) -> Result<String, String> {
+) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new(executable);
     crate::process::configure_background_command(&mut cmd);
     cmd.args(prefix_args)
@@ -1076,10 +1105,19 @@ pub async fn probe_cli_version(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     apply_merged_env(&mut cmd, env);
-    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+    tokio::time::timeout(Duration::from_secs(5), cmd.output())
         .await
         .map_err(|_| format!("Timed out probing {} --version", executable.display()))?
-        .map_err(|e| format!("Failed to run {}: {e}", executable.display()))?;
+        .map_err(|e| format!("Failed to run {}: {e}", executable.display()))
+}
+
+/// Probe `<executable> [args...] --version` with a short timeout and return the first line.
+pub async fn probe_cli_version(
+    executable: &Path,
+    prefix_args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let output = cli_version_output(executable, prefix_args, env).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let text = if !stdout.trim().is_empty() {
@@ -1149,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_contains_all_eight_providers_with_omp_disabled() {
+    fn default_registry_contains_all_nine_providers_with_omp_disabled() {
         let registry = resolve_provider_registry(&BTreeMap::new());
         let ids: Vec<&str> = registry.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(
@@ -1162,6 +1200,7 @@ mod tests {
                 "pi",
                 "omp",
                 "antigravity",
+                "mistral-vibe",
                 "muse"
             ]
         );

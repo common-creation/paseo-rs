@@ -250,7 +250,7 @@ fn new_workspace_state(state: &State) -> Option<Value> {
     let form = form(state, &key)?;
     let project = &form.project;
     let base = match &form.worktree.pull_request {
-        Some((number, _)) => Some(json!({"type": "change-request", "number": number})),
+        Some(pr) => Some(json!({"type": "change-request", "number": pr.number})),
         None => form
             .resolved_ref()
             .map(|name| json!({"type": "branch", "name": name})),

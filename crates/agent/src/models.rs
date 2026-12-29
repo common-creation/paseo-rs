@@ -90,13 +90,23 @@ const TWO_HUNDRED_K: Option<u64> = Some(200_000);
 /// Upstream `CLAUDE_MODEL_MANIFEST`, in upstream order.
 pub const CLAUDE_MODEL_MANIFEST: &[ClaudeModelManifestEntry] = &[
     ClaudeModelManifestEntry {
+        default_priority: 4,
+        minimum_claude_code_version: Some("2.1.354"),
+        default_thinking_option_id: Some(ClaudeEffortLevel::Medium),
+        context_window_max_tokens: ONE_MILLION,
+        effort_levels: Some(XHIGH_EFFORTS),
+        supports_fast_mode: true,
+        ..entry("claude-opus-5-6", "Opus 5.6", "Opus 5.6 · Latest release")
+    },
+    ClaudeModelManifestEntry {
+        legacy: true,
         default_priority: 3,
         minimum_claude_code_version: Some("2.1.280"),
         default_thinking_option_id: Some(ClaudeEffortLevel::Medium),
         context_window_max_tokens: ONE_MILLION,
         effort_levels: Some(XHIGH_EFFORTS),
         supports_fast_mode: true,
-        ..entry("claude-opus-5-5", "Opus 5.5", "Opus 5.5 · Latest release")
+        ..entry("claude-opus-5-5", "Opus 5.5", "Opus 5.5 · Previous release")
     },
     ClaudeModelManifestEntry {
         legacy: true,
@@ -184,6 +194,18 @@ pub const CLAUDE_MODEL_MANIFEST: &[ClaudeModelManifestEntry] = &[
         ..entry("claude-opus-4-8", "Opus 4.8", "Opus 4.8 · Previous release")
     },
     ClaudeModelManifestEntry {
+        minimum_claude_code_version: Some("2.1.354"),
+        default_thinking_option_id: Some(ClaudeEffortLevel::Medium),
+        context_window_max_tokens: ONE_MILLION,
+        effort_levels: Some(XHIGH_EFFORTS),
+        ..entry(
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
+            "Sonnet 5.6 · Best for everyday tasks",
+        )
+    },
+    ClaudeModelManifestEntry {
+        legacy: true,
         minimum_claude_code_version: Some("2.1.284"),
         default_thinking_option_id: Some(ClaudeEffortLevel::Medium),
         context_window_max_tokens: ONE_MILLION,
@@ -191,7 +213,7 @@ pub const CLAUDE_MODEL_MANIFEST: &[ClaudeModelManifestEntry] = &[
         ..entry(
             "claude-sonnet-5-5",
             "Sonnet 5.5",
-            "Sonnet 5.5 · Best for everyday tasks",
+            "Sonnet 5.5 · Previous release",
         )
     },
     ClaudeModelManifestEntry {
@@ -1093,14 +1115,14 @@ mod tests {
     }
 
     #[test]
-    fn manifest_default_is_opus_5_5_and_alias_rows_are_not_selectable() {
+    fn manifest_default_is_opus_5_6_and_alias_rows_are_not_selectable() {
         let models = claude_manifest_models(None, None);
         let defaults = models
             .iter()
             .filter(|model| model.is_default)
             .collect::<Vec<_>>();
         assert_eq!(defaults.len(), 1);
-        assert_eq!(defaults[0].id, "claude-opus-5-5");
+        assert_eq!(defaults[0].id, "claude-opus-5-6");
         assert_eq!(
             defaults[0].default_thinking_option_id.as_deref(),
             Some("medium")
@@ -1161,6 +1183,21 @@ mod tests {
             opus_legacy.last().map(|option| option.id.as_str()),
             Some("ultracode")
         );
+
+        // The 5.6 models need Claude Code 2.1.354. An older one keeps Opus 5.5 as its default.
+        let find = |version, id: &str| {
+            let models = claude_manifest_models(Some(version), None);
+            models.into_iter().find(|model| model.id == id)
+        };
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(find("2.1.353", id).is_none());
+            assert!(!find("2.1.354", id).expect(id).legacy);
+        }
+        let opus = find("2.1.353", "claude-opus-5-5").expect("Opus 5.5");
+        assert!(opus.is_default && !opus.legacy);
+        for id in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+            assert!(find("2.1.354", id).expect(id).legacy);
+        }
 
         let discovered = BTreeSet::new();
         let filtered = claude_manifest_models(Some("2.1.341"), Some(&discovered));
@@ -1243,6 +1280,7 @@ mod tests {
 
     #[test]
     fn capabilities_and_controls_follow_manifest() {
+        assert!(claude_model_supports_fast_mode(Some("claude-opus-5-6")));
         assert!(claude_model_supports_fast_mode(Some("claude-opus-5-5")));
         assert!(!claude_model_supports_fast_mode(Some("claude-sonnet-5-5")));
         assert!(!claude_model_supports_fast_mode(None));

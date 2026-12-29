@@ -19,7 +19,7 @@ fn runtime(state: State) -> Runtime<State> {
 
 /// The mock state switched to live mode with a connected bridge whose commands `received`
 /// collects.
-fn live_state() -> (State, Receiver<BridgeCommand>) {
+pub(super) fn live_state() -> (State, Receiver<BridgeCommand>) {
     let mut state = State::default();
     let (commands, received) = channel();
     state.live_mode = true;
@@ -554,8 +554,15 @@ fn workspace_picker_pr_source_and_attachment_follow_selection() {
             (!checkout).then_some("review")
         );
     }
+    // The start is kept for when the user goes back to a worktree.
     choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Directory);
-    assert!(state.compose.attachments[&key].is_empty());
+    let form = workspace_form_mut(&mut state, &key).unwrap().clone();
+    let source = serde_json::to_value(form.into_source()).unwrap();
+    assert!(source.get("checkoutSource").is_none());
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+    let form = workspace_form_mut(&mut state, &key).unwrap();
+    assert!(form.worktree.pull_request.is_some());
+    assert_eq!(state.compose.attachments[&key].len(), 1);
 }
 
 #[test]
@@ -1242,7 +1249,7 @@ fn disconnect_reverts_pending_changes_and_retries_uploads_once() {
         [
             BridgeCommand::UploadFile {
                 attachment_id,
-                path,
+                source: UploadSource::File(path),
                 file_name,
                 mime_type,
             },
@@ -1347,7 +1354,7 @@ fn attachment_lifecycle_upload_send_and_clear() {
         [
             BridgeCommand::UploadFile {
                 attachment_id,
-                path,
+                source: UploadSource::File(path),
                 file_name,
                 mime_type,
             },
@@ -2193,7 +2200,7 @@ fn a_file_attached_while_disconnected_waits_for_reconnect() {
         [
             BridgeCommand::UploadFile {
                 attachment_id,
-                path,
+                source: UploadSource::File(path),
                 ..
             },
         ] if *path == file => *attachment_id,
@@ -2286,11 +2293,23 @@ fn an_accepted_send_is_forgotten_and_a_newer_draft_is_kept() {
 
 #[test]
 fn a_disconnect_puts_an_unanswered_send_back() {
-    let (state, received) = live_state();
-    let mut rt = runtime(state);
-    send_with_file(&mut rt, &received, "lost in transit");
-    rt.update(|state, _| fail_in_flight(state, "socket closed"));
-    assert_eq!(rt.state.composer.text, "lost in transit");
+    for dispatched in [false, true] {
+        let (state, received) = live_state();
+        let mut rt = runtime(state);
+        let id = send_with_file(&mut rt, &received, "lost in transit");
+        if dispatched {
+            let dispatch = &rt.state.compose.pending_sends[&id].dispatch;
+            assert!(dispatch.try_dispatch());
+        }
+        rt.update(|state, _| fail_in_flight(state, "socket closed"));
+        assert_eq!(rt.state.composer.text, "lost in transit");
+        // Only one that was on its way may have arrived.
+        let error = rt.state.visible_error.as_ref();
+        assert_eq!(
+            error.map(|error| (error.title.as_str(), error.message.as_str())),
+            dispatched.then_some((FAILED_TO_SEND, SEND_UNCONFIRMED))
+        );
+    }
 }
 
 #[test]
@@ -2450,6 +2469,7 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2487,6 +2507,7 @@ fn successful_image_fetch_replaces_a_failed_thumbnail() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2543,6 +2564,7 @@ fn successful_read_replaces_a_fallback_thumbnail_still_decoding() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2613,6 +2635,7 @@ fn a_decode_failure_without_a_recorded_time_is_not_retried_at_once() {
             path: path.clone(),
             id: "id".into(),
             file_name: "corrupt.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2696,6 +2719,7 @@ fn failed_message_thumbnail_waits_before_retrying() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2740,6 +2764,7 @@ fn message_image_cache_keys_include_the_server_id() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     }];
@@ -2786,6 +2811,7 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
             path: path.clone(),
             id: "id".into(),
             file_name: "shot.png".into(),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -3133,6 +3159,7 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
             id: "upload_1".to_owned(),
             file_name: "shot.png".to_owned(),
             path: "/nonexistent/uploads/upload_1/shot.png".to_owned(),
+            ..Default::default()
         }],
         ..crate::state::TimelineEntry::default()
     });
@@ -4116,7 +4143,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
             .is_some()
     );
     rt.click("composer-diff-pill");
-    assert!(rt.state.explorer_open);
+    assert!(rt.state.explorer_open());
     assert_eq!(
         rt.state.explorer_tab(),
         crate::explorer::ExplorerTab::Changes
@@ -4722,6 +4749,46 @@ fn context_details_open_on_hover_or_focus_and_close_on_escape() {
     rt.update(|_, tx| tx.focus("composer-context", true));
     rt.frame(0.0);
     assert!(!context_details(&rt).is_empty());
+}
+
+#[test]
+fn keys_enter_the_context_details_and_escape_returns_to_the_ring() {
+    let mut state = State::default();
+    crate::scenes::context_details_scene(&mut state);
+    state.turn_overlay.dismiss();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("composer-context", true));
+    rt.frame(0.0);
+    let focused = |rt: &mut Runtime<State>| {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let out = seen.clone();
+        rt.update(move |_, tx| *out.borrow_mut() = tx.focused().unwrap_or_default().to_owned());
+        seen.take()
+    };
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    for key in [
+        rune::Key::Down,
+        rune::Key::Enter,
+        rune::Key::Text(" ".into()),
+    ] {
+        rt.key(rune::KeyEvent::from(key));
+        settle(&mut rt);
+        assert!(!context_details(&rt).is_empty());
+        let inside = focused(&mut rt);
+        assert!(inside.ends_with("-refresh"), "{inside}");
+        // The keyboard holds the card open.
+        assert!(!rt.state.turn_overlay.expire(f64::MAX));
+
+        rt.key(rune::KeyEvent::from(rune::Key::Escape));
+        settle(&mut rt);
+        assert!(context_details(&rt).is_empty());
+        assert_eq!(focused(&mut rt), "composer-context");
+    }
 }
 
 #[test]
@@ -5825,6 +5892,10 @@ fn codex_agent_menus_send_changes_for_its_provider() {
         model: Some("gpt-a".into()),
         ..Default::default()
     };
+    // The modes are the agent's own, not those of its provider.
+    assert!(view_of(&state).modes.is_empty());
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.config.modes = codex_catalog().modes;
     let mut rt = runtime(state);
     rt.frame(0.0);
     assert_eq!(view_of(&rt.state).modes[0].id, "sandbox");
@@ -7245,41 +7316,73 @@ fn forge_search_follows_the_active_checkout_and_its_git_status() {
 }
 
 #[test]
-fn remote_composer_hides_and_ignores_forge_search() {
+fn remote_composer_searches_and_attaches_on_its_host() {
     let (mut state, received) = live_state();
-    state.forge_search = true;
-    state.remote_agent = Some(remote_view("agent-review", AgentStatus::Idle));
+    let mut view = remote_view("agent-review", AgentStatus::Idle);
+    view.session.config.cwd = "/checkout".into();
+    state.remote_agent = Some(view);
     state.sync_composer_owner();
     drain(&received);
-    assert_eq!(forge_cwd(&state), None);
+    assert_eq!(forge_cwd(&state), Some("/checkout"));
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.click("remote-composer-remote-composer-attach");
     rt.frame(0.01);
-    assert!(
-        rt.elements().iter().all(|element| element
-            .key
-            .as_deref()
-            .is_none_or(|key| !key.contains("composer-attach-forge"))),
-        "the remote attach menu hides issue and PR search"
-    );
-    // A forge search command aimed at the remote composer does nothing.
-    rt.update(|state, _| {
-        search::open(state, search::Source::Forge("/checkout".into()));
+    rt.click("composer-attach-forge");
+    let at_host = |received: &Receiver<BridgeCommand>| {
+        drain(received)
+            .into_iter()
+            .find_map(|command| match command {
+                BridgeCommand::SearchAttachments(search::Search::At(server_id, search)) => {
+                    assert_eq!(server_id, "remote");
+                    Some(*search)
+                }
+                _ => None,
+            })
+    };
+    let Some(search::Search::Forge(request, ..)) = at_host(&received) else {
+        panic!("the picker searches on the host of the agent");
+    };
+    assert_eq!(request.cwd, "/checkout");
+
+    // The address in a prompt is compared with the remote on that host.
+    rt.update(|state, tx| {
+        crate::state::set_open_menu(state, None);
+        let text = "https://github.com/o/r/issues/1";
+        state.composer.replace_text(text);
+        auto_attach::poll(state, tx);
     });
-    assert!(rt.state.compose.picker.resources.is_none());
-    rt.frame(0.02);
-    assert!(
-        !drain(&received)
-            .iter()
-            .any(|command| matches!(command, BridgeCommand::SearchAttachments(_)))
-    );
+    let asked = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::Branch(BranchQuery::RemoteUrl {
+                server_id,
+                cwd,
+                reply,
+            }) => Some((server_id, cwd, reply)),
+            _ => None,
+        });
+    let (server_id, cwd, reply) = asked.unwrap();
+    assert_eq!((server_id.as_deref(), &*cwd), (Some("remote"), "/checkout"));
+    reply
+        .set(Ok(Some("git@github.com:o/r.git".into())))
+        .unwrap();
+    rt.update(|state, tx| {
+        auto_attach::poll(state, tx);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(310));
+    rt.update(|state, tx| {
+        auto_attach::poll(state, tx);
+    });
+    let Some(search::Search::Linked(request)) = at_host(&received) else {
+        panic!("the address is looked up on the host of the agent");
+    };
+    assert_eq!((&*request.cwd, &*request.query), ("/checkout", "1"));
 }
 
 #[test]
 fn plus_menu_opens_forge_search_and_discards_superseded_results() {
     let (mut state, received) = live_state();
-    state.forge_search = true;
     let workspace = state
         .workspaces
         .iter_mut()
@@ -7418,9 +7521,12 @@ fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
         kind: Some(paseo_protocol::SlashCommandKind::Skill),
     });
     commands_loaded(&mut state, &q.request_id, Some(commands.to_vec()));
-    let rows = &popup(&state).unwrap().rows;
-    assert_eq!(rows.len(), names.len());
+    // Enter must not run one of them before anything is typed.
+    assert!(popup(&state).unwrap().rows.is_empty());
     for name in names {
+        state.composer.replace_text(format!("/{name}"));
+        state.composer_changed(&mut tx);
+        let rows = &popup(&state).unwrap().rows;
         assert!(rows.iter().any(
             |row| matches!(row, Row::Command(c, Source::App) if c.name == name && c.kind.is_none())
         ));
@@ -7437,6 +7543,128 @@ fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
             .try_iter()
             .any(|c| matches!(c, BridgeCommand::ArchiveAgents(_)))
     );
+}
+
+fn slash_commands(names: &[&str]) -> Vec<paseo_protocol::AgentSlashCommand> {
+    let command = |name: &&str| paseo_protocol::AgentSlashCommand {
+        name: (*name).to_owned(),
+        description: String::new(),
+        argument_hint: String::new(),
+        kind: None,
+    };
+    names.iter().map(command).collect()
+}
+
+fn command_requests(
+    received: &Receiver<BridgeCommand>,
+) -> Vec<paseo_protocol::ListCommandsRequest> {
+    let commands = received.try_iter().filter_map(|command| match command {
+        BridgeCommand::ListCommands(request) => Some(request),
+        _ => None,
+    });
+    commands.collect()
+}
+
+#[test]
+fn a_bare_slash_selects_the_agents_commands_before_paseos() {
+    use crate::completion::{Row, Source, commands_loaded, popup};
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    state.composer.replace_text("/");
+    state.composer_changed(&mut tx);
+    let request = command_requests(&received).remove(0);
+    let commands = slash_commands(&["compact", "exit", "review"]);
+    commands_loaded(&mut state, &request.request_id, Some(commands));
+    let popup = popup(&state).unwrap();
+    let names = popup.rows.iter().rev().map(|row| match row {
+        Row::Command(command, source) => (command.name.as_str(), *source == Source::App),
+        Row::File(_) => panic!("a command"),
+    });
+    let names: Vec<_> = names.collect();
+    assert_eq!(
+        names[..3],
+        [("compact", false), ("review", false), ("exit", true)]
+    );
+    assert_eq!(popup.selected, popup.rows.len() - 1);
+}
+
+#[test]
+fn a_command_in_a_reply_goes_to_the_prompt() {
+    use crate::completion::{commands_loaded, poll};
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.agent_by_id_mut(&agent).unwrap().timeline = vec![crate::state::TimelineEntry {
+        id: "reply".into(),
+        kind: TimelineKind::Assistant,
+        body: "Run `/compact`, [review](/review) or `/other`.".into(),
+        ..Default::default()
+    }];
+    let mut rt = runtime(state);
+    rt.update(|state, tx| {
+        poll(state, tx);
+    });
+    let mut requests = command_requests(&received);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].agent_id, agent);
+    rt.frame(0.0);
+    let link = "paseo-command:/compact";
+    assert!(rt.find(link).is_none());
+
+    // Typing a slash meanwhile waits for the same answer.
+    let id = requests.remove(0).request_id;
+    rt.update(|state, tx| {
+        state.composer.replace_text("/");
+        state.composer_changed(tx);
+        commands_loaded(state, &id, Some(slash_commands(&["compact", "review"])));
+        assert_eq!(crate::completion::popup(state).unwrap().rows.len(), 7);
+        state.composer.replace_text("please");
+        state.composer_changed(tx);
+        poll(state, tx);
+    });
+    assert!(command_requests(&received).is_empty());
+    rt.frame(0.1);
+    assert!(rt.find("paseo-command:/other").is_none());
+    rt.click(link);
+    assert_eq!(rt.state.composer.text, "please /compact ");
+    rt.frame(0.2);
+    rt.click("/review");
+    assert_eq!(rt.state.composer.text, "please /compact /review ");
+    assert!(rt.state.pending_timeline_link.is_none());
+
+    // Another provider has commands of its own.
+    rt.update(|state, tx| {
+        state.agent_by_id_mut(&agent).unwrap().provider = "codex".into();
+        poll(state, tx);
+    });
+    let id = command_requests(&received).remove(0).request_id;
+    rt.frame(0.3);
+    assert!(rt.find(link).is_none());
+    // A failure is asked again after a while, not at once.
+    rt.update(|state, tx| {
+        commands_loaded(state, &id, None);
+        poll(state, tx);
+    });
+    assert!(command_requests(&received).is_empty());
+    std::thread::sleep(Duration::from_millis(1010));
+    rt.update(|state, tx| {
+        poll(state, tx);
+    });
+    let id = command_requests(&received).remove(0).request_id;
+    // The list that is open waits for the same request, and for the next one if it fails.
+    rt.update(|state, tx| {
+        let rows = |state: &State| crate::completion::popup(state).map(|p| p.rows.len());
+        state.composer.replace_text("/pl");
+        state.composer_changed(tx);
+        commands_loaded(state, &id, None);
+        assert_eq!(rows(state), Some(0));
+        std::thread::sleep(Duration::from_millis(2010));
+        poll(state, tx);
+        // Without the keyboard focus the list closes.
+        state.composer_changed(tx);
+        let id = command_requests(&received).remove(0).request_id;
+        commands_loaded(state, &id, Some(slash_commands(&["plan"])));
+        assert_eq!(rows(state), Some(1));
+    });
 }
 
 #[test]
@@ -8256,13 +8484,19 @@ fn remote_send_success_drops_sent_attachment_thumbnails() {
         add_image_bytes(&mut state, std::sync::Arc::from(tiny_png()));
         let id = state.compose.attachments[&key][0].id;
         assert!(state.compose.thumbnails.contains_key(&id));
+        let file = WorkspaceFileSelection::WholeFile;
+        attach_workspace_file(&mut state, &key, "notes.txt", file);
         state.set_composer_text(&key, "look".into());
         state.send_remote_message();
         let commands = drain(&received);
-        let request_id = commands
+        let (request_id, message_id) = commands
             .iter()
             .find_map(|command| match command {
-                BridgeCommand::SendRemoteMessage { request_id, .. } => Some(*request_id),
+                BridgeCommand::SendRemoteMessage {
+                    request_id,
+                    message_id,
+                    ..
+                } => Some((*request_id, message_id.clone())),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("expected one remote send, got {commands:?}"));
@@ -8275,7 +8509,50 @@ fn remote_send_success_drops_sent_attachment_thumbnails() {
             !state.compose.thumbnails.contains_key(&id),
             "queued={queued}"
         );
+        // Going back to the message brings the file back.
+        let recorded = &state.compose.recorded_attachments[&message_id];
+        assert_eq!(recorded.len(), 1, "queued={queued}");
+        assert_eq!(recorded[0].name, "notes.txt");
     }
+}
+
+#[test]
+fn a_rewound_image_that_could_not_be_read_stays_away_with_a_notice() {
+    let (mut state, _received) = live_state();
+    let key = state.selected_composer_key().expect("key");
+    let entry = crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: ["/lost.png", "/kept.png"]
+            .map(|path| crate::timeline::MessageImage {
+                path: path.into(),
+                id: path.into(),
+                file_name: path.trim_start_matches('/').into(),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let attachments = super::queue::sent_with(&mut state, None, &entry);
+    let again = attachments.clone();
+    finish_message_image(&mut state, None, "/lost.png".into(), None);
+    let lost = &state.compose.message_thumbnails[&message_image_key(None, "/lost.png")];
+    assert!(lost.image.as_ref().expect("fallback").wait().is_err());
+    let put_back = super::queue::put_back_rewound;
+    assert!(put_back(&mut state, None, &key, "Look".into(), attachments));
+    let names: Vec<_> = state.compose.attachments[&key]
+        .iter()
+        .map(|attachment| attachment.name.as_str())
+        .collect();
+    assert_eq!(names, ["kept.png"]);
+    assert_eq!(state.composer_text(&key), "Look");
+    let notice = tr(state.settings.lang(), "一部の画像を復元できませんでした。");
+    let shown = crate::sidebar_archive::take_toast(&mut state);
+    assert_eq!(shown.as_deref(), Some(notice));
+    // A newer draft stays, and the notice still comes.
+    assert!(!put_back(&mut state, None, &key, "Again".into(), again));
+    assert_eq!(state.composer_text(&key), "Look");
+    let shown = crate::sidebar_archive::take_toast(&mut state);
+    assert_eq!(shown.as_deref(), Some(notice));
 }
 
 #[test]
@@ -8421,4 +8698,121 @@ fn remote_recall_uses_the_remote_timeline_not_the_selected_local_agent() {
     rt.key(KeyEvent::from(Key::Up));
     rt.frame(0.03);
     assert!(rt.state.composer.text.is_empty());
+}
+
+/// A chat whose last reply is `body`.
+fn replied(body: &str) -> State {
+    let mut state = State::default();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![crate::state::TimelineEntry {
+        id: "reply".into(),
+        kind: TimelineKind::Assistant,
+        body: body.into(),
+        ..Default::default()
+    }];
+    state
+}
+
+#[test]
+fn a_reply_diagram_opens_over_the_window_and_closes_back() {
+    let mut rt = runtime(replied("```mermaid\nflowchart LR\n A --> B\n```"));
+    rt.frame(0.0);
+    let key = |rt: &mut Runtime<State>, prefix: &str| {
+        let found = rt.elements().into_iter().filter_map(|e| e.key);
+        found.into_iter().find(|key| key.starts_with(prefix))
+    };
+    let open = key(&mut rt, "diagram-fullscreen-").expect("fullscreen button");
+    rt.click(&open);
+    rt.frame(0.1);
+    assert!(matches!(
+        &rt.state.compose.lightbox,
+        Some(Lightbox::Diagram(open)) if open.borrow().source.contains("A --> B")
+    ));
+    let [_, _, width, height] = rt.presented("lightbox-canvas").unwrap().0;
+    assert_eq!([width, height], [1280.0, 800.0]);
+    rt.click("lightbox-in");
+    rt.frame(0.1);
+    let transform = |rt: &Runtime<State>| rt.state.compose.lightbox.as_ref().unwrap().transform();
+    assert_eq!(transform(&rt).scale, 1.25);
+    rt.click("lightbox-fit");
+    assert_eq!(transform(&rt), crate::view::zoom_geometry::FIT);
+    // A reply still arriving extends the open diagram and fits its new size.
+    rt.click("lightbox-in");
+    rt.frame(0.1);
+    rt.update(|state, _| {
+        state.agent_by_id_mut("agent-claude").unwrap().timeline[0].body =
+            "```mermaid\nflowchart LR\n A --> B\n B --> C\n```".into();
+    });
+    rt.frame(0.1);
+    assert!(matches!(
+        &rt.state.compose.lightbox,
+        Some(Lightbox::Diagram(open)) if open.borrow().source.contains("B --> C")
+    ));
+    assert_eq!(transform(&rt), crate::view::zoom_geometry::FIT);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.1);
+    assert!(rt.state.compose.lightbox.is_none());
+    rt.click(&open);
+    rt.frame(0.1);
+    rt.click("lightbox-close");
+    rt.frame(0.1);
+    assert!(rt.state.compose.lightbox.is_none());
+
+    let toggle = key(&mut rt, "diagram-toggle-").unwrap();
+    rt.click(&toggle);
+    rt.frame(0.1);
+    assert_eq!(key(&mut rt, "diagram-fullscreen-"), None);
+    rt.click(&toggle);
+}
+
+#[test]
+fn a_reply_link_says_where_it_goes_unless_its_text_does() {
+    let mut rt = runtime(replied(
+        "[docs](https://example.com/guide) and [https://example.org](https://example.org)",
+    ));
+    rt.frame(0.0);
+    let help = |label: &str| {
+        let links = rt.elements().into_iter().filter(|e| e.role == "link");
+        let mut named = links.filter(|e| e.label.as_deref().or(e.text.as_deref()) == Some(label));
+        named.next().expect(label).help
+    };
+    assert_eq!(help("docs").as_deref(), Some("https://example.com/guide"));
+    assert_eq!(help("https://example.org"), None);
+}
+
+#[test]
+fn a_reply_image_can_be_copied_from_its_menu() {
+    let mut state = State::default();
+    let png = rune::FramePixels {
+        width: 64,
+        height: 64,
+        scale: 1.0,
+        rgba: vec![255; 64 * 64 * 4].into(),
+    }
+    .to_png()
+    .unwrap();
+    let images = &state.compose.markdown_images;
+    let src = images.preload_scene_png(&state.compose.image_cache, png);
+    let timeline = replied(&format!("![shot]({src})"))
+        .agent_by_id_mut("agent-claude")
+        .unwrap()
+        .timeline
+        .clone();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = timeline;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let image = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "image" && e.label.as_deref() == Some("shot"))
+        .expect("reply image");
+    let (x, y) = (image.rect[0] + 20.0, image.rect[1] + 20.0);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.0);
+    assert!(rt.popup_menu().is_some());
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    rt.resolve_popup(Some("copy-image")).unwrap();
+    rt.frame(0.0);
+    assert!(clip.content().is_some_and(|c| c.image().is_some()));
 }

@@ -141,6 +141,7 @@ async fn start_with_plugins(home: &Path) -> DaemonHandle {
         "opencode",
         "pi",
         "antigravity",
+        "mistral-vibe",
     ]
     .map(|id| (id.to_owned(), json!({"enabled": false})));
     let providers: serde_json::Map<_, _> = off.into_iter().collect();

@@ -519,14 +519,14 @@ fn a_plugin_command_is_offered_and_runs_instead_of_being_sent() {
             Row::Command(command, source) => (command.name.as_str(), source),
             Row::File(_) => panic!("a file"),
         });
-        // Rune draws the best match at the bottom.
-        let rows: Vec<_> = rows.skip(5).collect();
+        // Rune draws the best match at the bottom, and Paseo's own commands come last.
+        let rows: Vec<_> = rows.take(3).collect();
         assert_eq!(
             rows,
             [
+                ("init", &Source::Agent),
                 ("note", &Source::Plugin(PLUGIN.into())),
-                ("compact", &Source::Plugin(PLUGIN.into())),
-                ("init", &Source::Agent)
+                ("compact", &Source::Plugin(PLUGIN.into()))
             ]
         );
     });

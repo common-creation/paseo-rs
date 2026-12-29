@@ -374,6 +374,7 @@ fn note_activity(
         id,
         kind,
         url,
+        updated_at: None,
         message,
     })
 }

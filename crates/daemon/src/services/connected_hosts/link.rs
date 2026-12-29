@@ -1,6 +1,7 @@
 use super::*;
 use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use paseo_core::device_key::DeviceKey;
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use paseo_relay::Io as Stream;
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ const LIVENESS_TEST_OVERRIDE_FILE: &str = "hosts-liveness-test.json";
 pub(super) struct LivenessTiming {
     pub(super) interval: Duration,
     pub(super) timeout: Duration,
+    /// Until the other connections are tried for a better one.
+    pub(super) probe: Duration,
 }
 
 impl Default for LivenessTiming {
@@ -46,6 +49,7 @@ impl Default for LivenessTiming {
         Self {
             interval: LIVENESS_HEARTBEAT_INTERVAL,
             timeout: LIVENESS_HEARTBEAT_TIMEOUT,
+            probe: scout::FIRST_PROBE,
         }
     }
 }
@@ -67,14 +71,32 @@ pub(super) fn liveness_timing(home: &std::path::Path) -> LivenessTiming {
     LivenessTiming {
         interval: millis("intervalMs", default.interval),
         timeout: millis("timeoutMs", default.timeout),
+        probe: millis("probeMs", default.probe),
     }
 }
 
-fn is_pong(frame: &Message) -> bool {
+pub(super) fn is_pong(frame: &Message) -> bool {
     matches!(frame, Message::Text(text) if serde_json::from_str::<Value>(text).is_ok_and(|value| value["type"] == "pong"))
 }
 
 type Socket = paseo_relay::Socket<paseo_relay::WebSocket>;
+/// A daemon that let this one in.
+pub(super) struct Connected {
+    pub(super) socket: Socket,
+    info: ServerInfoStatusPayload,
+    process: Option<Arc<SshProcess>>,
+    /// The connection for the next time, once its invitation is used up.
+    next: Option<String>,
+}
+
+impl Connected {
+    pub(super) async fn end(self) {
+        if let Some(process) = self.process {
+            process.shutdown().await;
+        }
+    }
+}
+
 type Handler = mpsc::Sender<Result<Message, Error>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -392,6 +414,64 @@ fn authentication_failed() -> Error {
     )
 }
 
+/// Why the host turned a hello down.
+fn refused(reason: Option<&str>) -> Error {
+    match reason {
+        Some("invalid_invite") => error(
+            "invalid_invite",
+            "The invitation is invalid or already used. Ask an owner of the host for a new one.",
+        ),
+        Some("invite_expired") => error(
+            "invite_expired",
+            "The invitation has expired. Ask an owner of the host for a new one.",
+        ),
+        _ => authentication_failed(),
+    }
+}
+
+/// Whether the host knows who is there. An open one lets everybody in.
+async fn is_known(socket: &mut Socket) -> bool {
+    let list = json!({"type":"daemon.clients.list.request","requestId":"signed-in"});
+    let list = json!({"type":"session","message":list}).to_string();
+    if socket.send(Message::text(list)).await.is_err() {
+        return false;
+    }
+    while let Some(Ok(frame)) = socket.next().await {
+        let Message::Text(text) = frame else { continue };
+        let value: Value = serde_json::from_str(&text).unwrap_or_default();
+        let answer = &value["message"]["payload"];
+        if answer["requestId"] == "signed-in" {
+            let sessions = answer["sessions"].as_array().into_iter().flatten();
+            return !sessions
+                .into_iter()
+                .any(|own| own["isCurrentSession"] == true && own["authMethod"] == "unprotected");
+        }
+    }
+    false
+}
+
+fn server_changed() -> Error {
+    error(
+        "server_id_mismatch",
+        "Daemon identity changed. Verify the destination and explicitly replace its identity.",
+    )
+}
+
+fn self_host() -> Error {
+    error(
+        "self_host",
+        "This connection reaches this daemon. Remove it or replace the connection.",
+    )
+}
+
+fn serves_host_links(info: &ServerInfoStatusPayload) -> bool {
+    info.features.as_ref().is_some_and(|features| {
+        ["connectedHosts", "hostMultiplexing"]
+            .iter()
+            .all(|key| features.get(*key) == Some(&Value::Bool(true)))
+    })
+}
+
 fn offline() -> Error {
     error(
         "host_offline",
@@ -524,8 +604,36 @@ impl LiveLink {
     }
 }
 
+/// Whether trying again is of no use.
+fn is_terminal(failure: &Error) -> bool {
+    matches!(
+        failure.code.as_str(),
+        "server_id_mismatch"
+            | "self_host"
+            | "duplicate_host"
+            | "authentication_failed"
+            | "invalid_invite"
+            | "invite_expired"
+            | "invalid_connection"
+    )
+}
+
 impl ConnectedHostsService {
-    fn hello(&self, id: &str, password: Option<String>) -> Value {
+    /// The key that this machine signs in to other daemons with.
+    async fn device_key(&self) -> std::io::Result<DeviceKey> {
+        let home = self.path.parent().unwrap_or(Path::new("")).to_owned();
+        tokio::task::spawn_blocking(move || DeviceKey::load_or_create(&home))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    fn hello(
+        &self,
+        id: &str,
+        password: Option<String>,
+        invite: Option<String>,
+        device: Option<&DeviceKey>,
+    ) -> Value {
         let (platform, os) = match std::env::consts::OS {
             "macos" => ("macos", "macOS"),
             "windows" => ("windows", "Windows"),
@@ -558,6 +666,15 @@ impl ConnectedHostsService {
         if let Some(password) = password {
             hello["auth"] = json!({"kind":"password","password":password});
         }
+        if let Some(device) = device {
+            hello["device"] = json!({
+                "alg":"ed25519","publicKeyB64":device.public_key_b64(),"label":self.identity.label
+            });
+            hello["capabilities"]["device_auth"] = json!(true);
+        }
+        if let Some(invite) = invite {
+            hello["invite"] = json!(invite);
+        }
         hello
     }
 
@@ -567,7 +684,11 @@ impl ConnectedHostsService {
         connection: &str,
         ssh_slot: &StdMutex<Option<Arc<SshProcess>>>,
     ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
-        let target = target::parse(connection)?;
+        let mut target = target::parse(connection)?;
+        if target.invite.is_some() {
+            // The password is for the owner, and would win.
+            target.password = None;
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
@@ -581,7 +702,9 @@ impl ConnectedHostsService {
                     true => error("authentication_failed", failure.to_string()),
                     false => offline(),
                 })?;
-            let (socket, info) = self.greet(id, socket, target.password, None).await?;
+            let (socket, info) = self
+                .greet(id, socket, target.password, target.invite, None)
+                .await?;
             return Ok((socket, info, None));
         }
         let mut request = target
@@ -651,7 +774,13 @@ impl ConnectedHostsService {
             Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
         };
         let (socket, info) = self
-            .greet(id, socket, target.password, ssh_process.as_ref())
+            .greet(
+                id,
+                socket,
+                target.password,
+                target.invite,
+                ssh_process.as_ref(),
+            )
             .await?;
         Ok((socket, info, ssh_process))
     }
@@ -662,13 +791,23 @@ impl ConnectedHostsService {
         id: &str,
         mut socket: Socket,
         password: Option<String>,
+        invite: Option<String>,
         ssh_process: Option<&Arc<SshProcess>>,
     ) -> Result<(Socket, ServerInfoStatusPayload), Error> {
-        if socket
-            .send(Message::text(self.hello(id, password).to_string()))
-            .await
-            .is_err()
-        {
+        // A host this daemon was invited to knows it by its key.
+        let device = match password {
+            Some(_) => None,
+            None => match self.device_key().await {
+                Ok(key) => Some(key),
+                Err(failure) if invite.is_some() => {
+                    tracing::warn!("Cannot read the key of this device: {failure}");
+                    return Err(error("host_error", "Cannot read the key of this device."));
+                }
+                Err(_) => None,
+            },
+        };
+        let hello = self.hello(id, password, invite, device.as_ref());
+        if socket.send(Message::text(hello.to_string())).await.is_err() {
             return Err(dial_failure(ssh_process, offline()).await);
         }
         loop {
@@ -688,7 +827,23 @@ impl ConnectedHostsService {
                 Err(_) => return Err(dial_failure(ssh_process, offline()).await),
             };
             if value["type"] == "hello.rejected" {
-                return Err(dial_failure(ssh_process, authentication_failed()).await);
+                let failure = refused(value["reason"].as_str());
+                return Err(dial_failure(ssh_process, failure).await);
+            }
+            if value["type"] == "hello.challenge"
+                && let Some(device) = &device
+            {
+                let signed = paseo_protocol::device_auth_transcript(
+                    value["serverId"].as_str().unwrap_or_default(),
+                    value["daemonPublicKeyB64"].as_str().unwrap_or_default(),
+                    value["nonce"].as_str().unwrap_or_default(),
+                );
+                let proof = json!({
+                    "type":"hello.proof","alg":"ed25519","signatureB64":device.sign_b64(&signed)
+                });
+                if socket.send(Message::text(proof.to_string())).await.is_err() {
+                    return Err(dial_failure(ssh_process, offline()).await);
+                }
             }
             if value["type"] == "session"
                 && value["message"]["type"] == "status"
@@ -711,7 +866,7 @@ impl ConnectedHostsService {
     }
 
     async fn accept(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         info: ServerInfoStatusPayload,
         tx: mpsc::Sender<Message>,
@@ -721,10 +876,7 @@ impl ConnectedHostsService {
         let server = info.server_id.as_str();
         if let Some(pin) = &state.rows[index].host.server_id.0 {
             if pin != server {
-                return Err(error(
-                    "server_id_mismatch",
-                    "Daemon identity changed. Verify the destination and explicitly replace its identity.",
-                ));
+                return Err(server_changed());
             }
         } else {
             let mut rows = state.rows.clone();
@@ -733,25 +885,29 @@ impl ConnectedHostsService {
             self.changed(&state);
         }
         if server == self.identity.server_id {
-            return Err(error(
-                "self_host",
-                "This connection reaches this daemon. Remove it or replace the connection.",
-            ));
+            return Err(self_host());
         }
-        if state.rows[..index]
-            .iter()
-            .any(|row| row.host.server_id.0.as_deref() == Some(server))
-        {
+        let same = |row: &Saved| row.host.server_id.0.as_deref() == Some(server);
+        if let Some(first) = state.rows[..index].iter().position(same) {
+            if state.rows[index].joins(&state.rows[first]) {
+                self.join(&mut state, first, index).await?;
+                return Err(error("host_unknown", "The host was registered already"));
+            }
             return Err(error(
                 "duplicate_host",
                 "Another registration already owns this daemon. Remove the duplicate registration.",
             ));
         }
-        if !info.features.as_ref().is_some_and(|features| {
-            ["connectedHosts", "hostMultiplexing"]
-                .iter()
-                .all(|key| features.get(*key) == Some(&Value::Bool(true)))
-        }) {
+        // This one could not be reached when another way to the daemon was added.
+        let later = state.rows[index + 1..].iter().position(same);
+        if let Some(later) = later.map(|later| index + 1 + later) {
+            let (row, added) = (&state.rows[index], &state.rows[later]);
+            if row.joins(added) || added.joins(row) {
+                self.join(&mut state, later, index).await?;
+                return Err(error("host_unknown", "The host was registered already"));
+            }
+        }
+        if !serves_host_links(&info) {
             return Err(error(
                 "unsupported_capability",
                 "Update the destination daemon to use connected hosts; retrying automatically.",
@@ -765,29 +921,231 @@ impl ConnectedHostsService {
         host.next_retry_at.0 = None;
         self.commit(&mut state, rows).await?;
         let link = Arc::new(LiveLink::new(info, tx));
-        state.live.insert(id.into(), link.clone());
+        if let Some(before) = state.live.insert(id.into(), link.clone()) {
+            before.close(error("host_offline", "Host moved to another connection"));
+        }
         self.changed(&state);
         Ok(link)
     }
 
-    async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
-        let (socket, info, ssh_process) = {
-            let ssh_slot: StdMutex<Option<Arc<SshProcess>>> = StdMutex::new(None);
-            match timeout(
-                Duration::from_secs(10),
-                self.dial(id, connection, &ssh_slot),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    // A dial deadline can fire after authentication failure was already
-                    // printed to stderr, so classify what was read before calling it offline.
-                    let process = ssh_slot.lock().unwrap().clone();
-                    return Err(dial_failure(process.as_ref(), offline()).await);
-                }
+    async fn dial_in_time(
+        &self,
+        id: &str,
+        connection: &str,
+    ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
+        let ssh_slot: StdMutex<Option<Arc<SshProcess>>> = StdMutex::new(None);
+        match timeout(
+            Duration::from_secs(10),
+            self.dial(id, connection, &ssh_slot),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // A dial deadline can fire after authentication failure was already
+                // printed to stderr, so classify what was read before calling it offline.
+                let process = ssh_slot.lock().unwrap().clone();
+                Err(dial_failure(process.as_ref(), offline()).await)
             }
+        }
+    }
+
+    /// Dials the host and uses the invitation up, if the connection has one.
+    async fn sign_in(&self, id: &str, connection: &str) -> Result<Connected, Error> {
+        let invited = target::parse(connection)?.invite.is_some();
+        let refused = match self.dial_in_time(id, connection).await {
+            Ok((socket, info, process)) => {
+                return Ok(Connected {
+                    socket,
+                    info,
+                    process,
+                    next: invited.then(|| target::without_invite(connection)),
+                });
+            }
+            Err(failure) => failure,
         };
+        if refused.code != "invalid_invite" {
+            return Err(refused);
+        }
+        // It may have been used right before this daemon stopped, and then the key gets in.
+        let next = target::without_invite(connection);
+        let Ok((mut socket, info, process)) = self.dial_in_time(id, &next).await else {
+            return Err(refused);
+        };
+        let known = timeout(Duration::from_secs(10), is_known(&mut socket))
+            .await
+            .unwrap_or(false);
+        if !known {
+            if let Some(process) = &process {
+                process.shutdown().await;
+            }
+            return Err(refused);
+        }
+        Ok(Connected {
+            socket,
+            info,
+            process,
+            next: Some(next),
+        })
+    }
+
+    /// As [`Self::sign_in`], but only to the daemon that the host is known as.
+    pub(super) async fn sign_in_to(
+        &self,
+        id: &str,
+        route: &str,
+        pinned: Option<&str>,
+    ) -> Result<Connected, Error> {
+        let found = self.sign_in(id, route).await?;
+        if pinned.is_some_and(|pin| pin != found.info.server_id.as_str()) {
+            found.end().await;
+            return Err(server_changed());
+        }
+        Ok(found)
+    }
+
+    /// Signs in over one of the saved connections, which is the one in use then.
+    pub(super) async fn sign_in_over(
+        &self,
+        id: &str,
+        route: &str,
+        pinned: Option<&str>,
+    ) -> Result<Connected, Error> {
+        let found = self.sign_in_to(id, route, pinned).await?;
+        self.in_use(id, route, &found).await?;
+        Ok(found)
+    }
+
+    async fn in_use(&self, id: &str, route: &str, found: &Connected) -> Result<(), Error> {
+        if let Some(next) = &found.next {
+            self.invite_used(id, route, next).await?;
+        }
+        let mut state = self.writable().await?;
+        let index = state.index(id)?;
+        if let Some(name) = super::route_name(route) {
+            state.rows[index].host.target_description = name;
+        }
+        Ok(())
+    }
+
+    /// Saves the connection without the invitation that was used up.
+    async fn invite_used(&self, id: &str, connection: &str, next: &str) -> Result<(), Error> {
+        let mut state = self.writable().await?;
+        let index = state.index(id)?;
+        let mut rows = state.rows.clone();
+        let row = &mut rows[index];
+        let saved = std::iter::once(&mut row.connection)
+            .chain(&mut row.others)
+            .find(|route| *route == connection);
+        if let Some(saved) = saved {
+            *saved = next.to_owned();
+            self.commit(&mut state, rows).await?;
+        }
+        Ok(())
+    }
+
+    /// Gets in to the host. Of several ways, it is the first that does (upstream
+    /// `maybeActivateFirstAvailable`).
+    async fn sign_in_first(&self, id: &str) -> Result<Connected, Error> {
+        let (routes, pinned) = {
+            let state = self.state.lock().await;
+            let row = &state.rows[state.index(id)?];
+            let routes: Vec<_> = row.routes().cloned().collect();
+            (routes, row.host.server_id.0.clone())
+        };
+        let pinned = &pinned;
+        let mut tries: FuturesUnordered<_> = routes
+            .iter()
+            .map(|route| async move {
+                let found = self.sign_in_to(id, route, pinned.as_deref()).await?;
+                Ok((route, found))
+            })
+            .collect();
+        let mut failure: Option<Error> = None;
+        while let Some(tried) = tries.next().await {
+            let (route, found) = match tried {
+                Ok(found) => found,
+                Err(error) => {
+                    // A way that may work later is worth waiting for.
+                    if failure.as_ref().is_none_or(is_terminal) {
+                        failure = Some(error);
+                    }
+                    continue;
+                }
+            };
+            self.in_use(id, route, &found).await?;
+            return Ok(found);
+        }
+        Err(failure.unwrap_or_else(offline))
+    }
+
+    /// Whether the link of a daemon gets in there, before it replaces what is saved (upstream
+    /// `probeAndUpsertOffer`). Returns what to save.
+    pub(super) async fn try_pairing(
+        &self,
+        id: &str,
+        connection: &str,
+        pinned: Option<&str>,
+    ) -> Result<String, Error> {
+        let expected = target::parse(connection)?
+            .relay
+            .map(|offer| offer.server_id);
+        let Some(expected) = expected else {
+            return Err(error("invalid_connection", "This is not a pairing link."));
+        };
+        if pinned.is_some_and(|pinned| pinned != expected) {
+            return Err(server_changed());
+        }
+        // The session of the host itself goes on under its own client ID.
+        let tried = self.sign_in(&format!("{id}-pairing"), connection).await;
+        let Connected {
+            mut socket,
+            info,
+            next,
+            ..
+        } = tried.map_err(|failure| match failure.code.as_str() {
+            "host_offline" => error("host_offline", "Cannot reach host. Check the connection."),
+            _ => failure,
+        })?;
+        let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
+        if info.server_id.as_str() != expected {
+            return Err(error(
+                "server_id_mismatch",
+                "The link leads to another daemon than it says.",
+            ));
+        }
+        if expected == self.identity.server_id {
+            return Err(self_host());
+        }
+        if !serves_host_links(&info) {
+            return Err(error(
+                "unsupported_capability",
+                "Update the destination daemon to use connected hosts.",
+            ));
+        }
+        Ok(next.unwrap_or_else(|| connection.to_owned()))
+    }
+
+    async fn connect(self: &Arc<Self>, id: &str) -> Result<(), Error> {
+        let mut found = self.sign_in_first(id).await?;
+        while let Some(better) = self.serve(id, found).await? {
+            found = better;
+        }
+        Ok(())
+    }
+
+    /// Goes on until the connection ends, or a better one is there to go on with.
+    async fn serve(
+        self: &Arc<Self>,
+        id: &str,
+        found: Connected,
+    ) -> Result<Option<Connected>, Error> {
+        let Connected {
+            socket,
+            info,
+            process: ssh_process,
+            ..
+        } = found;
         let (tx, rx) = mpsc::channel(256);
         let link = match self.accept(id, info, tx.clone()).await {
             Ok(link) => link,
@@ -815,15 +1173,18 @@ impl ConnectedHostsService {
         let mut probe_deadline: Option<Instant> = None;
         let mut received_activity = false;
         let mut failures = 0u32;
+        let trips = scout::RoundTrips::default();
+        let mut better = Box::pin(self.find_better(id, &trips));
         let outcome = async {
             loop {
                 let ping_due = probe_deadline.is_none().then_some(next_ping);
                 let probe_due = probe_deadline;
                 tokio::select! {
-                    _ = &mut writer => return Ok(()),
+                    better = &mut better => return Ok(Some(better)),
+                    _ = &mut writer => return Ok(None),
                     incoming=incoming.next()=>match incoming{
                         Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
-                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
+                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(None),
                         Some(Ok(message))=>{
                             // Any inbound frame proves the link is alive, matching upstream's
                             // transport activity reset. Only a pong settles an outstanding probe.
@@ -831,7 +1192,10 @@ impl ConnectedHostsService {
                             if probe_deadline.is_some() {
                                 received_activity = true;
                             }
-                            if is_pong(&message) && probe_deadline.take().is_some() {
+                            if is_pong(&message)
+                                && let Some(deadline) = probe_deadline.take()
+                            {
+                                trips.record((Instant::now() + timing.timeout) - deadline);
                                 received_activity = false;
                                 next_ping = Instant::now() + timing.interval;
                             }
@@ -844,7 +1208,7 @@ impl ConnectedHostsService {
                         let ping = Message::text(json!({"type":"ping"}).to_string());
                         match tx.try_send(ping) {
                             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
                         }
                         probe_deadline = Some(Instant::now() + timing.timeout);
                         received_activity = false;
@@ -853,7 +1217,7 @@ impl ConnectedHostsService {
                         if !received_activity {
                             failures += 1;
                             if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
-                                return Ok(());
+                                return Ok(None);
                             }
                         }
                         probe_deadline = None;
@@ -872,24 +1236,17 @@ impl ConnectedHostsService {
         outcome
     }
 
-    pub(super) async fn run(self: Arc<Self>, id: String, connection: String) {
+    pub(super) async fn run(self: Arc<Self>, id: String) {
         let mut backoff = 1500;
         loop {
-            let failure = match self.connect(&id, &connection).await {
+            let failure = match self.connect(&id).await {
                 Ok(()) => {
                     backoff = 1500;
                     offline()
                 }
                 Err(e) => e,
             };
-            let terminal = matches!(
-                failure.code.as_str(),
-                "server_id_mismatch"
-                    | "self_host"
-                    | "duplicate_host"
-                    | "authentication_failed"
-                    | "invalid_connection"
-            );
+            let terminal = is_terminal(&failure);
             {
                 let mut state = self.state.lock().await;
                 let Ok(index) = state.index(&id) else { return };

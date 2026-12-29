@@ -57,6 +57,7 @@ fn spawn_test_bridge(home: &TempDir) -> BridgeHandle {
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: true,
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

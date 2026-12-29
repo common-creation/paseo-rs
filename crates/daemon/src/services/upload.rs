@@ -105,18 +105,7 @@ impl ConnectionUploads {
         .await
         .ok()?;
         match outcome {
-            Ok(()) if is_end => {
-                if upload.received != upload.size {
-                    let error = format!(
-                        "Upload size mismatch: expected {}, received {}.",
-                        upload.size, upload.received
-                    );
-                    let response = failed_response(&upload, error);
-                    remove_upload_directory(&self.paseo_home, upload).await;
-                    return Some(response);
-                }
-                Some(completed_response(upload))
-            }
+            Ok(()) if is_end => Some(completed_response(upload)),
             Ok(()) => {
                 self.pending.insert(upload.request_id.clone(), upload);
                 None
@@ -165,6 +154,9 @@ impl ConnectionUploads {
 fn apply_frame(upload: &mut PendingUpload, frame: FileTransferFrame) -> Result<(), String> {
     match frame {
         FileTransferFrame::Begin { .. } => {
+            if upload.file.is_some() {
+                return Err("Upload begin frame repeated.".to_owned());
+            }
             let directory = upload
                 .path
                 .parent()
@@ -191,14 +183,38 @@ fn apply_frame(upload: &mut PendingUpload, frame: FileTransferFrame) -> Result<(
             Ok(())
         }
         FileTransferFrame::End { .. } => {
-            // Upstream completes an upload whose begin never arrived only when nothing was
-            // declared; any declared bytes fail the size check.
-            if let Some(file) = upload.file.take() {
-                file.sync_all().map_err(|error| error.to_string())?;
+            let Some(file) = upload.file.take() else {
+                return Err("Upload ended before file begin.".to_owned());
+            };
+            if upload.received != upload.size {
+                return Err(format!(
+                    "Upload size mismatch: expected {}, received {}.",
+                    upload.size, upload.received
+                ));
             }
-            Ok(())
+            file.sync_all().map_err(|error| error.to_string())?;
+            drop(file);
+            assert_uploaded_file_matches(upload)
         }
     }
+}
+
+/// Upstream `assertUploadedFileMatches`: the receipt must describe the path itself, not whatever
+/// a link points to.
+fn assert_uploaded_file_matches(upload: &PendingUpload) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(&upload.path)
+        .map_err(|_| "Uploaded file is missing on disk.".to_owned())?;
+    if !metadata.is_file() {
+        return Err("Uploaded file is not a regular file.".to_owned());
+    }
+    if metadata.len() != upload.size {
+        return Err(format!(
+            "Uploaded file size mismatch: expected {}, found {} on disk.",
+            upload.size,
+            metadata.len()
+        ));
+    }
+    Ok(())
 }
 
 fn completed_response(upload: PendingUpload) -> FileUploadResponsePayload {
@@ -646,6 +662,55 @@ mod tests {
             response.error.into_option().as_deref(),
             Some("Upload chunks arrived before file begin.")
         );
+
+        // An empty file still needs its begin frame, and only one.
+        uploads.begin(&request("unstarted", 0)).await;
+        let response = uploads.receive_frame(end("unstarted")).await.unwrap();
+        assert_eq!(response.file, RequiredNullable::null());
+        assert_eq!(
+            response.error.into_option().as_deref(),
+            Some("Upload ended before file begin.")
+        );
+        uploads.begin(&request("twice", 4)).await;
+        uploads.receive_frame(begin("twice")).await;
+        let response = uploads.receive_frame(begin("twice")).await.unwrap();
+        assert_eq!(
+            response.error.into_option().as_deref(),
+            Some("Upload begin frame repeated.")
+        );
+        uploads.begin(&request("empty", 0)).await;
+        uploads.receive_frame(begin("empty")).await;
+        let response = uploads.receive_frame(end("empty")).await.unwrap();
+        let empty = response.file.into_option().unwrap();
+        assert_eq!(fs::read(&empty.path).unwrap(), b"");
+        fs::remove_dir_all(uploads_root(home.path()).join(&empty.id)).unwrap();
+
+        // The saved file is checked before the upload is reported complete.
+        #[cfg(unix)]
+        for (tamper, error) in [
+            ("remove", "Uploaded file is missing on disk."),
+            ("link", "Uploaded file is not a regular file."),
+            (
+                "truncate",
+                "Uploaded file size mismatch: expected 2, found 0 on disk.",
+            ),
+        ] {
+            uploads.begin(&request(tamper, 2)).await;
+            uploads.receive_frame(begin(tamper)).await;
+            uploads.receive_frame(chunk(tamper, b"ab")).await;
+            let path = uploads.pending[tamper].path.clone();
+            if tamper == "truncate" {
+                fs::write(&path, b"").unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            if tamper == "link" {
+                std::os::unix::fs::symlink(&file.path, &path).unwrap();
+            }
+            let response = uploads.receive_frame(end(tamper)).await.unwrap();
+            assert_eq!(response.file, RequiredNullable::null());
+            assert_eq!(response.error.into_option().as_deref(), Some(error));
+        }
 
         // Only the completed upload's directory is left.
         let left: Vec<_> = fs::read_dir(uploads_root(home.path()))

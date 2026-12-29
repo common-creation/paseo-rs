@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use paseo_client::{set_agent_mode_request, set_agent_thinking_request};
@@ -10,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::{connect, display_model, resolve_agent, shorten_home_path};
 use crate::client::{DaemonClient, new_request_id};
+use crate::commands::desktop;
 use crate::home::GlobalOptions;
 use crate::output::{CliError, QuietId, print_output, print_table};
 
@@ -39,7 +38,7 @@ pub(super) async fn open(args: &ArgMatches, global: &GlobalOptions) -> Result<()
         Some(server) if !server.is_empty() => (server.to_owned(), id.to_owned()),
         _ => resolve_open_target(global, id).await?,
     };
-    launch_desktop(&agent_url(&server, &agent))?;
+    desktop::open(OsStr::new(&agent_url(&server, &agent)))?;
     let data = json!({"serverId": server, "agentId": agent, "status": "opened"});
     print_output(&data, QuietId::Field("agentId"), || {
         print_table(
@@ -109,93 +108,6 @@ fn agent_url(server: &str, agent: &str) -> String {
         encode_component(server),
         encode_component(agent)
     )
-}
-
-fn macos_app(locations: &[PathBuf]) -> Option<PathBuf> {
-    ["Paseo.rs.app", "Paseo.app"]
-        .into_iter()
-        .flat_map(|name| locations.iter().map(move |dir| dir.join(name)))
-        .find(|path| path.exists())
-}
-
-fn desktop_app() -> Option<PathBuf> {
-    let (system, user): (&[&str], Option<PathBuf>) = match std::env::consts::OS {
-        "macos" => {
-            let mut locations = vec![PathBuf::from("/Applications")];
-            if let Some(home) = std::env::home_dir() {
-                locations.push(home.join("Applications"));
-            }
-            return macos_app(&locations);
-        }
-        "linux" => (
-            &["/usr/bin/Paseo", "/opt/Paseo/Paseo"],
-            std::env::home_dir().map(|p| p.join("Applications/Paseo.AppImage")),
-        ),
-        "windows" => (
-            &[],
-            std::env::var_os("LOCALAPPDATA")
-                .filter(|p| !p.is_empty())
-                .map(|p| PathBuf::from(p).join("Programs/Paseo/Paseo.exe")),
-        ),
-        _ => return None,
-    };
-    system
-        .iter()
-        .map(PathBuf::from)
-        .chain(user)
-        .find(|path| path.exists())
-}
-
-fn launch_plan<'a>(macos: bool, app: &'a Path, url: &'a str) -> (&'a OsStr, Vec<&'a OsStr>) {
-    if macos {
-        (
-            OsStr::new("open"),
-            vec![
-                "-n".as_ref(),
-                "-g".as_ref(),
-                "-a".as_ref(),
-                app.as_os_str(),
-                "--args".as_ref(),
-                url.as_ref(),
-            ],
-        )
-    } else {
-        (app.as_os_str(), vec![url.as_ref()])
-    }
-}
-
-fn launch_desktop(url: &str) -> Result<(), CliError> {
-    if std::env::var_os("PASEO_DESKTOP_CLI").as_deref() == Some(OsStr::new("1")) {
-        return Err(CliError::unknown(
-            "Cannot open Paseo Desktop while running in desktop CLI passthrough mode.",
-        ));
-    }
-    let app = desktop_app().ok_or_else(|| CliError::unknown("Paseo desktop app not found. Install it from https://github.com/getpaseo/paseo/releases"))?;
-    let (program, args) = launch_plan(cfg!(target_os = "macos"), &app, url);
-    let mut command = ProcessCommand::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_remove("ELECTRON_RUN_AS_NODE")
-        .env_remove("ELECTRON_NO_ATTACH_CONSOLE")
-        .env_remove("PASEO_NODE_ENV");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        command.creation_flags(0x00000008 | 0x00000200);
-    }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| CliError::unknown(err.to_string()))
 }
 
 pub(super) fn inspect_command() -> Command {
@@ -653,45 +565,6 @@ mod tests {
             agent_url("Az09", "-_.!~*'()"),
             "paseo://h/Az09/agent/-_.!~*'()"
         );
-    }
-
-    #[test]
-    fn macos_prefers_rust_bundle_before_upstream() -> std::io::Result<()> {
-        let apps = tempfile::tempdir()?;
-        let rust = apps.path().join("Paseo.rs.app");
-        std::fs::create_dir(&rust)?;
-        std::fs::create_dir(apps.path().join("Paseo.app"))?;
-        assert_eq!(macos_app(&[apps.path().to_owned()]), Some(rust));
-        Ok(())
-    }
-
-    #[test]
-    fn macos_prefers_user_rust_bundle_over_system_upstream() -> std::io::Result<()> {
-        let system = tempfile::tempdir()?;
-        let user = tempfile::tempdir()?;
-        let rust = user.path().join("Paseo.rs.app");
-        std::fs::create_dir(system.path().join("Paseo.app"))?;
-        std::fs::create_dir(&rust)?;
-        let locations = [system.path().to_owned(), user.path().to_owned()];
-        assert_eq!(macos_app(&locations), Some(rust));
-        Ok(())
-    }
-
-    #[test]
-    fn desktop_launch_arguments() {
-        let url = "paseo://h/server/agent/id";
-        let app = Path::new("/My Apps/Paseo.app");
-        let (program, args) = launch_plan(true, app, url);
-        assert_eq!(program, "open");
-        assert_eq!(
-            args,
-            ["-n", "-g", "-a", "/My Apps/Paseo.app", "--args", url].map(OsStr::new)
-        );
-        for app in ["/usr/bin/Paseo", r"C:\Programs\Paseo\Paseo.exe"] {
-            let (program, args) = launch_plan(false, Path::new(app), url);
-            assert_eq!(program, app);
-            assert_eq!(args, [OsStr::new(url)]);
-        }
     }
 
     #[test]

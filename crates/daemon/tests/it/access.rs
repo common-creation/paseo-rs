@@ -2,7 +2,7 @@
 use std::{fs, time::Duration};
 
 use paseo_client::{ClientError, ClientIdentity, DaemonClient, new_request_id};
-use paseo_core::auth::{bcrypt_hash, read_local_credential};
+use paseo_core::auth::bcrypt_hash;
 use paseo_core::device_key::DeviceKey;
 use paseo_daemon::DaemonHandle;
 use paseo_protocol::{
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::transport::{
-    ClientWebSocket, bounded, connect_with_hello_message, receive_close, receive_text, send_json,
-    shutdown_cleanly, start_test_daemon, valid_hello,
+    ClientWebSocket, bounded, connect_as_owner, connect_with_hello_message, receive_close,
+    receive_text, send_json, shutdown_cleanly, start_test_daemon, valid_hello,
 };
 
 struct Device {
@@ -116,12 +116,10 @@ async fn receive(socket: &mut ClientWebSocket) -> Value {
     serde_json::from_str(&receive_text(socket).await).unwrap()
 }
 
-async fn local(daemon: &DaemonHandle, home: &TempDir) -> ClientWebSocket {
-    let token = read_local_credential(home.path()).unwrap();
+async fn local(daemon: &DaemonHandle) -> ClientWebSocket {
     let mut hello = valid_hello();
     hello["clientId"] = json!("local");
-    hello["auth"] = json!({"kind":"localCredential","token":token});
-    let mut socket = connect_with_hello_message(daemon.local_addr(), hello).await;
+    let mut socket = connect_as_owner(daemon, hello).await;
     let info = receive(&mut socket).await;
     let account = &info["message"]["payload"]["currentAccount"];
     assert_eq!(account["id"], "owner", "{info}");
@@ -168,10 +166,90 @@ async fn invite(socket: &mut ClientWebSocket, label: &str) -> String {
 }
 
 #[tokio::test]
+async fn an_invited_daemon_links_the_host_and_comes_back_with_its_key() {
+    let (home, manager_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let host = start_test_daemon(&home).await;
+    let mut owner = local(&host).await;
+    let mut manager = Some(start_test_daemon(&manager_home).await);
+    let mut open = Device::new("open")
+        .admitted(manager.as_ref().unwrap(), json!({}))
+        .await
+        .0;
+    let address = format!("tcp://{}", host.local_addr());
+    let add = async |socket: &mut ClientWebSocket, link: String| {
+        let add = json!({"type":"hosts.add.request","input":{"connection":link}});
+        call(socket, add).await["host"]["registrationId"].clone()
+    };
+    let settled = async |socket: &mut ClientWebSocket, id: &Value| {
+        bounded(async {
+            loop {
+                let hosts = call(socket, json!({"type":"hosts.list.request"})).await;
+                let hosts = hosts["directory"]["hosts"].as_array().unwrap();
+                let host = hosts.iter().find(|host| host["registrationId"] == *id);
+                let host = host.unwrap().clone();
+                if host["status"] == "online" || host["status"] == "error" {
+                    return host;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    };
+    let stored = || std::fs::read_to_string(manager_home.path().join("hosts.json")).unwrap();
+
+    // An open host lets the daemon in, but not with the invitation.
+    let id = add(
+        &mut open,
+        format!("{address}?password=x&invite=paseo_inv_wrong"),
+    )
+    .await;
+    let refused = settled(&mut open, &id).await;
+    assert_eq!(refused["error"]["code"], "invalid_invite", "{refused}");
+    let remove = json!({"type":"hosts.remove.request","registrationId":id});
+    call(&mut open, remove).await;
+
+    set_mode(&mut owner, "protected").await;
+    let token = invite(&mut owner, "Manager").await;
+    let link = format!("{address}?invite={token}&password=unused");
+    let id = add(&mut open, link.clone()).await;
+    let online = settled(&mut open, &id).await;
+    assert_eq!(online["status"], "online", "{online}");
+    assert_eq!(
+        online["permissions"],
+        json!(["daemon.read", "workspace.read"])
+    );
+    let saved = stored();
+    assert!(
+        !saved.contains(&token) && !saved.contains("unused"),
+        "{saved}"
+    );
+    assert!(saved.contains(&address));
+
+    // The key alone gets in later, also when the daemon stopped before it saved that.
+    for forgot in [false, true] {
+        shutdown_cleanly(manager.take().unwrap()).await;
+        if forgot {
+            let mut rows: Value = serde_json::from_str(&stored()).unwrap();
+            rows[0]["connection"] = json!(link.replace("&password=unused", ""));
+            std::fs::write(manager_home.path().join("hosts.json"), rows.to_string()).unwrap();
+        }
+        let again = manager.insert(start_test_daemon(&manager_home).await);
+        let mut open = Device::new("open").admitted(again, json!({})).await.0;
+        let online = settled(&mut open, &id).await;
+        assert_eq!(online["status"], "online", "{online}");
+        assert!(!stored().contains(&token));
+    }
+    let accounts = call(&mut owner, json!({"type":"access.accounts.list.request"})).await;
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 2);
+    shutdown_cleanly(manager.unwrap()).await;
+    shutdown_cleanly(host).await;
+}
+
+#[tokio::test]
 async fn an_invited_device_joins_and_leaves_with_its_account() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start_test_daemon(&home).await;
-    let mut owner = local(&daemon, &home).await;
+    let mut owner = local(&daemon).await;
 
     // Whoever is in without an account goes when access control comes on.
     let stranger = Device::new("stranger");
@@ -336,7 +414,7 @@ async fn a_device_that_knew_the_password_stays_the_owner_without_it() {
     let (mut first, info) = laptop.admitted(&daemon, auth).await;
     assert_eq!(info["currentAccount"]["id"], "owner", "{info}");
 
-    let mut owner = local(&daemon, &home).await;
+    let mut owner = local(&daemon).await;
     let removed = call(
         &mut owner,
         json!({"type":"daemon.auth.password.set.request","password":null}),
@@ -388,7 +466,7 @@ async fn tunnels_end_with_the_right_to_them() {
     )
     .unwrap();
     let daemon = start_test_daemon(&home).await;
-    let mut owner = local(&daemon, &home).await;
+    let mut owner = local(&daemon).await;
     let ended = (4401, "Tunnel permission revoked".to_owned());
     let created = call(
         &mut owner,
@@ -489,7 +567,7 @@ async fn account(client: &mut DaemonClient) -> String {
 async fn clients_join_through_a_link_and_then_sign_in_by_themselves() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start_test_daemon(&home).await;
-    let mut owner = local(&daemon, &home).await;
+    let mut owner = local(&daemon).await;
     set_mode(&mut owner, "protected").await;
     let token = invite(&mut owner, "Teammate").await;
 

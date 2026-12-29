@@ -3,13 +3,13 @@ mod frames;
 use std::{net::SocketAddr, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_core::auth::{bcrypt_hash, read_local_credential};
+use paseo_core::auth::bcrypt_hash;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 use super::transport::{
-    ClientWebSocket, bounded, connect_with_hello_message, receive_text, send_json,
+    ClientWebSocket, bounded, connect_with_hello_message, owner_addr, receive_text, send_json,
     shutdown_cleanly, start_test_daemon, valid_hello,
 };
 
@@ -135,9 +135,8 @@ async fn password_and_local_credential_use_separate_sessions_for_same_id() {
     let mut frame = hello("shared", "browser");
     frame["auth"] = json!({"kind":"password","password":"test-password"});
     let mut remote = connect(handle.local_addr(), frame.clone()).await;
-    frame["auth"] =
-        json!({"kind":"localCredential","token":read_local_credential(home.path()).unwrap()});
-    let _local = connect(handle.local_addr(), frame).await;
+    frame.as_object_mut().unwrap().remove("auth");
+    let _local = connect(owner_addr(&handle).await, frame).await;
     let result = list(&mut remote, json!({})).await;
     let sessions = result["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);

@@ -1,4 +1,6 @@
-use super::super::agent_support::{duration_ms_allow_zero, resolve_provider_model};
+use super::super::agent_support::{
+    duration_ms_allow_zero, parse_safe_integer, resolve_provider_model,
+};
 use crate::output::CliError;
 use clap::ArgMatches;
 use paseo_client::{ScheduleCreateOptions, SchedulePatch};
@@ -85,15 +87,7 @@ fn cadence(m: &ArgMatches) -> Result<Option<ScheduleCadence>, CliError> {
 }
 
 fn positive(raw: &str) -> Result<u64, CliError> {
-    // Number.parseInt(value, 10) accepts a leading decimal integer.
-    let digits = raw
-        .trim_start()
-        .strip_prefix('+')
-        .unwrap_or(raw.trim_start());
-    let end = digits.bytes().take_while(u8::is_ascii_digit).count();
-    digits[..end]
-        .parse()
-        .ok()
+    parse_safe_integer(raw)
         .filter(|n| *n > 0)
         .ok_or_else(|| CliError::new("INVALID_INTEGER", "--max-runs must be a positive integer"))
 }

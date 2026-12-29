@@ -12,9 +12,13 @@ use paseo_agent::providers::{
     archive_native_session, resolve_provider_registry,
 };
 use paseo_agent::{
-    ClaudeError, ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome, ProviderImageStore,
+    ClaudeError, ClaudeProcessState, ClaudePromptInput, ClaudeRewindCut, ClaudeRewindOutcome,
+    ProviderImageStore,
 };
-use paseo_protocol::{AgentRewindMode, AgentStreamEvent, AgentTimelineItem};
+use paseo_protocol::{
+    AgentPermissionResponse, AgentRewindMode, AgentStreamEvent, AgentTimelineItem,
+    PermissionRequestKind,
+};
 use serde_json::{Value, json};
 
 fn write_exec(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -160,6 +164,233 @@ for line in sys.stdin:
     );
     assert_eq!(text, "hello from codex.");
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_asks_how_long_an_mcp_approval_lasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+def ask(id, **params):
+    send(id=id, method="mcpServer/elicitation/request", params={
+        "threadId": "thr-1", "turnId": None, "serverName": "computer", "mode": "form", "message": "Allow Finder?", **params})
+
+call = {"codex_approval_kind": "mcp_tool_call", "tool_name": "open_app"}
+for line in sys.stdin:
+    message = json.loads(line)
+    method, result = message.get("method"), {}
+    if method is None:
+        with open("answers.jsonl", "a") as log:
+            log.write(json.dumps([message["id"], message["result"]]) + "\n")
+        # Codex confirms each answer.
+        send(method="serverRequest/resolved", params={"threadId": "thr-1", "requestId": message["id"]})
+        continue
+    if method == "initialize":
+        json.dump(message["params"]["capabilities"], open("capabilities.json", "w"))
+    elif method == "thread/start":
+        result = {"thread": {"id": "thr-1"}}
+    elif method == "turn/start":
+        result = {"turn": {"id": "turn-1"}}
+    if "id" in message:
+        send(id=message["id"], result=result)
+    if method == "turn/start":
+        item = {"type": "mcpToolCall", "id": "c", "server": "computer", "tool": "open_app", "status": "inProgress", "arguments": {}}
+        send(method="item/started", params={"threadId": "thr-1", "item": item})
+        ask(1, mode="url", url="https://example.org")
+        ask(2, requestedSchema={"type": "object", "required": ["name"]})
+        ask(3, _meta={**call, "persist": ["session", "always", "forever"]})
+        ask(4, _meta={**call, "persist": "session"})
+        ask(5, mode="openai/form")
+        ask(6)
+        ask(7)
+        send(method="serverRequest/resolved", params={"threadId": "thr-1", "requestId": 7})
+"#,
+    );
+    let s = spec("codex", ProviderKind::Codex, script, &[], dir.path());
+    let mut session = CodexAgentSession::start(s).await.unwrap();
+    let hi = ClaudePromptInput::Text("hi".into());
+    session.send_prompt(hi).await.unwrap();
+    let (mut asked, mut call) = (Vec::new(), Value::Null);
+    let withdrawn = loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), session.next_event());
+        match event.await.unwrap().unwrap() {
+            AgentStreamEvent::Timeline { item, .. } => call = json!(item),
+            AgentStreamEvent::PermissionRequested { request, .. } => asked.push(json!(request)),
+            AgentStreamEvent::PermissionResolved { request_id, .. } => break request_id,
+            _ => {}
+        }
+    };
+    let computer = json!({"server": "computer", "tool": "open_app"});
+    assert_eq!(
+        (&call["name"], &call["mcp"]),
+        (&json!("computer.open_app"), &computer)
+    );
+    let ids: Vec<String> = asked
+        .iter()
+        .map(|request| request["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 5, "{asked:?}");
+    assert_eq!(withdrawn, ids[4]);
+    let actions = |request: &Value| {
+        let actions = request["actions"].as_array().into_iter().flatten();
+        actions
+            .map(|action| action["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        actions(&asked[0]),
+        [
+            "deny",
+            "mcp_persist_session",
+            "mcp_persist_always",
+            "allow_once"
+        ]
+    );
+    assert_eq!(
+        actions(&asked[1]),
+        ["deny", "mcp_persist_session", "allow_once"]
+    );
+    assert_eq!(asked[2]["actions"], Value::Null);
+    assert_eq!(
+        (&asked[0]["name"], &asked[0]["mcp"]),
+        (&json!("computer.open_app"), &computer)
+    );
+    assert_eq!(asked[2]["name"], "CodexMcpElicitation");
+    assert_eq!(asked[2]["title"], "MCP approval: computer");
+    assert_eq!(asked[2]["description"], "Allow Finder?");
+    let allow = |action: &str| AgentPermissionResponse::Allow {
+        selected_action_id: Some(action.to_owned()),
+        updated_input: None,
+        updated_permissions: None,
+    };
+    let deny = AgentPermissionResponse::Deny {
+        selected_action_id: None,
+        message: None,
+        interrupt: None,
+    };
+    // The second request did not offer to always allow it.
+    let responses = [
+        allow("mcp_persist_always"),
+        allow("mcp_persist_always"),
+        allow("accept"),
+        deny,
+    ];
+    for (id, response) in ids.iter().zip(responses) {
+        session.respond_permission(id, response).await.unwrap();
+    }
+    let late = session.respond_permission(&ids[4], allow("accept")).await;
+    assert!(matches!(late, Err(ClaudeError::UnknownPermission { .. })));
+    let answers = async {
+        loop {
+            let log = fs::read_to_string(dir.path().join("answers.jsonl")).unwrap_or_default();
+            if log.lines().count() == 7 && log.ends_with('\n') {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let answers = tokio::time::timeout(Duration::from_secs(5), answers);
+    let answers: Vec<Value> = answers
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let declined = json!({"action": "decline", "content": null, "_meta": null});
+    let accepted = json!({"action": "accept", "content": {}, "_meta": null});
+    let always = json!({"action": "accept", "content": {}, "_meta": {"persist": "always"}});
+    assert_eq!(
+        answers,
+        [
+            json!([1, declined]),
+            json!([2, declined]),
+            json!([7, {"action": "cancel", "content": null, "_meta": null}]),
+            json!([3, always]),
+            json!([4, accepted]),
+            json!([5, accepted]),
+            json!([6, declined]),
+        ]
+    );
+    let capabilities = fs::read(dir.path().join("capabilities.json")).unwrap();
+    let capabilities: Value = serde_json::from_slice(&capabilities).unwrap();
+    assert_eq!(capabilities["mcpServerOpenaiFormElicitation"], true);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_calls_and_approvals_name_their_mcp_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "fake-acp",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+def update(type, **fields):
+    send(method="session/update", params={"sessionId": "s", "update": {"sessionUpdate": type, **fields}})
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method, result = message.get("method"), {}
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        result = {"sessionId": "s"}
+    elif method == "session/prompt":
+        update("tool_call", toolCallId="named", title="Read a file", _meta={"tool_name": "mcp__files__read"})
+        update("tool_call_update", toolCallId="named", status="completed", _meta={"took": 1})
+        update("tool_call", toolCallId="titled", title="remote-find", kind="other")
+        update("tool_call", toolCallId="plain", title="other-find", kind="other")
+        for id, call in enumerate(["named", "titled", "plain"]):
+            send(id=900 + id, method="session/request_permission", params={
+                "sessionId": "s", "toolCall": {"toolCallId": call, "title": "Run it"}, "options": []})
+        continue
+    if "id" in message:
+        send(id=message["id"], result=result)
+"#,
+    );
+    for flavor in [AcpFlavor::Generic, AcpFlavor::Copilot] {
+        let mut s = spec(
+            "acp",
+            ProviderKind::Copilot,
+            script.clone(),
+            &[],
+            dir.path(),
+        );
+        s.mcp_servers = mcp_servers();
+        let mut session = AcpAgentSession::start(s, flavor).await.unwrap();
+        let hi = ClaudePromptInput::Text("hi".into());
+        session.send_prompt(hi).await.unwrap();
+        let (mut calls, mut asked) = (Vec::new(), Vec::new());
+        while asked.len() < 3 {
+            let event = tokio::time::timeout(Duration::from_secs(5), session.next_event());
+            match event.await.unwrap().unwrap() {
+                AgentStreamEvent::Timeline { item, .. } => calls.push(json!(item)["mcp"].take()),
+                AgentStreamEvent::PermissionRequested { request, .. } => {
+                    asked.push(json!(request)["mcp"].take());
+                }
+                _ => {}
+            }
+        }
+        let named = json!({"server": "files", "tool": "read"});
+        let titled = match flavor {
+            AcpFlavor::Copilot => json!({"server": "remote", "tool": "find"}),
+            _ => Value::Null,
+        };
+        assert_eq!(json!(calls), json!([named, named, titled, null]));
+        assert_eq!(json!(asked), json!([named, titled, null]));
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -361,6 +592,127 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn acp_agents_ask_forms_during_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_exec(
+        dir.path(),
+        "asking-acp",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+    sys.stdout.flush()
+
+def log(name, value):
+    with open("log.jsonl", "a") as out:
+        out.write(json.dumps([name, value]) + "\n")
+
+def ask(session="s"):
+    send({"id": 900, "method": "elicitation/create", "params": {
+        "sessionId": session, "mode": "form", "message": "Pick one", "toolCallId": "c",
+        "requestedSchema": {"type": "object", "properties": {
+            "q": {"type": "string", "title": "Which?", "oneOf": [
+                {"const": "1", "title": "alpha"}, {"const": "2", "title": "beta"}]}}}}})
+
+def answer():
+    while True:
+        msg = json.loads(sys.stdin.readline())
+        if msg.get("id") == 900:
+            return msg["result"]
+        log("told", msg["method"])
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    result = {}
+    if method == "initialize":
+        log("offered", msg["params"]["clientCapabilities"]["elicitation"])
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        ask()
+        log("opening", answer())
+        result = {"sessionId": "s"}
+    elif method == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        ask("other" if text == "stranger" else "s")
+        if text != "leave":
+            log(text, answer())
+        result = {"stopReason": "cancelled" if text == "stop" else "end_turn"}
+    send({"id": msg["id"], "result": result})
+    if method == "session/prompt" and text == "leave":
+        log(text, answer())
+"#,
+    );
+    let s = spec("acp", ProviderKind::GenericAcp, script, &[], dir.path());
+    let mut session = AcpAgentSession::start(s, AcpFlavor::Generic).await.unwrap();
+    session.apply_options(&BTreeMap::from([("auto_accept".to_owned(), json!(true))]));
+    for text in ["stranger", "answer", "stop", "leave"] {
+        let prompt = ClaudePromptInput::Text(text.into());
+        session.send_prompt(prompt).await.unwrap();
+        let mut asked = None;
+        let mut resolved = false;
+        let turn = async {
+            loop {
+                match session.next_event().await.unwrap() {
+                    AgentStreamEvent::PermissionRequested { request, .. } => {
+                        assert_eq!(request.kind, PermissionRequestKind::Question);
+                        assert_eq!(request.title.as_deref(), Some("Which?"));
+                        let questions = &request.input.as_ref().unwrap()["questions"];
+                        assert_eq!(questions[0]["options"][1]["label"], "beta");
+                        if text == "answer" {
+                            let answers = json!({"Question": "beta"});
+                            let response = AgentPermissionResponse::Allow {
+                                selected_action_id: None,
+                                updated_input: Some([("answers".to_owned(), answers)].into()),
+                                updated_permissions: None,
+                            };
+                            session
+                                .respond_permission(&request.id, response)
+                                .await
+                                .unwrap();
+                        } else if text == "stop" {
+                            session.interrupt().await.unwrap();
+                        }
+                        asked = Some(request.id);
+                    }
+                    AgentStreamEvent::PermissionResolved { request_id, .. } => {
+                        assert_eq!(asked.as_ref(), Some(&request_id));
+                        resolved = true;
+                    }
+                    AgentStreamEvent::TurnCompleted { .. }
+                    | AgentStreamEvent::TurnCanceled { .. } => return,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .unwrap_or_else(|_| panic!("the turn {text} ends"));
+        assert_eq!(asked.is_some(), text != "stranger", "{text}");
+        assert_eq!(resolved, matches!(text, "stop" | "leave"), "{text}");
+    }
+    session.close().await.unwrap();
+    let log = fs::read_to_string(dir.path().join("log.jsonl")).unwrap();
+    let log: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        log,
+        [
+            json!(["offered", {"form": {}}]),
+            json!(["opening", {"action": "decline"}]),
+            json!(["stranger", {"action": "decline"}]),
+            json!(["answer", {"action": "accept", "content": {"q": "2"}}]),
+            json!(["told", "session/cancel"]),
+            json!(["stop", {"action": "cancel"}]),
+            json!(["leave", {"action": "cancel"}]),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn pi_takes_mcp_servers_through_its_own_mcp_or_the_adapter() {
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
@@ -469,6 +821,121 @@ for line in sys.stdin:
     let mut session = session.unwrap();
     assert!(!session.capabilities().supports_mcp_servers);
     session.close().await.unwrap();
+}
+
+/// Runs a native tool for each prompt, and ends without an answer when told to.
+const PI_WITH_NATIVE_TOOLS: &str = r#"#!/usr/bin/env python3
+import json, sys, urllib.error, urllib.request
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def call(name, token, args):
+    request = urllib.request.Request(config["baseUrl"] + "/tools/" + name, json.dumps(args).encode(),
+                                     {"Authorization": "Bearer " + token})
+    try:
+        return json.load(urllib.request.urlopen(request))
+    except urllib.error.HTTPError as error:
+        return [error.code, json.load(error)["error"]]
+
+text = open(sys.argv[sys.argv.index("--extension") + 1]).read()
+config = json.loads(next(line for line in text.splitlines() if "paseoToolsConfig = " in line)
+                    .split(" = ", 1)[1].rstrip(";"))
+json.dump({"text": text, "config": config,
+           "refused": [call("echo.it", "x", {}), call("nope", config["token"], {})]},
+          open("host.json", "w"))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("message") == "die":
+        sys.exit(3)
+    data = {"sessionId": "pi-1"} if msg["type"] == "get_state" else {}
+    send({"id": msg["id"], "type": "response", "command": msg["type"], "success": True, "data": data})
+    if msg["type"] != "prompt":
+        continue
+    send({"type": "agent_start"})
+    tool = {"toolCallId": "t", "toolName": "echo.it"}
+    send({"type": "tool_execution_start", "args": {"n": 1}, **tool})
+    send({"type": "tool_execution_end", "result": call("echo%2Eit", config["token"], {"n": 1}), **tool})
+    send({"type": "agent_end", "willRetry": False, "messages": []})
+    send({"type": "agent_settled"})
+"#;
+
+#[tokio::test]
+async fn pi_has_the_tools_of_paseo_as_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = write_exec(dir.path(), "mcp-server", MCP_SERVER);
+    let mut own = std::process::Command::new(&server)
+        .arg("own")
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    let stdout = own.stdout.take().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut port).unwrap();
+    let port = port.trim();
+
+    let pi = write_exec(dir.path(), "fake-pi", PI_WITH_NATIVE_TOOLS);
+    let mut s = spec("pi", ProviderKind::Pi, pi, &[], dir.path());
+    s.mcp_servers = BTreeMap::from([(
+        "paseo".to_owned(),
+        json!({"type": "http", "url": format!("http://127.0.0.1:{port}/mcp/agents?callerAgentId=a")}),
+    )]);
+    let mut session = PiAgentSession::start(s).await.unwrap();
+    let host: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("host.json")).unwrap()).unwrap();
+    assert_eq!(
+        host["config"]["tools"],
+        json!([{
+            "name": "echo.it", "label": "Echo", "description": "", "outputSchema": {},
+            "parameters": {"type": "object", "properties": {}}, "exposure": "deferred",
+        }])
+    );
+    let text = host["text"].as_str().unwrap();
+    assert!(text.contains("Object.entries({})"), "not an MCP server too");
+    assert_eq!(
+        host["refused"],
+        json!([[401, "Unauthorized"], [404, "Paseo tool not found: nope"]])
+    );
+
+    let prompt = |text: &str| ClaudePromptInput::Text(text.into());
+    session.send_prompt(prompt("hi")).await.unwrap();
+    let mut call = Value::Null;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), session.next_event());
+        match event.await.unwrap().unwrap() {
+            AgentStreamEvent::Timeline { item, .. } => call = serde_json::to_value(&*item).unwrap(),
+            AgentStreamEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(call["status"], "completed");
+    assert_eq!(call["name"], "echo.it");
+    assert_eq!(call["mcp"], json!({"server": "paseo", "tool": "echo.it"}));
+    assert_eq!(call["detail"]["input"], json!({"n": 1}));
+    let output = call["detail"]["output"].to_string();
+    assert!(output.contains("own {"), "{call}");
+
+    // A process that ended takes no more prompts.
+    let _ = session.send_prompt(prompt("die")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !matches!(session.process_state(), ClaudeProcessState::Exited { .. }) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let error = session.send_prompt(prompt("hi")).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Reload agent before sending"),
+        "{error}"
+    );
+    assert!(matches!(
+        session.process_state(),
+        ClaudeProcessState::Exited { .. }
+    ));
+    session.close().await.unwrap();
+    drop(own.stdin.take());
+    own.wait().unwrap();
 }
 
 #[tokio::test]

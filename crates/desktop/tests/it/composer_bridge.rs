@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
-use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
+use paseo_desktop::bridge::{
+    self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, UploadSource,
+};
 use paseo_desktop::composer::{
     ComposerImage, ConfigChange, DraftControlsQuery, ImageSource, NewAgentRequest, OutgoingMessage,
     SendBehavior, UploadedFile,
@@ -102,7 +104,7 @@ impl Fixture {
         let off = json!({"enabled": false});
         let config = json!({
             "agents": {"providers": {"codex": off, "copilot": off, "opencode": off, "pi": off,
-                "antigravity": off, "muse": off,
+                "antigravity": off, "mistral-vibe": off, "muse": off,
                 "second": {"extends": "claude", "label": "Second",
                     "command": [fake_claude.to_string_lossy()],
                     "env": {"PASEO_FAKE_CLAUDE_SCRIPT": "stream"}},
@@ -213,6 +215,7 @@ impl Fixture {
                 reconnect_max: Duration::from_millis(200),
                 daemon_shutdown_timeout: Duration::from_secs(1),
                 usage_reports: false,
+                ..Default::default()
             },
             Arc::new(|| {}),
         )
@@ -240,7 +243,7 @@ impl Fixture {
         std::fs::write(&path, contents).expect("write upload source");
         self.send(BridgeCommand::UploadFile {
             attachment_id,
-            path,
+            source: UploadSource::File(path),
             file_name: name.to_owned(),
             mime_type: "text/plain".to_owned(),
         });
@@ -924,7 +927,7 @@ async fn bridge_uploads_many_attachments_picked_at_once() {
         std::fs::write(&path, format!("contents {attachment_id}\n")).expect("write upload source");
         fixture.send(BridgeCommand::UploadFile {
             attachment_id,
-            path,
+            source: UploadSource::File(path),
             file_name: name,
             mime_type: "text/plain".to_owned(),
         });
@@ -1514,12 +1517,10 @@ async fn bridge_history_reopens_an_archived_agent() {
     let archived = wait_for_event(&fixture.bridge.events, |event| {
         matches!(event, BridgeEvent::AgentArchiveFinished { .. })
     });
-    assert_eq!(
-        archived,
-        BridgeEvent::AgentArchiveFinished {
-            agent_id: id.clone(),
-            error: None
-        }
+    assert!(
+        matches!(&archived, BridgeEvent::AgentArchiveFinished { agent_id, error: None, .. }
+            if *agent_id == id),
+        "{archived:?}"
     );
 
     // Start with an empty desktop cache so only the history RPC can supply the row.
@@ -1536,8 +1537,7 @@ async fn bridge_history_reopens_an_archived_agent() {
     let pump = |rt: &mut Runtime<State>| {
         assert!(
             start.elapsed() < Duration::from_secs(15),
-            "{:?} {:?}",
-            rt.state.history,
+            "{:?}",
             rt.state.visible_error
         );
         rt.update(poll);

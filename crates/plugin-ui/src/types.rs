@@ -28,6 +28,196 @@ pub struct WorkspacePanelContribution {
     pub locations: Vec<String>,
     /// How narrow the desktop Explorer may get while it shows the panel.
     pub min_width: Option<u32>,
+    /// The tab it opens without params, for a workspace panel that accepts none.
+    #[serde(default)]
+    pub launch: Option<PanelLaunch>,
+}
+
+/// Tells the tabs of one panel apart.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PanelInstance {
+    /// What the panel's `identity` made of its params.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Counts the tabs that a plugin opened beside an open one of the same identity.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copy: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl PanelInstance {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The strings and numbers a panel was opened with, without its agent.
+pub type PanelParams = BTreeMap<String, Value>;
+
+/// The tab that a panel opens for some params.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelLaunch {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub params: PanelParams,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// What a panel makes of the params another plugin opens it with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPanel {
+    /// Nothing when it does not accept them.
+    pub launch: Option<PanelLaunch>,
+    pub locations: Vec<String>,
+}
+
+/// What a workspace panel's tab gives it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PanelTabInput {
+    /// The id the workspace layout has it under.
+    pub id: String,
+    pub instance: PanelInstance,
+    pub params: PanelParams,
+    /// How often the tab was opened.
+    pub revision: u64,
+}
+
+/// A workspace's panes and tabs (upstream `PluginWorkspaceLayoutState`).
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutState {
+    /// Another one for each change.
+    pub revision: u64,
+    pub panes: Vec<LayoutPane>,
+    pub tabs: Vec<LayoutTab>,
+    pub focused_pane_id: Option<String>,
+    pub focused_tab_id: Option<String>,
+    pub explorer: LayoutExplorer,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct LayoutExplorer {
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutPane {
+    pub id: String,
+    /// `main` or `explorer`.
+    pub kind: &'static str,
+    pub tab_ids: Vec<String>,
+    pub active_tab_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutTab {
+    pub id: String,
+    pub pane_id: String,
+    /// `<plugin>/<panel>`, or `paseo/<panel>`.
+    pub panel_id: String,
+    pub params: PanelParams,
+    pub locations: Vec<String>,
+    pub title: String,
+    pub modified: bool,
+}
+
+/// Where a command left a tab.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutTabLocation {
+    pub tab_id: String,
+    pub pane_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LayoutPlacement {
+    Focused,
+    Pane {
+        pane_id: String,
+    },
+    Beside,
+    Split {
+        pane_id: String,
+        side: LayoutSide,
+        #[serde(default)]
+        size: Option<f64>,
+    },
+    Explorer,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LayoutSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LayoutIntent {
+    Reveal,
+    Background,
+    New,
+}
+
+/// What a plugin asks a workspace's layout to do.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum LayoutCommand {
+    Open {
+        panel_id: String,
+        #[serde(flatten)]
+        launch: PanelLaunch,
+        intent: LayoutIntent,
+        placement: LayoutPlacement,
+        /// Where the plugin's own panel can be.
+        #[serde(default)]
+        locations: Option<Vec<String>>,
+    },
+    Focus {
+        tab_id: String,
+    },
+    Close {
+        tab_id: String,
+    },
+    Move {
+        tab_id: String,
+        placement: LayoutPlacement,
+        #[serde(default)]
+        locations: Option<Vec<String>>,
+    },
+    ClosePane {
+        pane_id: String,
+    },
+    ShowExplorer,
+    HideExplorer,
+    ToggleExplorer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutError {
+    /// The client does not know the workspace on the plugin's host.
+    Unavailable,
+    Rejected(String),
 }
 
 /// The tab a workspace, agent or file panel is mounted in.
@@ -38,6 +228,8 @@ pub struct PluginPanelTab {
     pub location: String,
     pub workspace_id: String,
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub instance: PanelInstance,
     /// The tab's id and the path of its file, for a file panel.
     pub file: Option<(String, String)>,
 }
@@ -62,6 +254,8 @@ pub struct PluginFilePanel {
     /// Without the dot, as registered; matching ignores case.
     pub extensions: Vec<String>,
     pub filenames: Vec<String>,
+    #[serde(default)]
+    pub min_width: Option<u32>,
 }
 
 /// How the daemon addresses a file: `path` as seen from `cwd`.
@@ -647,6 +841,9 @@ pub struct PanelRenderInput {
     /// Set for a file panel only.
     #[serde(default)]
     pub file: Option<FilePanelInput>,
+    /// The tab of a workspace panel.
+    #[serde(default)]
+    pub tab: PanelTabInput,
     /// What the panel last gave its tab's `setState`. Read when the panel is mounted.
     #[serde(default)]
     pub tab_state: Option<Value>,
@@ -668,6 +865,7 @@ impl PanelRenderInput {
             current_screen: None,
             browser_available: true,
             file: None,
+            tab: PanelTabInput::default(),
             tab_state: None,
         }
     }
@@ -774,6 +972,8 @@ pub enum PluginUiEvent {
     },
     OpenPanelRequested {
         agent_id: Option<String>,
+        /// What the panel made of the params that go with it.
+        launch: PanelLaunch,
         location: Option<String>,
         panel_id: String,
         workspace_id: Option<String>,
@@ -809,6 +1009,11 @@ pub enum PluginUiEvent {
     /// `client.sidebarView` chose `<plugin>/<view>`, or the default workspace list.
     SidebarViewSelected {
         selection: Option<String>,
+    },
+    /// A mounted panel failed to render again; its last tree is still valid.
+    PanelRenderFailed {
+        instance_id: u64,
+        message: String,
     },
     /// A mounted sidebar view failed to render again.
     SidebarViewFailed {
@@ -1102,6 +1307,20 @@ pub trait PluginClientHost: Send + Sync + 'static {
         _server_id: Option<&str>,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// How a workspace is arranged, or nothing when the client does not know it.
+    fn workspace_layout(&self, _workspace_id: &str) -> Option<Arc<LayoutState>> {
+        None
+    }
+
+    /// Arranges a workspace, and returns where the tab it is about is then.
+    fn arrange_workspace(
+        &self,
+        _workspace_id: &str,
+        _command: LayoutCommand,
+    ) -> Result<Option<LayoutTabLocation>, LayoutError> {
+        Err(LayoutError::Unavailable)
     }
 
     /// Device records are shared by plugin ID and definition ID across servers.

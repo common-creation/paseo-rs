@@ -125,7 +125,7 @@ pub(crate) fn panes_available(state: &State) -> bool {
     state.page == Page::Workspace
         && state.selected_workspace().is_some()
         && state.selected_workspace_layout().is_some_and(|layout| {
-            matches!(layout.root, state::SplitNode::Group { .. })
+            layout.is_split()
                 || !matches!(
                     state.active_tab,
                     ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
@@ -245,6 +245,7 @@ enum Action {
     Project,
     Settings,
     Theme,
+    Archived,
     NewTab,
     Draft,
     BrowserTab,
@@ -252,6 +253,7 @@ enum Action {
     AdjacentTab(isize),
     Tab(usize),
     Close,
+    ReopenTab,
     SaveFile,
     Focus,
     Explorer,
@@ -266,6 +268,11 @@ pub(crate) const COMMAND_CENTER: &str = if MAC {
     "command-center-toggle-cmd-k-mac"
 } else {
     "command-center-toggle-ctrl-k-non-mac"
+};
+pub(crate) const SHOW_ARCHIVED: &str = if MAC {
+    "command-center-archived-cmd-y-mac"
+} else {
+    "command-center-archived-ctrl-y-non-mac"
 };
 pub(crate) const NEW_WORKSPACE: &str = if MAC {
     "workspace-new-cmd-n-mac"
@@ -303,7 +310,12 @@ pub(crate) const BROWSER_TAB: &str = if MAC {
 } else {
     "workspace-tab-target-browser-ctrl-shift-b-non-mac"
 };
-// Upstream v0.20.3 binds Cmd+Shift+T on macOS and Ctrl+Shift+T elsewhere.
+pub(crate) const REOPEN_TAB: &str = if MAC {
+    "workspace-tab-reopen-closed-cmd-shift-t-mac"
+} else {
+    "workspace-tab-reopen-closed-ctrl-shift-t-non-mac"
+};
+// As upstream, it keeps the id of its former Cmd/Ctrl+Shift+T, so what the user chose survives.
 pub(crate) const NEW_TERMINAL: &str = if MAC {
     "workspace-terminal-new-cmd-shift-t-mac"
 } else {
@@ -537,6 +549,13 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         Fallback,
     );
     add(
+        SHOW_ARCHIVED,
+        GENERAL,
+        "アーカイブ済みを表示",
+        "mod+y",
+        Archived,
+    );
+    add(
         NEW_WORKSPACE,
         WORKSPACES,
         "新しいワークスペース",
@@ -657,7 +676,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         NEW_TERMINAL,
         TABS,
         "新しいターミナル",
-        "mod+shift+t",
+        "ctrl+shift+`",
         NewTerminal,
     );
     add(
@@ -699,6 +718,13 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         "現在のタブを閉じる",
         "mod+w",
         Close,
+    );
+    add(
+        REOPEN_TAB,
+        TABS,
+        "閉じたタブを開く",
+        "mod+shift+t",
+        ReopenTab,
     );
     add(
         if MAC {
@@ -1017,13 +1043,12 @@ impl Binding {
     // Check availability before taking a prefix away from a shorter shortcut.
     fn enabled(&self, state: &State, tx: &Tx) -> bool {
         if state.command_center.is_some() {
-            return self.id == COMMAND_CENTER;
+            return [COMMAND_CENTER, SHOW_ARCHIVED].contains(&self.id);
         }
         match self.action {
             Fallback => crate::fallback_enabled(self.id, state, tx),
-            Switch(_) | Workspace(_) | Adjacent(_) | Pin | Project | Settings | Theme | Focus => {
-                true
-            }
+            Switch(_) | Workspace(_) | Adjacent(_) | Pin | Project | Settings | Theme
+            | Archived | Focus => true,
             // A chat's controls work on any page; one of only a text box has none.
             ModelMenu | CycleThinking | CycleMode
                 if let Some(owner) = state.chat_composer_key() =>
@@ -1064,11 +1089,15 @@ impl Binding {
             }
             // A plugin's panel saves the file itself.
             SaveFile => state
-                .shown_file()
-                .is_some_and(|(path, _)| state.plugin_file_view(path).is_none()),
+                .shown_file_id()
+                .is_some_and(|file| state.plugin_file_view(&file).is_none()),
             Pane(pane) => {
                 panes_available(state)
                     && !(matches!(pane.action, PaneAction::FocusPane(_)) && tx.text_focused())
+            }
+            // Elsewhere than on macOS a focused terminal keeps the chord.
+            ReopenTab => {
+                state.selected_workspace().is_some() && (MAC || !crate::terminal::focused(tx))
             }
             NewTab | Explorer | BrowserTab | NewTerminal => {
                 state.selected_workspace().is_some()
@@ -1253,7 +1282,7 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
         || (state.page == Page::Schedules
             && (state.schedules.form.is_some() || state.schedules.pending_delete.is_some()))
         || (state.page == Page::Workspace
-            && state.explorer_open
+            && state.explorer_open()
             && state
                 .explorer_model()
                 .is_some_and(|m| m.pending_delete.is_some()))
@@ -1269,7 +1298,16 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
         return handled;
     }
     if state.command_center.is_some() {
-        return modal_key(state, event, tx);
+        // Taken before the query, which redoes with it.
+        let archived = binding(SHOW_ARCHIVED);
+        return if archived.matches(state, event, tx) {
+            run(archived, state, event, tx)
+        } else {
+            modal_key(state, event, tx)
+        };
+    }
+    if state.browser_annotation_key_pressed(event) {
+        return true;
     }
     // Ctrl and possibly Shift are still down while cancelling a reverse step.
     if event.key == Key::Escape && state.switcher.take().is_some() {
@@ -1296,6 +1334,9 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
         }
     }
     if state.open_menu.is_none() && state.file_find_key(event, tx) {
+        return true;
+    }
+    if crate::archived_workspace::key(state, event, tx) {
         return true;
     }
     let Some(binding) = BINDINGS
@@ -1328,6 +1369,10 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
             _ => {}
         }
     }
+    // These are about the pane beside the Explorer, also while the keys are in it.
+    if matches!(action, NewTab | Close) {
+        state.leave_explorer();
+    }
     match *action {
         Fallback => return crate::run_fallback(binding.id, state, tx),
         Switch(reverse) => {
@@ -1354,6 +1399,7 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
         Project => sidebar_actions::add_project(state),
         Settings => state.toggle_settings(),
         Theme => state.cycle_theme_preference(),
+        Archived => crate::command_center::open_archived(state, tx),
         Focus => state.toggle_focus_mode(),
         // The menu itself owns focus once open. Allow a second press to dismiss it.
         ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => {
@@ -1410,7 +1456,9 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
                 binding.action.run(state);
             }
         }
-        NewTab | Explorer | BrowserTab | NewTerminal if tx.key_repeat() => return true,
+        NewTab | Explorer | BrowserTab | NewTerminal | ReopenTab if tx.key_repeat() => {
+            return true;
+        }
         Explorer => state.toggle_explorer(),
         NewTab => state::set_open_menu(
             state,
@@ -1427,6 +1475,9 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
         }
         Close => {
             state.close_active_tab();
+        }
+        ReopenTab => {
+            crate::closed_tabs::reopen(state);
         }
     }
     true

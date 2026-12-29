@@ -43,7 +43,7 @@ fn fixture() -> (State, Receiver<BridgeCommand>) {
     let id = state.selected_workspace.clone();
     let workspace = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
     workspace.pull_request = crate::bridge_sidebar::checkout_pr_hint(&status);
-    state.explorer_open = true;
+    state.set_explorer_open(true);
     state.select_explorer_tab(ExplorerTab::PullRequest);
     (state, received)
 }
@@ -374,18 +374,21 @@ fn sections_fold_and_count_what_they_hold() {
 #[test]
 fn the_pull_request_opens_where_the_setting_says() {
     let (mut state, received) = fixture();
-    state.select_explorer_tab(ExplorerTab::Files);
+    state.select_explorer_tab(ExplorerTab::Changes);
     state.settings.pull_request_location = crate::preferences::PullRequestLocation::Main;
     let (_, request) = reads(&received).remove(0);
     answer(&mut state, request, Ok(timeline()));
     let chat = state.selected_composer_key().unwrap();
     let mut rt = rune::Runtime::new(state, crate::view, (1280., 1600.), rune::Env::new(true, 1.));
     rt.frame(0.);
-    rt.click("explorer-tab-pull-request");
+    rt.click("explorer-open-pull-request");
     rt.frame(0.1);
     let tab = WorkspaceTab::PullRequest;
     assert_eq!(rt.state.active_tab, ActiveTab::Other(tab.clone()));
-    assert_eq!(rt.state.explorer_tab(), ExplorerTab::Files);
+    assert_eq!(
+        rt.state.explorer_tabs(),
+        [ExplorerTab::Files, ExplorerTab::Changes]
+    );
     assert!(rt.find("pr-pane-root").is_some());
 
     // What it adds goes to the chat it was opened over.
@@ -402,7 +405,7 @@ fn the_pull_request_opens_where_the_setting_says() {
     // A narrow window and another setting find the tab where it is.
     rt.state.settings.pull_request_location = Default::default();
     rt.state.active_tab = ActiveTab::Agent;
-    rt.click("explorer-tab-pull-request");
+    rt.click("explorer-open-pull-request");
     assert_eq!(rt.state.active_tab, ActiveTab::Other(tab.clone()));
     crate::state::close_workspace_tab(&mut rt.state, &tab);
     rt.state.open_pull_request(true);
@@ -423,8 +426,8 @@ fn the_pull_request_opens_where_the_setting_says() {
 fn a_pull_request_found_for_the_side_panel_loads_its_timeline() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, received) = fixture();
-    state.explorer_open = false;
-    state.select_explorer_tab(ExplorerTab::Files);
+    state.set_explorer_open(false);
+    state.explorer_strips.clear();
     state.settings.pull_request_location = crate::preferences::PullRequestLocation::Side;
     state.set_layout_store_path(dir.path().join("desktop-layout.json"));
     state.connect_layout("srv", "local mock endpoint");
@@ -470,4 +473,74 @@ fn beside_several_chats_the_last_one_used_gets_the_comment() {
         ActiveTab::Other(WorkspaceTab::PullRequest)
     );
     assert_eq!(state.pull_request_chat(), chat);
+}
+
+#[test]
+fn a_dragged_separator_shares_the_pane_up_to_the_end_of_the_overview() {
+    let mut split = Split::default();
+    split.drag(0.2);
+    assert_eq!(split.drawn(), 0.2);
+    split.cancel();
+    assert_eq!(split.drawn(), 0.5);
+    // Released above the end of the content, the pointer decides.
+    split.drop(0.2, 0.8);
+    assert_eq!(split.drawn(), 0.2);
+    // Released below it, the content does, unless the share was larger already.
+    split.drop(0.7, 0.4);
+    assert_eq!(split.drawn(), 0.4);
+    split.drop(0.9, 0.3);
+    assert_eq!(split.drawn(), 0.4);
+}
+
+#[test]
+fn the_overview_and_the_activity_scroll_on_their_own() {
+    let (mut state, received) = fixture();
+    let id = state.selected_workspace.clone();
+    let workspace = state.workspaces.iter_mut().find(|ws| ws.id == id).unwrap();
+    let checks = &mut workspace.pull_request.as_mut().unwrap().details.checks;
+    let check = checks[0].clone();
+    checks.extend((0..60).map(|index| PrCheck {
+        name: format!("job {index}"),
+        ..check.clone()
+    }));
+    state.sync_changes();
+    let (_, request) = reads(&received).remove(0);
+    answer(&mut state, request, Ok(timeline()));
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let settle = |rt: &mut rune::Runtime<State>| (0..60).for_each(|_| _ = rt.frame(1. / 60.));
+    settle(&mut rt);
+    let height = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap().0[3];
+    let pane = height(&rt, "pr-pane");
+    assert!((height(&rt, "pr-pane-overview") - pane / 2.).abs() < 1.);
+    assert!(height(&rt, "pr-pane-activity") > 100.);
+
+    let [x, y, w, h] = rt.presented("pr-pane-split-handle").unwrap().0;
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - pane / 8.);
+    settle(&mut rt);
+    rt.pointer_move(x, y - pane / 4.);
+    rt.pointer_up(x, y - pane / 4.);
+    settle(&mut rt);
+    assert!((height(&rt, "pr-pane-overview") - pane / 4.).abs() < 2.);
+
+    // Folded, the activity leaves its line at the bottom.
+    rt.click("pr-pane-section-Activity");
+    settle(&mut rt);
+    assert!(rt.find("pr-pane-activity").is_none());
+    assert!(rt.find("pr-pane-split-handle").is_none());
+    let end = |rt: &rune::Runtime<State>, key: &str| {
+        let [_, y, _, h] = rt.presented(key).unwrap().0;
+        y + h
+    };
+    assert!((end(&rt, "pr-pane-section-Activity") - end(&rt, "pr-pane")).abs() < 1.);
+
+    // A short overview takes no more than it needs.
+    rt.click("pr-pane-section-Activity");
+    rt.click("pr-pane-section-Checks");
+    rt.update(|state, _| state.pull_request_split().drop(0.9, 1.));
+    settle(&mut rt);
+    let content = height(&rt, "pr-pane-overview-content");
+    assert!(content < pane * 0.5, "{content} of {pane}");
+    assert!((height(&rt, "pr-pane-overview") - content).abs() < 1.);
 }

@@ -21,20 +21,24 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 103] = [
+const SCENES: [&str; 116] = [
     "default",
     "external-link-prompt",
     "split-panes",
     "explorer-files",
+    "explorer-agent",
     "explorer-pull-request",
+    "workspace-card",
     "explorer-changes",
     "working-diff",
+    "commit-diff",
     "explorer-search",
     "file-tab",
     "file-markdown",
     "explorer-rename",
     "session-streaming",
     "timeline-lightbox",
+    "timeline-diagram",
     "timeline-image",
     "timeline-history-error",
     "timeline-initial-loading",
@@ -61,10 +65,16 @@ const SCENES: [&str; 103] = [
     "disconnected",
     "visible-error",
     "onboarding",
+    "onboarding-projects",
+    "onboarding-orchestration",
+    "onboarding-phone",
     "settings",
     "settings-plugin-theme",
     "settings-host-picker",
     "settings-connected-hosts",
+    "settings-add-host",
+    "settings-add-host-direct",
+    "settings-add-host-link",
     "settings-devices",
     "settings-devices-access",
     "settings-devices-invite",
@@ -80,7 +90,6 @@ const SCENES: [&str; 103] = [
     "provider-detail",
     "provider-account",
     "settings-plugins",
-    "history",
     "schedules-empty",
     "schedules-list",
     "schedules-mixed",
@@ -91,10 +100,12 @@ const SCENES: [&str; 103] = [
     "command-center",
     "command-center-plugins",
     "command-center-archived",
+    "archived-workspace",
     "import-session",
     "composer-attachments",
     "composer-workspace-file",
     "quit-unsaved",
+    "changelog",
     "update-ready",
     "composer-forge-picker",
     "composer-autocomplete",
@@ -121,6 +132,8 @@ const SCENES: [&str; 103] = [
     "add-project",
     "new-workspace-form",
     "new-workspace-form-plugin-items",
+    "new-workspace-form-hosts",
+    "host-chooser",
     "new-workspace-form-ref-picker",
     "setup-completed",
     "setup-failed",
@@ -538,13 +551,6 @@ fn remote_host_snapshots() {
     }
 }
 
-#[test]
-fn history_snapshots() {
-    if crate::isolated::in_child("headless_snapshots::history_snapshots", |_, _| {}) {
-        check_snapshots("history");
-    }
-}
-
 mod timeline_image {
     #[test]
     fn snapshot() {
@@ -604,8 +610,9 @@ fn check_snapshots(group: &str) {
                 "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
                 "new-workspace-form"
                 | "new-workspace-form-plugin-items"
+                | "new-workspace-form-hosts"
+                | "host-chooser"
                 | "new-workspace-form-ref-picker" => "new-workspace",
-                "history" => "history",
                 "timeline-image" => "timeline-image",
                 "settings-devices"
                 | "settings-devices-access"

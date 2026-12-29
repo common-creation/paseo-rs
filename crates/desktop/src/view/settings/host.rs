@@ -1,4 +1,6 @@
 use super::*;
+use crate::host_appearance::host_look;
+use crate::host_route::{Route, format_latency};
 use crate::state::{custom_host_label, host_display_label, open_add_host};
 use paseo_protocol::{ConnectedHost, HostStatus};
 use rune_kit::{Kit, Placement, Popover};
@@ -36,14 +38,23 @@ pub(super) fn status_label(lang: Lang, status: HostStatus) -> &'static str {
     }
 }
 
-/// The host's icon with its status dot.
-fn dot(state: &State, server_id: Option<&str>, status: HostStatus, t: &Theme) -> El {
-    let color = match status {
+fn dot_color(status: HostStatus, t: &Theme) -> Color {
+    match status {
         HostStatus::Online => t.status_dot_success,
         HostStatus::Connecting => t.status_dot_warning,
         HostStatus::Error | HostStatus::Offline => t.status_dot_danger,
         HostStatus::Disabled => t.foreground_muted,
-    };
+    }
+}
+
+/// The host's icon with its status dot.
+pub(in crate::view) fn dot(
+    state: &State,
+    server_id: Option<&str>,
+    status: HostStatus,
+    t: &Theme,
+) -> El {
+    let color = dot_color(status, t);
     crate::host_appearance::status_icon(state, server_id.unwrap_or_default(), color, t)
         .role("status")
         .label(status_label(state.settings.lang(), status))
@@ -62,13 +73,87 @@ pub(in crate::view) fn picker_row(t: &Theme) -> El {
         .hover_fill(t.interaction_highlight)
 }
 
-pub(in crate::view) fn option(
+/// How the host is reached: "Relay relay.paseo.sh".
+fn route_line(route: Route, lang: Lang, t: &Theme) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(6.)
+        .child(
+            // As wide as the host's icon above, so that both texts start on one line.
+            el().w(14.)
+                .center()
+                .child(icon(route.kind.icon(), 11.).color(t.foreground_extra_muted)),
+        )
+        .child(
+            text(route.kind.label(lang))
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        )
+        .children(route.endpoint.map(|endpoint| {
+            text(endpoint)
+                .font(type_scale::sm())
+                .color(t.foreground_extra_muted)
+                .shrink()
+                .min_w(0.)
+                .truncate()
+        }))
+}
+
+fn has_query(label: &str, server_id: &str, query: &str) -> bool {
+    label.to_lowercase().contains(query) || server_id.to_lowercase().contains(query)
+}
+
+/// The ids of the hosts that [`options`] shows for `query`.
+pub(crate) fn matching(state: &State, query: &str) -> Vec<String> {
+    let manager = crate::state::host_id(state).map(|id| (id, host_display_label(state)));
+    let others = state.connected_hosts.iter().filter_map(|host| {
+        let id = host.server_id.as_option()?;
+        Some((id.as_str(), remote_label(state, host).to_owned()))
+    });
+    manager
+        .into_iter()
+        .chain(others)
+        .filter(|(id, label)| has_query(label, id, query))
+        .map(|(id, _)| id.to_owned())
+        .collect()
+}
+
+/// The hosts whose name or id has `query`. `current` is the one in use, if any stands out; `select`
+/// gets no id for the manager.
+pub(crate) fn options(
+    state: &State,
+    t: &Theme,
+    query: &str,
+    current: Option<&str>,
+    select: impl Fn(&mut State, Option<String>) + Clone + 'static,
+) -> Vec<El> {
+    let status = match state.connection {
+        ConnectionStatus::Connected { .. } => HostStatus::Online,
+        ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
+        ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
+    };
+    let others = state.connected_hosts.iter();
+    let others = others.filter(|host| !host.server_id.is_null()).map(Some);
+    std::iter::once(None)
+        .chain(others)
+        .filter_map(|host| {
+            let id = host.and_then(|host| host.server_id.0.as_deref());
+            let id = id.or_else(|| crate::state::host_id(state));
+            let selected = current.is_some() && id == current;
+            option(state, host, status, t, query, selected, select.clone())
+        })
+        .collect()
+}
+
+fn option(
     state: &State,
     host: Option<&ConnectedHost>,
     local_status: HostStatus,
     t: &Theme,
     query: &str,
-    select: fn(&mut State, Option<String>),
+    selected: bool,
+    select: impl Fn(&mut State, Option<String>) + 'static,
 ) -> Option<El> {
     let lang = state.settings.lang();
     let id = host.and_then(|h| h.server_id.0.clone());
@@ -77,36 +162,87 @@ pub(in crate::view) fn option(
         || host_display_label(state),
         |h| remote_label(state, h).to_owned(),
     );
-    if !query.is_empty() && !label.to_lowercase().contains(query) {
+    let key = host.map_or("self", |h| h.registration_id.as_str());
+    let server_id = id
+        .as_deref()
+        .or_else(|| crate::state::host_id(state))
+        .unwrap_or_default();
+    if !has_query(&label, server_id, query) {
         return None;
     }
-    let key = host.map_or("self", |h| h.registration_id.as_str());
+    let route = match (host, &state.connection) {
+        (Some(_), _) => Some(Route::via(host_display_label(state))),
+        (
+            None,
+            ConnectionStatus::Connected { endpoint } | ConnectionStatus::Connecting { endpoint },
+        ) => Route::parse(endpoint),
+        (None, ConnectionStatus::Disconnected { .. }) => {
+            state.last_endpoint.as_deref().and_then(Route::parse)
+        }
+    };
+    let latency = (status == HostStatus::Online)
+        .then(|| state.host_latency.get(server_id))
+        .flatten()
+        .map(|latency| format_latency(*latency));
+    let spoken = std::iter::once(label.as_str())
+        .chain([status_label(lang, status)])
+        .chain(route.as_ref().map(|route| route.kind.label(lang)))
+        .chain(route.as_ref().and_then(|route| route.endpoint.as_deref()))
+        .chain(latency.as_deref())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let down = matches!(status, HostStatus::Offline | HostStatus::Error);
     let mut item = picker_row(t)
         .key(format!("settings-host-option-{key}"))
-        .label(format!("{label} · {}", status_label(lang, status)))
-        .child(dot(
-            state,
-            id.as_deref().or_else(|| crate::state::host_id(state)),
-            status,
-            t,
-        ))
+        .label(spoken)
         .child(
-            text(label)
-                .font(type_scale::base_medium())
-                .color(t.foreground)
+            el().w(16.)
+                .center()
+                .child(el().size(8., 8.).radius(4.).fill(dot_color(status, t))),
+        )
+        .child(
+            col()
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
-                .truncate(),
+                .gap(2.)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.)
+                        .child(host_look(state, server_id).glyph(14., t))
+                        .child(
+                            text(label)
+                                .font(type_scale::base_medium())
+                                .color(if down {
+                                    t.foreground_muted
+                                } else {
+                                    t.foreground
+                                })
+                                .grow(1.)
+                                .shrink()
+                                .min_w(0.)
+                                .truncate(),
+                        ),
+                )
+                .children(route.map(|route| route_line(route, lang, t))),
         );
-    if state.page == crate::state::Page::Settings && state.managed_host == id {
+    if selected {
         item = item.fill(t.interaction_highlight);
     }
-    if host.is_some() && status != HostStatus::Online {
+    if let Some(latency) = latency {
+        item = item.child(
+            text(latency)
+                .key(format!("settings-host-latency-{key}"))
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        );
+    } else if host.is_some() && status != HostStatus::Online {
         item = item.child(
             text(status_label(lang, status))
                 .font(type_scale::sm())
-                .color(t.foreground_muted),
+                .color(t.foreground_extra_muted),
         );
     }
     Some(item.on_press(move |s: &mut State| select(s, id.clone())))
@@ -188,7 +324,12 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         .radius(6.)
         .hover_fill(t.interaction_highlight)
         .child(icon(&icons::CHEVRON_DOWN, 14.).color(t.foreground_muted))
-        .on_press(move |s: &mut State| s.host_management.picker_open = !open);
+        .on_press(move |s: &mut State| {
+            s.host_management.picker_open = !open;
+            if !open {
+                crate::host_route::measure(s);
+            }
+        });
     let mut picker = Popover::new("settings-host-picker")
         .label(tr(lang, "ホストを切り替え"))
         .trigger(trigger)
@@ -201,30 +342,13 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
             .w_full()
             .max_h(288.)
             .scroll(ScrollSpec::default())
-            .children(option(
+            .children(options(
                 state,
-                None,
-                local_status,
                 t,
                 "",
+                state.settings_target_server_id(),
                 State::select_settings_host,
-            ))
-            .children(
-                state
-                    .connected_hosts
-                    .iter()
-                    .filter(|h| !h.server_id.is_null())
-                    .filter_map(|h| {
-                        option(
-                            state,
-                            Some(h),
-                            local_status,
-                            t,
-                            "",
-                            State::select_settings_host,
-                        )
-                    }),
-            );
+            ));
         picker = picker.child(hosts.with_scroll_bar(t)).child(
             picker_row(t)
                 .key("settings-add-host")
@@ -251,6 +375,140 @@ mod tests {
     use crate::state::{ServerInfoView, open_settings, sample_connected_hosts};
     use paseo_protocol::{HostDirectory, HostDirectorySelf};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn the_picker_shows_the_route_and_the_latency() {
+        use crate::bridge::BridgeCommand;
+        let mut state = State::default();
+        state.settings.set_language("en");
+        open_settings(&mut state);
+        state.live_mode = true;
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "127.0.0.1:6767".into(),
+        };
+        state.server_info = Some(ServerInfoView {
+            server_id: "manager".into(),
+            features: ["connectedHosts".into()].into(),
+            ..Default::default()
+        });
+        let hosts = sample_connected_hosts();
+        let online = hosts[0].server_id.0.clone().unwrap();
+        state.connected_hosts = hosts;
+        let (events, received) = std::sync::mpsc::channel();
+        state.bridge_events = Some(received);
+        let (commands, asked) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        rt.frame(0.);
+        let measured = || {
+            asked
+                .try_iter()
+                .filter_map(|command| match command {
+                    BridgeCommand::MeasureLatency { server_id } => Some(server_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        rt.click("settings-host-header");
+        assert_eq!(measured(), ["manager".to_owned(), online.clone()]);
+        let tell = |rt: &mut Runtime<State>, server_id: &str, millis: Option<u64>| {
+            events
+                .send(BridgeEvent::HostLatency {
+                    server_id: server_id.into(),
+                    latency: millis.map(std::time::Duration::from_millis),
+                })
+                .unwrap();
+            rt.update(|s, tx| {
+                crate::live::poll(s, 0., tx);
+            });
+            rt.frame(0.);
+        };
+        let label = |rt: &Runtime<State>, key: &str| {
+            let tree = rt.accessibility_tree();
+            let node = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(key));
+            node.and_then(|(_, node)| node.label().map(str::to_owned))
+                .unwrap()
+        };
+        let manager = host_display_label(&rt.state);
+        tell(&mut rt, "manager", Some(3));
+        tell(&mut rt, &online, Some(1500));
+        assert!(label(&rt, "settings-host-option-self").ends_with("Online · Local · 3ms"));
+        assert_eq!(
+            label(&rt, "settings-host-option-reg-online"),
+            format!("Build server · Online · Via · {manager} · 1.5s")
+        );
+        assert_eq!(
+            label(&rt, "settings-host-option-reg-offline"),
+            format!("Studio Mac · Offline · Via · {manager}")
+        );
+        tell(&mut rt, &online, None);
+        assert!(rt.find("settings-host-latency-reg-online").is_none());
+        // So does one of a host that went down, which is measured again once it is back.
+        tell(&mut rt, &online, Some(40));
+        for (status, asked) in [
+            (HostStatus::Connecting, vec![]),
+            (HostStatus::Online, vec![online.clone()]),
+        ] {
+            let mut hosts = sample_connected_hosts();
+            hosts[0].status = status;
+            events
+                .send(BridgeEvent::ConnectedHosts {
+                    server_id: "manager".into(),
+                    result: Ok(HostDirectory {
+                        self_host: HostDirectorySelf {
+                            server_id: "manager".into(),
+                            label: "Manager".into(),
+                        },
+                        hosts,
+                    }),
+                })
+                .unwrap();
+            rt.update(|s, tx| {
+                crate::live::poll(s, 0., tx);
+            });
+            rt.frame(0.);
+            assert_eq!(measured(), asked);
+            assert!(rt.find("settings-host-latency-reg-online").is_none());
+        }
+        // A measurement ends with its connection, but the route is still known.
+        for status in [
+            ConnectionStatus::Connecting {
+                endpoint: "127.0.0.1:6767".into(),
+            },
+            ConnectionStatus::Disconnected {
+                reason: "gone".into(),
+            },
+        ] {
+            events.send(BridgeEvent::ConnectionChanged(status)).unwrap();
+        }
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert!(rt.state.host_latency.is_empty());
+        assert!(label(&rt, "settings-host-option-self").ends_with("Offline · Local"));
+        assert!(measured().is_empty());
+        events
+            .send(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "127.0.0.1:6767".into(),
+                },
+            ))
+            .unwrap();
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert_eq!(measured().len(), 2);
+        // Closing it measures nothing.
+        rt.click("settings-host-header");
+        assert!(measured().is_empty());
+        rt.update(|s, _| crate::sidebar_actions::open_hosts(s));
+        assert_eq!(measured().len(), 2);
+    }
 
     #[test]
     fn connected_hosts_picker_observes_directory_and_resets_selection() {
@@ -305,6 +563,12 @@ mod tests {
         let (commands, rx) = std::sync::mpsc::channel();
         rt.state.bridge_commands = Some(commands);
         rt.click("settings-host-header");
+        assert!(
+            rx.try_iter().all(|command| matches!(
+                command,
+                crate::bridge::BridgeCommand::MeasureLatency { .. }
+            ))
+        );
         assert!(rt.find("settings-host-option-unknown").is_none());
         assert!(rt.find("settings-host-option-self").is_some());
         rt.click("settings-host-option-reg-offline");

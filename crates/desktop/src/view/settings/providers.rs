@@ -59,9 +59,7 @@ pub(super) fn providers_page(
         )
         .on_press(request_host_providers);
     let content = match &state.host_providers {
-        None => {
-            value_text("settings-providers-loading", tr(lang, "読み込み中..."), t).role("status")
-        }
+        None => skeleton(tr(lang, "読み込み中..."), t),
         Some(Err(error)) => message_row(
             "settings-providers-error".into(),
             error.clone(),
@@ -128,6 +126,38 @@ pub(super) fn providers_page(
             )
         }))
         .child(content)
+}
+
+/// Upstream `ProviderRowsSkeleton`: rows in the list's shape until its first answer.
+fn skeleton(label: &'static str, t: &Theme) -> El {
+    let shape = |width: f32, height: f32, radius: f32| {
+        el().size(width, height)
+            .radius(radius)
+            .fill(t.surface2)
+            .sequence(
+                rune::Sequence::new(crate::view::PULSE)
+                    .repeating()
+                    .fps(30.0),
+            )
+    };
+    let rows = (0..4)
+        .map(|index| {
+            row()
+                .key(format!("settings-provider-skeleton-{index}"))
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .center_y()
+                .gap(10.0)
+                .child(shape(16.0, 16.0, 6.0))
+                .child(shape(160.0, 12.0, 4.0))
+                .child(row().grow(1.0))
+                .child(shape(36.0, 20.0, 10.0))
+        })
+        .collect();
+    card("settings-providers-loading", rows, t)
+        .role("status")
+        .label(label)
 }
 
 fn provider_row(state: &State, lang: Lang, provider: &HostProviderView, t: &Theme) -> El {
@@ -235,6 +265,7 @@ mod tests {
             Ok(BridgeCommand::FetchHostProviders { .. })
         ));
         assert!(rt.find("settings-providers-loading").is_some());
+        assert!(rt.find("settings-provider-skeleton-3").is_some());
         rt.click("settings-nav-providers");
         assert!(rx.try_recv().is_err());
         rt.click("settings-providers-reload");
@@ -319,6 +350,118 @@ mod tests {
         assert!(rt.find("settings-providers-list").is_some());
     }
 
+    /// Upstream `ProviderDetail`: the model list carries Refresh, and Troubleshooting without one.
+    #[test]
+    fn providers_detail_says_when_it_was_checked() {
+        let (mut rt, _rx) = detail();
+        let says = |rt: &rune::Runtime<State>, words: &str| {
+            rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.label().is_some_and(|label| label.contains(words))
+                    || node.value().is_some_and(|value| value.contains(words))
+            })
+        };
+        assert!(!says(&rt, "確認: "));
+        let checked = |rt: &mut rune::Runtime<State>, status: &str| {
+            rt.update(|s, _| {
+                let provider = &mut s.host_providers.as_mut().unwrap().as_mut().unwrap()[0];
+                provider.checked_at = Some("2020-01-01T00:00:00Z".into());
+                provider.docs_url = Some("https://studio.example/docs".into());
+                provider.status = status.into();
+            });
+            rt.frame(0.0);
+        };
+        checked(&mut rt, "ready");
+        assert!(says(&rt, "2 · 確認: "));
+        assert!(rt.find("provider-discovered-models").is_some());
+        checked(&mut rt, "loading");
+        assert!(says(&rt, "更新中..."));
+        rt.update(|s, _| {
+            let provider = &mut s.host_providers.as_mut().unwrap().as_mut().unwrap()[0];
+            provider.models.clear();
+        });
+        checked(&mut rt, "ready");
+        assert!(rt.find("provider-models-empty").is_some());
+        assert!(rt.find("provider-refresh").is_some());
+        checked(&mut rt, "error");
+        assert!(rt.find("provider-discovered-models").is_none());
+        assert!(rt.find("provider-refresh").is_some());
+        assert!(says(&rt, "確認: "));
+
+        rt.update(|s, _| s.live_mode = false);
+        rt.frame(0.0);
+        rt.click("provider-docs");
+        assert_eq!(
+            rt.state.outgoing_actions.last(),
+            Some(&crate::state::MockOutgoingAction::ExternalUrlRequested {
+                url: "https://studio.example/docs".into()
+            })
+        );
+    }
+
+    #[test]
+    fn providers_diagnostic_report_runs_copies_and_runs_again() {
+        let (mut rt, rx) = detail();
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let (events, incoming) = mpsc::channel();
+        rt.update(|s, _| s.bridge_events = Some(incoming));
+        let answer = |rt: &mut rune::Runtime<State>, request_id: &str, text: &str| {
+            let event = crate::bridge::BridgeEvent::ProviderReport {
+                request_id: request_id.into(),
+                text: text.into(),
+            };
+            events.send(event).unwrap();
+            rt.update(|s, tx| {
+                crate::live::poll(s, 0.0, tx);
+            });
+            rt.frame(0.0);
+        };
+        let asked = || {
+            rx.try_iter()
+                .find_map(|command| match command {
+                    BridgeCommand::FetchProviderReport {
+                        server_id,
+                        provider,
+                        request_id,
+                    } => {
+                        assert_eq!((&*server_id, &*provider), ("demo", "studio"));
+                        Some(request_id)
+                    }
+                    _ => None,
+                })
+                .expect("a report request")
+        };
+        rt.click("provider-diagnostic-report");
+        rt.frame(0.0);
+        let first = asked();
+        assert!(rt.find("provider-report-running").is_some());
+        rt.click("provider-report-close");
+        rt.frame(0.0);
+        assert!(rt.state.provider_settings.report.is_none());
+
+        rt.click("provider-diagnostic-report");
+        rt.frame(0.0);
+        let second = asked();
+        answer(&mut rt, &first, "stale");
+        assert!(rt.find("provider-report-running").is_some());
+        answer(&mut rt, &second, "Binary: found");
+        assert!(rt.find("provider-report").is_some());
+        rt.click("provider-report-copy");
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("Binary: found")
+        );
+        // The earlier report stays while the provider runs again.
+        rt.click("provider-report-again");
+        rt.frame(0.0);
+        let third = asked();
+        assert!(rt.find("provider-report").is_some());
+        answer(&mut rt, &third, "Binary: missing");
+        let report = rt.state.provider_settings.report.as_ref().unwrap();
+        assert_eq!(report.text.as_deref(), Some("Binary: missing"));
+        assert!(report.request_id.is_none());
+    }
+
     #[test]
     fn providers_custom_model_arrays() {
         let (mut rt, rx) = detail();
@@ -380,7 +523,10 @@ mod tests {
         rt.update(|s, _| s.server_info.as_mut().unwrap().features.clear());
         rt.frame(0.0);
         assert!(rt.find("provider-remove").is_none());
-        assert!(rt.find("provider-models").is_none());
+        // An older host lists its models without a choice of them.
+        assert!(rt.find("provider-models").is_some());
+        assert!(rt.find("show-model-pro").is_none());
+        assert!(rt.find("provider-reset").is_none());
         assert!(rt.find("provider-custom").is_some());
         let (mut rt, _) = detail();
         for status in ["error", "unavailable", "not-installed"] {
@@ -424,6 +570,8 @@ mod tests {
             source: Some("builtin".into()),
             description: None,
             authentication: None,
+            docs_url: None,
+            checked_at: None,
         }]));
         state.live_mode = true;
         state.bridge_commands = Some(tx);

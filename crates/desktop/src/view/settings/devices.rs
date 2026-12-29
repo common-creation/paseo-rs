@@ -2,8 +2,8 @@ use super::*;
 use crate::state::{PasswordEditor, send_host_command};
 use crate::view::action_button;
 use paseo_protocol::{
-    ClientType, DaemonSessionSummary, DaemonSessionTransport, TailscaleLockedBy, TailscaleState,
-    TailscaleStatus,
+    ClientType, DaemonPermission, DaemonSessionSummary, DaemonSessionTransport, TailscaleLockedBy,
+    TailscaleState, TailscaleStatus,
 };
 use rune::TextEdit;
 use rune_kit::{Dialog, Kit, TextInput};
@@ -14,6 +14,9 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
     let devices = &state.remote_settings.devices;
     if let Some(enabled) = devices.confirm {
         confirm_dialog(state, enabled, t, kit, layer);
+    }
+    if devices.relay_consent {
+        consent_dialog(state, t, kit, layer);
     }
     if state.settings_online() && state.settings_supports("daemonAccounts") {
         return super::access::accounts_page(state, t, kit, layer);
@@ -49,11 +52,11 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
                 t,
             ))
         }))
-        .child(section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)))
+        .child(ways_section(state, false, t))
         .child(
             section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(card(
                 "devices-pair-card",
-                vec![pairing(state, t)],
+                vec![pairing(state, false, t)],
                 t,
             )),
         )
@@ -62,6 +65,70 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
             sessions,
             t,
         )))
+}
+
+/// The ways to connect a phone to this host, for the last step of setup.
+pub(in crate::view) fn connect_phone(state: &State, t: &Theme) -> El {
+    ways_section(state, true, t)
+}
+
+/// Pairs a device over the relay in setup (upstream `PairDeviceModal`).
+pub(in crate::view) fn pair_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let settings = &state.remote_settings;
+    let password = settings
+        .password_configured
+        .filter(|_| settings.password_editor.open);
+    // Setting one takes the place of the link until it is done.
+    let (title, content) = match password {
+        Some(configured) => (
+            "パスワードを設定",
+            col()
+                .w_full()
+                .children(password_rows(state, configured, false, t, kit)),
+        ),
+        None => ("デバイスをペアリング", pairing(state, true, t)),
+    };
+    Dialog::new("devices-pair-dialog", tr(lang, title))
+        .open(true)
+        .width(480.0)
+        .fit()
+        .child(col().key("devices-pair").w_full().child(content))
+        .on_close(|state: &mut State| {
+            state.onboarding_setup.shows_pairing = false;
+            state.remote_settings.password_editor = Default::default();
+        })
+        .build(kit, layer);
+}
+
+/// Setup leaves the relay as it is, and pairs through it (upstream `WaysToConnect`).
+fn relay_row(lang: Lang, t: &Theme) -> El {
+    let label = tr(lang, "リレー");
+    let hint = tr(
+        lang,
+        "設定不要、エンドツーエンド暗号化、QR コードをスキャン",
+    );
+    let more = icon(&crate::icons::CHEVRON_RIGHT, 16.0).color(t.foreground_muted);
+    setting_row(label, Some(hint.into()), Some(more), t)
+        .key("devices-relay-pair")
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .hover_fill(t.surface_hover)
+        .on_press(|state: &mut State| state.onboarding_setup.shows_pairing = true)
+}
+
+pub(super) fn ways_section(state: &State, in_setup: bool, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let link = docs_link(
+        "devices-ways-docs",
+        tr(lang, "ドキュメント"),
+        tr(lang, "接続のドキュメントを開く"),
+        "https://paseo.sh/docs/connectivity",
+        t,
+    );
+    let ways = ways_to_connect(state, in_setup, t);
+    linked_section("devices-ways", tr(lang, "接続方法"), link, t).child(ways)
 }
 
 pub(super) fn local_credential(state: &State) -> bool {
@@ -116,15 +183,7 @@ pub(super) fn password_rows(
                 enabled && !edit.open,
                 t.surface3,
                 t.foreground,
-                |s, _| {
-                    s.remote_settings.password_editor = PasswordEditor {
-                        open: true,
-                        current: TextEdit::default().secure(),
-                        new_password: TextEdit::default().secure(),
-                        confirm: TextEdit::default().secure(),
-                        ..Default::default()
-                    }
-                },
+                |s, _| s.remote_settings.password_editor = PasswordEditor::opened(),
             )),
             t,
         )
@@ -334,7 +393,7 @@ fn tailscale_hint(status: &TailscaleStatus, lang: Lang) -> String {
     }
 }
 
-pub(super) fn ways_to_connect(state: &State, t: &Theme) -> El {
+fn ways_to_connect(state: &State, in_setup: bool, t: &Theme) -> El {
     let lang = state.settings.lang();
     let settings = &state.remote_settings;
     let devices = &settings.devices;
@@ -393,6 +452,10 @@ pub(super) fn ways_to_connect(state: &State, t: &Theme) -> El {
             ));
         }
     }
+    if in_setup {
+        rows.insert(0, relay_row(lang, t));
+        return card("devices-ways-card", rows, t);
+    }
     let relay = state.host_config_bool("/relay/enabled");
     let label = tr(lang, "リレー");
     rows.push(
@@ -409,7 +472,11 @@ pub(super) fn ways_to_connect(state: &State, t: &Theme) -> El {
                     || relay.is_none(),
                 t,
                 move |s| {
-                    s.set_host_daemon_config(json!({"relay":{"enabled": relay != Some(true)}}))
+                    if relay == Some(true) {
+                        s.set_host_daemon_config(json!({"relay":{"enabled": false}}));
+                    } else {
+                        s.remote_settings.devices.relay_consent = true;
+                    }
                 },
             )),
             t,
@@ -475,68 +542,268 @@ pub(super) fn qr_tile(state: &State, url: Option<&str>, t: &Theme) -> El {
     }
 }
 
-fn pairing(state: &State, t: &Theme) -> El {
+/// The link that pairs a device over the relay (upstream `PairDeviceSection`). In setup it can be
+/// put away again.
+fn pairing(state: &State, in_setup: bool, t: &Theme) -> El {
     let lang = state.settings.lang();
     let devices = &state.remote_settings.devices;
-    let url = devices
-        .pairing
-        .as_ref()
-        .filter(|offer| {
-            offer.relay_enabled
-                && !offer.url.trim().is_empty()
-                && !devices.unsupported
-                && devices.pairing_error.is_none()
-        })
-        .map(|offer| offer.url.as_str());
-    let hint = if devices.unsupported {
-        tr(lang, "このホストはデバイスのペアリングに対応していません。")
-    } else if let Some(error) = &devices.pairing_error {
-        return message_row(
-            "devices-pair-error".into(),
-            error.clone(),
-            t.status_danger,
-            true,
-        );
-    } else if let Some(url) = url {
-        let qr = qr_tile(state, Some(url), t);
-        let intro = tr(
-            lang,
-            "スマートフォンのPaseoでこのQRコードをスキャンするか、下のリンクをコピーしてください。",
-        );
-        let security = tr(
-            lang,
-            "ペアリングリンクはパスワードと同様に扱ってください。リンクを知っている人は誰でもこのデーモンにアクセスできます。",
+    let note = |key: &str, message: String, color: Color| {
+        message_row(key.into(), message, color, color == t.status_danger)
+    };
+    if let Some(error) = &devices.pairing_error {
+        let label = tr(lang, "再試行");
+        let retry = action_button(
+            "devices-pair-retry",
+            label,
+            label,
+            state.settings_online(),
+            t.surface3,
+            t.foreground,
+            |state: &mut State, _| state.fetch_host_devices(),
         );
         return col()
             .w_full()
-            .child(message_row(
-                "devices-pair-intro".into(),
-                intro.into(),
-                t.foreground_muted,
-                false,
-            ))
-            .child(row().w_full().center().child(qr))
-            .child(copy_row("devices-pair-url", url, lang, t))
-            .child(message_row(
-                "devices-pair-security".into(),
-                security.into(),
-                t.foreground_muted,
-                false,
-            ));
-    } else if devices.pairing.is_some() {
-        tr(
-            lang,
-            "リレーが有効になっていません。デバイスをペアリングするにはリレーを有効にしてください。",
+            .child(note("devices-pair-error", error.clone(), t.status_danger))
+            .child(row().w_full().px(16.0).pb(16.0).child(retry));
+    }
+    let offer = match &devices.pairing {
+        Some(offer) if offer.relay_enabled => offer,
+        None if !devices.unsupported => {
+            let loading = tr(lang, "読み込み中…").into();
+            return note("devices-pair-hint", loading, t.foreground_muted);
+        }
+        // Off, or a host that cannot tell.
+        _ => return relay_consent(state, in_setup, t),
+    };
+    let url = offer.url.trim();
+    if url.is_empty() {
+        let message = tr(lang, "ペアリングオファーが利用できません。").into();
+        return note("devices-pair-hint", message, t.foreground_muted);
+    }
+    let intro = tr(
+        lang,
+        "スマートフォンのPaseoでこのQRコードをスキャンするか、下のリンクをコピーしてください。",
+    );
+    let protected = state.remote_settings.password_configured == Some(true);
+    let security = if protected {
+        note(
+            "devices-pair-protected",
+            tr(lang, "パスワードが必要です。このコードをスキャンしたデバイスはこのホストのパスワードを入力します。").into(),
+            t.foreground_muted,
         )
     } else {
-        tr(lang, "読み込み中…")
+        note(
+            "devices-pair-security",
+            tr(lang, "ペアリングリンクはパスワードと同様に扱ってください。リンクを知っている人は誰でもこのデーモンにアクセスできます。").into(),
+            t.status_warning,
+        )
     };
-    message_row(
-        "devices-pair-hint".into(),
-        hint.into(),
-        t.foreground_muted,
-        false,
+    let set_password = (!protected && state.can_set_password()).then(|| {
+        let label = tr(lang, "パスワードを設定");
+        row().w_full().px(16.0).pb(16.0).child(action_button(
+            "devices-pair-password",
+            label,
+            label,
+            true,
+            t.surface3,
+            t.foreground,
+            |s: &mut State, tx| {
+                s.remote_settings.password_editor = PasswordEditor::opened();
+                tx.scroll_center("devices-password");
+            },
+        ))
+    });
+    col()
+        .w_full()
+        .child(note("devices-pair-intro", intro.into(), t.foreground_muted))
+        .child(row().w_full().center().child(qr_tile(state, Some(url), t)))
+        .child(copy_row("devices-pair-url", url, lang, t))
+        .child(security)
+        .children(set_password)
+}
+
+/// What the relay is, and how to do without it, before it is turned on (upstream `RelayConsent`).
+fn relay_consent(state: &State, in_setup: bool, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let settings = &state.remote_settings;
+    let not_now = in_setup.then(|| {
+        not_now_button("devices-relay-later", lang, t, |state| {
+            state.onboarding_setup.shows_pairing = false;
+        })
+    });
+    let error = settings.daemon_config_error.as_ref();
+    let label = if settings.daemon_config_saving {
+        "有効化中..."
+    } else if error.is_some() {
+        "再試行"
+    } else {
+        "リレーを有効にする"
+    };
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .children(not_now)
+        .children(enable_button("devices-relay-enable", label, state, t));
+    consent_text(state, t)
+        .children(error.map(|error| {
+            text(error.clone())
+                .w_full()
+                .wrap()
+                .font(type_scale::sm())
+                .color(t.status_danger)
+        }))
+        .child(actions)
+        .padding(16.0)
+}
+
+fn not_now_button(
+    key: &'static str,
+    lang: Lang,
+    t: &Theme,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = tr(lang, "今はしない");
+    action_button(
+        key,
+        label,
+        label,
+        true,
+        t.surface3,
+        t.foreground,
+        move |s, _| press(s),
     )
+}
+
+/// None on a host whose relay cannot be turned on from here.
+fn enable_button(key: &'static str, label: &'static str, state: &State, t: &Theme) -> Option<El> {
+    let settings = &state.remote_settings;
+    let label = tr(state.settings.lang(), label);
+    state.can_configure_relay().then(|| {
+        action_button(
+            key,
+            label,
+            label,
+            !settings.busy && !settings.daemon_config_saving,
+            t.accent,
+            t.accent_foreground,
+            |state: &mut State, _| state.enable_relay(),
+        )
+    })
+}
+
+fn consent_text(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let line = |line: &'static str| {
+        text(tr(lang, line))
+            .w_full()
+            .wrap()
+            .font(type_scale::base())
+            .color(t.foreground_muted)
+    };
+    let badge = el()
+        .size(48.0, 48.0)
+        .radius(24.0)
+        .fill(t.surface2)
+        .border(1.0, t.border)
+        .center()
+        .child(icon(&icons::SHIELD_CHECK, 20.0).color(t.accent_bright));
+    let outdated = (!state.can_configure_relay()).then(|| {
+        line("Paseo Desktop からリレーを有効にするにはホストを更新してください。")
+            .key("devices-relay-outdated")
+            .color(t.status_warning)
+    });
+    let direct = row()
+        .w_full()
+        .gap(8.0)
+        .child(icon(icons::named("network"), 14.0).color(t.foreground_muted))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    line("リレーを使わない場合は、TCP、Tailscale、または別の VPN で直接接続してください。QR コードは作成されません。")
+                        .font(type_scale::sm()),
+                )
+                .child(docs_link(
+                    "devices-tailscale-docs",
+                    tr(lang, "Tailscale を設定"),
+                    tr(lang, "Tailscale で接続する方法を読む"),
+                    "https://paseo.sh/docs/connectivity#tailscale",
+                    t,
+                )),
+        );
+    col()
+        .key("devices-relay-consent")
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(badge)
+        .child(
+            line("リレーを有効にしますか？")
+                .font(type_scale::base_medium())
+                .color(t.foreground),
+        )
+        .child(line(
+            "リレーを使うと、このデバイスからどこでも接続できます。ペアリング通信はエンドツーエンドで暗号化されます。",
+        ))
+        .child(docs_link(
+            "devices-relay-docs",
+            tr(lang, "リレーの仕組み"),
+            tr(lang, "Paseo リレーの仕組みを読む"),
+            "https://paseo.sh/docs/security",
+            t,
+        ))
+        .children(outdated)
+        .child(direct)
+}
+
+/// Asks the same when the switch turns the relay on.
+fn consent_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    let dismiss = |state: &mut State| state.remote_settings.devices.relay_consent = false;
+    let actions = row()
+        .gap(8.0)
+        .child(not_now_button("devices-consent-later", lang, t, dismiss))
+        .children(enable_button(
+            "devices-consent-enable",
+            "リレーを有効にする",
+            state,
+            t,
+        ));
+    Dialog::new(
+        "devices-consent-dialog",
+        tr(lang, "リレーを有効にしますか？"),
+    )
+    .open(true)
+    .width(480.0)
+    .fit()
+    .header(false)
+    .child(consent_text(state, t).key("devices-consent").padding(20.0))
+    .footer(actions)
+    .on_close(dismiss)
+    .build(kit, layer);
+}
+
+/// What a client may do on the host, in a word: everything, only reading, or how many scopes.
+fn scope_summary(permissions: &[DaemonPermission], lang: Lang) -> String {
+    let unique = |i: &usize| !permissions[..*i].contains(&permissions[*i]);
+    let count = (0..permissions.len()).filter(unique).count();
+    let read_only = permissions.iter().all(|permission| {
+        matches!(
+            permission,
+            DaemonPermission::DaemonRead | DaemonPermission::WorkspaceRead
+        )
+    });
+    match count {
+        0 => tr(lang, "なし").into(),
+        n if n >= DaemonPermission::ALL.len() => tr(lang, "フルアクセス").into(),
+        _ if read_only => tr(lang, "読み取り専用").into(),
+        1 => tr(lang, "1 スコープ").into(),
+        n => trf(lang, "{0} スコープ", &[&n.to_string()]),
+    }
 }
 
 pub(super) fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t: &Theme) -> El {
@@ -593,20 +860,53 @@ pub(super) fn client_row(session: &DaemonSessionSummary, lang: Lang, now: i64, t
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ");
-    let badge = session.is_current_session.then(|| {
-        text(tr(lang, "このデバイス"))
-            .key("devices-current")
+    let pill = |label: String, ink| {
+        text(label)
             .font(type_scale::sm())
-            .color(t.foreground)
+            .color(ink)
             .px(8.0)
             .py(4.0)
             .radius(8.0)
             .fill(t.surface3)
-    });
-    setting_row(name, Some(details), badge, t).key(format!("devices-client-{}", session.session_id))
+    };
+    let badges =
+        row()
+            .gap(6.0)
+            .center_y()
+            .children(session.is_current_session.then(|| {
+                pill(tr(lang, "このデバイス").into(), t.foreground).key("devices-current")
+            }))
+            // One that is reconnecting may do nothing for now.
+            .children((session.socket_count > 0).then(|| {
+                let scopes = session
+                    .permissions
+                    .iter()
+                    .filter_map(|permission| serde_json::to_value(permission).ok())
+                    .filter_map(|permission| permission.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pill = pill(
+                    scope_summary(&session.permissions, lang),
+                    t.foreground_muted,
+                )
+                .key(format!("devices-scopes-{}", session.session_id));
+                if scopes.is_empty() {
+                    pill
+                } else {
+                    pill.help(scopes)
+                }
+            }));
+    setting_row(name, Some(details), Some(badges), t)
+        .key(format!("devices-client-{}", session.session_id))
 }
 
-fn confirm_dialog(state: &State, enabled: bool, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+pub(in crate::view) fn confirm_dialog(
+    state: &State,
+    enabled: bool,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) {
     let lang = state.settings.lang();
     let title = tr(lang, "Tailscale をオフにしますか？");
     let cancel = tr(lang, "キャンセル");
@@ -844,17 +1144,88 @@ mod tests {
         for (link, relay) in [(url, false), ("", true)] {
             rt.update(|s, _| s.apply_device_part("host".into(), offer(link, relay)));
             rt.frame(0.);
-            assert!(shows(&rt, "リレーを有効にしてください"));
+            let consent = rt.find("devices-relay-consent").is_some();
+            assert_eq!(consent, !relay);
             assert!(rt.find("devices-pair-url").is_none());
             assert!(rt.find("devices-pair-qr").is_none());
             assert!(rt.find("devices-pair-intro").is_none());
         }
         rt.update(|s, _| s.apply_device_part("host".into(), DevicePart::Pairing(Ok(None))));
         rt.frame(0.);
-        assert!(shows(
-            &rt,
-            "このホストはデバイスのペアリングに対応していません。"
-        ));
+        // Nothing to turn on where the host has no relay setting.
+        assert!(rt.find("devices-relay-outdated").is_some());
+        assert!(rt.find("devices-relay-enable").is_none());
+        rt.update(|s, _| offer_relay(s));
+        rt.frame(0.);
+        assert!(rt.find("devices-relay-outdated").is_none());
+        assert!(rt.find("devices-relay-enable").is_some());
+    }
+
+    #[test]
+    fn a_pairing_link_that_failed_can_be_asked_for_again() {
+        let (mut rt, rx) = devices();
+        rt.update(|s, _| {
+            let failed = DevicePart::Pairing(Err("timed out".into()));
+            s.apply_device_part("host".into(), failed);
+        });
+        rt.frame(0.);
+        rt.click("devices-pair-retry");
+        let server_id = "host".into();
+        let ask = BridgeCommand::FetchHostDevices { server_id };
+        assert_eq!(rx.try_recv().unwrap(), ask);
+    }
+
+    fn offer_relay(s: &mut State) {
+        let info = s.server_info.as_mut().unwrap();
+        let features = ["daemonStatusRpc", "relayConfig"];
+        info.features.extend(features.map(str::to_owned));
+    }
+
+    #[test]
+    fn the_relay_explains_itself_before_it_turns_on() {
+        let (mut rt, rx) = devices();
+        let config = json!({"relay":{"enabled":false}});
+        rt.update(|s, _| {
+            offer_relay(s);
+            s.remote_settings.apply_config(config);
+        });
+        rt.frame(0.);
+        rt.click("devices-relay");
+        rt.frame(0.);
+        assert!(rx.try_recv().is_err());
+        rt.click("devices-consent-later");
+        assert!(!rt.state.remote_settings.devices.relay_consent);
+        assert!(rx.try_recv().is_err());
+        rt.click("devices-relay");
+        rt.frame(0.);
+        rt.click("devices-consent-enable");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::SetHostDaemonConfig {
+                server_id: "host".into(),
+                patch: json!({"relay":{"enabled":true}})
+            }
+        );
+        assert!(!rt.state.remote_settings.devices.relay_consent);
+    }
+
+    #[test]
+    fn the_pairing_link_says_whether_a_password_guards_it() {
+        let (mut rt, _) = devices();
+        let offer = json!({"requestId":"t","url":"https://example.com/p#1","relayEnabled":true});
+        rt.update(|s, _| {
+            let offer = serde_json::from_value(offer).unwrap();
+            s.apply_device_part("host".into(), DevicePart::Pairing(Ok(Some(offer))));
+            s.remote_settings.password_configured = Some(true);
+        });
+        rt.frame(0.);
+        assert!(rt.find("devices-pair-protected").is_some());
+        assert!(rt.find("devices-pair-password").is_none());
+        rt.update(|s, _| s.remote_settings.password_configured = Some(false));
+        rt.frame(0.);
+        assert!(rt.find("devices-pair-security").is_some());
+        rt.click("devices-pair-password");
+        assert!(rt.state.remote_settings.password_editor.open);
     }
 
     #[test]
@@ -917,6 +1288,34 @@ mod tests {
             "socketCount":1,"connectedAt":"2026-12-10T12:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_client_says_what_it_may_do() {
+        let all = DaemonPermission::ALL;
+        let read = [
+            DaemonPermission::DaemonRead,
+            DaemonPermission::WorkspaceRead,
+        ];
+        for (permissions, expected) in [
+            (&all[..], "Full access"),
+            (&read, "Read-only"),
+            (&[read[0], read[0]], "Read-only"),
+            (&[DaemonPermission::WorkspaceWrite], "1 scope"),
+            (&[read[0], DaemonPermission::WorkspaceWrite], "2 scopes"),
+            (&[], "None"),
+        ] {
+            assert_eq!(scope_summary(permissions, Lang::En), expected);
+        }
+        let (mut rt, _rx) = devices();
+        rt.update(|s, _| {
+            let mut away = session(false, "password");
+            away.socket_count = 0;
+            s.remote_settings.devices.clients = vec![away, session(true, "password")];
+        });
+        rt.frame(0.);
+        assert!(rt.find("devices-scopes-current").is_some());
+        assert!(rt.find("devices-scopes-other").is_none());
     }
 
     #[test]

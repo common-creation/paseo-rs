@@ -630,6 +630,14 @@ pub fn refresh_agent_request(request_id: &str, agent_id: &str) -> SessionInbound
     }))
 }
 
+/// Bring an archived agent back without loading its session.
+pub fn unarchive_agent_request(request_id: &str, agent_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::UnarchiveAgent {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+    }
+}
+
 /// Resume a stored session without configuration overrides.
 pub fn resume_agent_request(
     request_id: &str,
@@ -978,6 +986,31 @@ pub fn checkout_diff_get_request(
         compare,
         request_id: request_id.to_owned(),
     }))
+}
+
+pub fn checkout_commits_list_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutCommitsList(Box::new(
+        paseo_protocol::CheckoutCommitsListRequestPayload {
+            cwd: cwd.to_owned(),
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+pub fn checkout_commit_file_diff_request(
+    request_id: &str,
+    cwd: &str,
+    sha: &str,
+    path: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutCommitFileDiff(Box::new(
+        paseo_protocol::CheckoutCommitFileDiffRequestPayload {
+            cwd: cwd.to_owned(),
+            sha: sha.to_owned(),
+            path: path.to_owned(),
+            request_id: request_id.to_owned(),
+        },
+    ))
 }
 
 pub fn subscribe_checkout_diff_request(
@@ -2080,6 +2113,17 @@ mod tests {
                 }
             )),
             json!({"type":"checkout.diff.get.request","cwd":"/repo","compare":{"mode":"base","baseRef":"main","ignoreWhitespace":false},"requestId":"r"})
+        );
+
+        assert_eq!(
+            wire(checkout_commits_list_request("r", "/repo")),
+            json!({"type":"checkout.commits.list.request","cwd":"/repo","requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_commit_file_diff_request(
+                "r", "/repo", "abc", "a b"
+            )),
+            json!({"type":"checkout.commits.file_diff.request","cwd":"/repo","sha":"abc","path":"a b","requestId":"r"})
         );
 
         assert_eq!(

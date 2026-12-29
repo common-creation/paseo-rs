@@ -177,6 +177,7 @@ for line in sys.stdin:
     if method == "thread/start":
         send(id=mid, result={"thread": {"id": "root"}})
     elif method == "thread/resume":
+        assert params["excludeTurns"]
         send(id=mid, result={"thread": {"id": params["threadId"]}})
     elif method == "thread/read":
         thread = {"id": params["threadId"], "cwd": "/w"}
@@ -306,20 +307,32 @@ async fn codex_restores_the_subagents_of_a_thread() {
     // A resumed session has the same ones and follows them on.
     let mut start = spec(ProviderKind::Codex, "codex", script, dir.path());
     start.resume_session_id = Some("root".to_owned());
-    let mut session = ProviderSession::start_non_claude(start).await.unwrap();
-    let mut history = session.take_child_history().unwrap();
-    let restored = tokio::time::timeout(Duration::from_secs(10), history.recv());
-    assert_eq!(restored.await.unwrap().unwrap(), imported.children);
-    assert_eq!(
-        turn(&mut session, "more").await,
-        [
-            "+child running parent=- call=a1 title=Code reviewer",
-            "<Code reviewer> a1 running",
-            "+child failed parent=- call=a1 title=Code reviewer",
-            "<Code reviewer> a1 failed",
-        ]
-    );
-    session.close().await.unwrap();
+    for asked in [true, false] {
+        let mut session = ProviderSession::start_non_claude(start.clone())
+            .await
+            .unwrap();
+        let mut history = session.take_child_history().unwrap();
+        if asked {
+            session.read_child_history();
+            let restored = tokio::time::timeout(Duration::from_secs(10), history.recv());
+            assert_eq!(restored.await.unwrap().unwrap(), imported.children);
+        }
+        assert_eq!(
+            turn(&mut session, "more").await,
+            [
+                "+child running parent=- call=a1 title=Code reviewer",
+                "<Code reviewer> a1 running",
+                "+child failed parent=- call=a1 title=Code reviewer",
+                "<Code reviewer> a1 failed",
+            ]
+        );
+        // The turn read them unless they were there.
+        assert_eq!(
+            history.try_recv().ok(),
+            (!asked).then(|| imported.children.clone())
+        );
+        session.close().await.unwrap();
+    }
 }
 
 const OMP: &str = r#"

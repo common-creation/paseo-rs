@@ -124,6 +124,7 @@ impl Fixture {
             "pi",
             "omp",
             "antigravity",
+            "mistral-vibe",
             "muse",
         ] {
             providers[id] = json!({"enabled": false});
@@ -682,6 +683,14 @@ export default function contribute(server) {
         const item = (item) => emit({ type: "timeline.item", sessionId, item });
         item({ type: "user_message", id: turn.id, text: turn.text, clientMessageId,
           revertToken: { turn: turn.id } });
+        if (turn.text === "spawn") {
+          const child = "child-" + turn.id;
+          emit({ type: "session.opened", sessionId: child, parentSessionId: sessionId,
+            title: "Explore", cwd: root, capabilities: [], restoration: "parent" });
+          emit({ type: "timeline.item", sessionId: child,
+            item: { type: "assistant_message", id: "found", text: "Found" } });
+          emit({ type: "session.turn", sessionId: child, turnId: "c", state: "completed" });
+        }
         item({ type: "assistant_message", id: turn.id + "-reply", text: "You said " + turn.text });
       };
       return {
@@ -776,6 +785,61 @@ async fn say(client: &mut Client, id: &Value, text: &str) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("no answer to {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_session_brings_back_its_subagents_once() {
+    let f = Fixture::new(true);
+    let root = f.home.path().canonicalize().unwrap();
+    let source = REVERTIBLE.replace("__ROOT__", root.to_str().unwrap());
+    fs::write(root.join("acp-example/index.server.ts"), source).unwrap();
+    let mut daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let created = client
+        .request(
+            json!({"type": "create_agent_request",
+                "config": {"provider": "example-acp", "cwd": f.cwd}}),
+            "status",
+        )
+        .await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let id = &created["agentId"];
+    let children = json!({"type": "agent.provider_subagents.list.request", "parentAgentId": id});
+    let listed = "agent.provider_subagents.list.response";
+    let mut known = Value::Null;
+    for text in ["spawn", "two", "three"] {
+        say(&mut client, id, text).await;
+        let list = client.request(children.clone(), listed).await;
+        let [child] = &list["subagents"].as_array().unwrap()[..] else {
+            panic!("{list}");
+        };
+        assert_eq!(child["title"], "Explore");
+        assert_eq!(child["status"], "completed");
+        let timeline = client
+            .request(
+                json!({"type": "agent.provider_subagents.timeline.get.request",
+                    "parentAgentId": id, "subagentId": child["id"]}),
+                "agent.provider_subagents.timeline.get.response",
+            )
+            .await;
+        let rows = timeline["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{timeline}");
+        assert_eq!(rows[0]["item"]["text"], "Found");
+        if known.is_null() {
+            known = child["id"].clone();
+        }
+        assert_eq!(child["id"], known);
+
+        // The next message opens the session again.
+        drop(client);
+        daemon.shutdown().await.unwrap();
+        daemon = start(f.home.path()).await;
+        client = Client::connect(&daemon, None).await;
+        wait_for_plugin(&mut client).await;
+    }
+    drop(client);
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1100,6 +1164,52 @@ async fn workspaces_share_the_models_of_their_catalog_key() {
     let own = entry(&mut client, &other).await;
     assert_eq!(model_ids(&own), ["small", "local"]);
     assert_eq!(f.requests("session/new").len(), 2);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_is_not_archived_while_its_session_cannot_close() {
+    let f = Fixture::new(true);
+    let root = f.home.path().canonicalize().unwrap();
+    let closed = r#"emit({ type: "session.closed", sessionId });"#;
+    assert_eq!(REVERTIBLE.matches(closed).count(), 1);
+    let source = REVERTIBLE
+        .replace(
+            closed,
+            r#"if (existsSync(root + "/stuck")) emit({ type: "request.failed", requestId,
+                error: { message: "still busy" } });
+            else emit({ type: "session.closed", sessionId });"#,
+        )
+        .replace("__ROOT__", root.to_str().unwrap());
+    fs::write(root.join("acp-example/index.server.ts"), source).unwrap();
+    let daemon = start(f.home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    wait_for_plugin(&mut client).await;
+    let created = client
+        .request(
+            json!({"type": "create_agent_request", "config": {
+                "provider": "example-acp", "cwd": f.cwd}}),
+            "status",
+        )
+        .await;
+    assert_eq!(created["status"], "agent_created", "{created}");
+    let id = &created["agentId"];
+    say(&mut client, id, "one").await;
+
+    let archive = json!({"type": "archive_agent_request", "agentId": id});
+    fs::write(root.join("stuck"), "").unwrap();
+    let refused = client.request(archive.clone(), "rpc_error").await;
+    assert!(
+        refused["error"].as_str().unwrap().contains("still busy"),
+        "{refused}"
+    );
+    assert!(agent(&mut client, id).await["archivedAt"].is_null());
+
+    fs::remove_file(root.join("stuck")).unwrap();
+    let archived = client.request(archive, "agent_archived").await;
+    assert_eq!(&archived["agentId"], id, "{archived}");
+    assert!(agent(&mut client, id).await["archivedAt"].is_string());
     drop(client);
     daemon.shutdown().await.unwrap();
 }

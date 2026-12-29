@@ -1576,6 +1576,44 @@ fn primary_checkout_has_no_main_repo_root_but_linked_worktree_points_back() {
 }
 
 #[test]
+fn checkout_with_a_separate_git_dir_is_not_a_linked_worktree() {
+    let temp = tempfile::tempdir().unwrap();
+    let client = GitClient {
+        runner: SystemProcessRunner,
+    };
+    fs::create_dir_all(temp.path().join("metadata")).unwrap();
+    for (name, git_dir) in [("separate", "separate-gitdir"), ("code", "metadata/.git")] {
+        let repo = temp.path().join(name);
+        let git_dir = temp.path().join(git_dir);
+        git(
+            temp.path(),
+            &[
+                "init",
+                "-b",
+                "main",
+                &format!("--separate-git-dir={}", git_dir.display()),
+                name,
+            ],
+        );
+        init_git_repo(&repo);
+        for cwd in [repo.clone(), repo.join("sub")] {
+            let checkout = client.checkout(&cwd).unwrap();
+            assert_eq!(checkout.main_repo_root, None, "{name}");
+            assert_eq!(
+                checkout.root_path,
+                normalize_path_for_identity(&repo.to_string_lossy())
+            );
+        }
+        let linked = temp.path().join(format!("{name}-linked"));
+        git(
+            &repo,
+            &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+        );
+        assert!(client.checkout(&linked).unwrap().main_repo_root.is_some());
+    }
+}
+
+#[test]
 fn worktree_project_hash_is_shared_from_main_and_linked_checkouts() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");

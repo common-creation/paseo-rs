@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use paseo_agent::ClaudeCliLocator;
-use paseo_agent::providers::{ProviderKind, locate_executable};
+use paseo_agent::providers::{ProviderKind, locate_executable, vibe_version};
 use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_plugin_runtime::PluginProviderInstallationMetadata;
@@ -26,6 +26,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+mod diagnostic;
+
+pub(crate) use diagnostic::{DiagnosedLaunch, DiagnosedProvider};
 
 use super::agent::AgentService;
 use super::plugin::{InstallationCall, PluginService};
@@ -116,6 +120,7 @@ impl CliDef {
                 checks: true,
             },
             ProviderKind::Antigravity
+            | ProviderKind::MistralVibe
             | ProviderKind::Muse
             | ProviderKind::GenericAcp
             | ProviderKind::Plugin => {
@@ -200,6 +205,23 @@ impl ProviderCommand {
         args: &[&str],
         deadline: Duration,
     ) -> Result<(String, String), String> {
+        let (stdout, stderr, failure) = self.output(executable, args, deadline).await?;
+        let Some(mut message) = failure else {
+            return Ok((stdout, stderr));
+        };
+        if !stderr.is_empty() {
+            message.push_str(&format!(": {stderr}"));
+        }
+        Err(message)
+    }
+
+    /// Both streams, and how the CLI failed when it did.
+    async fn output(
+        &self,
+        executable: &Path,
+        args: &[&str],
+        deadline: Duration,
+    ) -> Result<(String, String, Option<String>), String> {
         let (mut command, line) = self.subcommand(executable, args);
         let output = tokio::time::timeout(deadline, command.output())
             .await
@@ -210,15 +232,8 @@ impl ProviderCommand {
                 .trim()
                 .to_owned()
         };
-        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
-        if output.status.success() {
-            return Ok((stdout, stderr));
-        }
-        let mut message = exit_message(&line, output.status);
-        if !stderr.is_empty() {
-            message.push_str(&format!(": {stderr}"));
-        }
-        Err(message)
+        let failure = (!output.status.success()).then(|| exit_message(&line, output.status));
+        Ok((text(&output.stdout), text(&output.stderr), failure))
     }
 }
 
@@ -806,116 +821,6 @@ impl ProviderInstallationService {
         }
     }
 
-    pub(crate) async fn diagnostic(
-        &self,
-        agent: &AgentService,
-        provider: &str,
-    ) -> Result<String, String> {
-        if provider != "claude" {
-            return Ok(format!(
-                "{provider}\n  Error: Provider {provider} is not configured"
-            ));
-        }
-        let (command, config) = agent.claude_installation_launch(provider).await?;
-        let source = if config.command.is_some() {
-            "override"
-        } else {
-            "default"
-        };
-        let binary = command.executable.display();
-        let configured = std::iter::once(binary.to_string())
-            .chain(command.args.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        // These probes describe the daemon PATH, independent of the configured wrapper.
-        let path = paseo_agent::login_shell::var("PATH")
-            .and_then(|v| v.into_string().ok())
-            .unwrap_or_default();
-        let shell = paseo_agent::login_shell::var("SHELL")
-            .and_then(|v| v.into_string().ok())
-            .unwrap_or_else(|| "/bin/sh".into());
-        #[cfg(unix)]
-        let lookup = {
-            // Probe the known name even for overrides. Never interpolate the configured command.
-            let (matches, which) = command_probe("/usr/bin/which", ["-a", "claude"]).await;
-            let (_, typed) = command_probe(&shell, ["-lc", "type -a 'claude'"]).await;
-            let name = Path::new(&shell)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&shell);
-            let matches = if matches.is_empty() {
-                "(none)".into()
-            } else {
-                matches.replace('\n', "\n    ")
-            };
-            format!("{matches}\n  which -a claude: {which}\n  {name} -lc type -a claude: {typed}")
-        };
-        #[cfg(not(unix))]
-        let lookup = {
-            let mut which = Command::new("/usr/bin/which");
-            which
-                .envs(paseo_agent::login_shell::child_env())
-                .args(["-a", "claude"]);
-            diagnostic_output(which).await
-        };
-        let mut report = format!(
-            "Claude Code\n  Command source: {source}\n  Configured command: {configured}\n  Daemon PATH: {path}\n  Daemon shell: {shell}\n  PATH matches: {lookup}\n  Binary{}: {binary}",
-            if config.command.is_some() {
-                " (override)"
-            } else {
-                ""
-            }
-        );
-        let locator = ClaudeCliLocator::with_executable(&command.executable);
-        let Ok(executable) = locator.locate_with_env(&command.env) else {
-            report.push_str("\n  Resolved path: not found\n  Version: unknown\n  Models: —\n  Status: Unavailable");
-            return Ok(report);
-        };
-        let mut auth = Command::new(&executable);
-        auth.args(&command.args)
-            .args(["auth", "status"])
-            .envs(paseo_agent::login_shell::child_env())
-            .envs(&command.env);
-        let (probe, auth) = tokio::join!(
-            locator.probe_version_with(&command.args, &command.env),
-            diagnostic_output(auth)
-        );
-        let (version, status) = match probe {
-            Ok(probe) => {
-                let output = if probe.version_output.is_empty() {
-                    probe.stderr_tail
-                } else {
-                    probe.version_output
-                };
-                let status = if config.enabled == Some(false) {
-                    "Models: —\n  Status: Unavailable".to_owned()
-                } else {
-                    let count = agent
-                        .diagnostic_model_count(&executable, &config, probe.version.as_deref())
-                        .await;
-                    format!("Models: {count}\n  Status: Ready")
-                };
-                (
-                    if output.trim().is_empty() {
-                        "unknown".into()
-                    } else {
-                        output.trim().to_owned()
-                    },
-                    status,
-                )
-            }
-            Err(error) => (
-                format!("error: {error}"),
-                format!("Models: —\n  Status: Error: {error}"),
-            ),
-        };
-        report.push_str(&format!(
-            "\n  Resolved path: {}\n  Version: {version}\n  Auth: {auth}\n  {status}",
-            executable.display()
-        ));
-        Ok(report)
-    }
-
     pub(crate) async fn inspect(
         &self,
         agent: &AgentService,
@@ -937,6 +842,13 @@ impl ProviderInstallationService {
         let Some(cli) = CliDef::of(command.kind) else {
             let inspection = match command.locate() {
                 None => Inspection::NotInstalled,
+                Some(path) if command.kind == ProviderKind::MistralVibe => {
+                    let probe = vibe_version(&path, &command.args, &command.env);
+                    match probe.await {
+                        Ok(version) => Inspection::Installed { version },
+                        Err(message) => Inspection::Error { message },
+                    }
+                }
                 Some(path) => {
                     let probe = paseo_agent::providers::probe_cli_version(
                         &path,
@@ -950,7 +862,10 @@ impl ProviderInstallationService {
             };
             let resolved = agent.resolved_provider(provider).await?;
             return Ok(Some(ProviderInstallation {
-                install_url: resolved.and_then(|resolved| resolved.docs_url),
+                install_url: resolved.and_then(|resolved| match resolved.kind {
+                    ProviderKind::MistralVibe => resolved.install_url,
+                    _ => resolved.docs_url,
+                }),
                 update_url: None,
                 can_update: Some(false),
                 inspection: Some(inspection),
@@ -1111,152 +1026,6 @@ fn signal_name(status: ExitStatus) -> String {
 #[cfg(not(unix))]
 fn signal_name(status: ExitStatus) -> String {
     status.to_string()
-}
-
-/// Return stdout separately so PATH matches can reuse the bounded which probe.
-#[cfg(unix)]
-async fn command_probe(program: &str, args: [&str; 2]) -> (String, String) {
-    use std::os::unix::process::ExitStatusExt;
-
-    async fn read(
-        pipe: impl AsyncRead + Unpin,
-        bytes: &mut Vec<u8>,
-        stream: &str,
-    ) -> Result<(), String> {
-        const LIMIT: usize = 32 * 1024;
-        pipe.take((LIMIT + 1) as u64)
-            .read_to_end(bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > LIMIT {
-            bytes.truncate(LIMIT);
-            return Err(format!(
-                "{stream} maxBuffer length exceeded\nexit code: ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
-            ));
-        }
-        Ok(())
-    }
-
-    fn display(bytes: &[u8]) -> String {
-        let text = String::from_utf8_lossy(bytes);
-        let mut units = text.trim().encode_utf16();
-        let mut value = String::from_utf16_lossy(&units.by_ref().take(4096).collect::<Vec<_>>());
-        if units.next().is_some() {
-            value.push_str("…(truncated)");
-        }
-        value
-    }
-
-    let mut command = tokio::process::Command::new(program);
-    paseo_core::bounded_command::configure_background_command(command.as_std_mut());
-    command.envs(paseo_agent::login_shell::child_env());
-    super::process::strip_daemon_password(command.as_std_mut());
-    let mut child = match command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let code = match error.kind() {
-                std::io::ErrorKind::NotFound => "ENOENT",
-                std::io::ErrorKind::PermissionDenied => "EACCES",
-                _ => return (String::new(), error.to_string()),
-            };
-            return (
-                String::new(),
-                format!("spawn {program} {code}\nexit code: {code}"),
-            );
-        }
-    };
-    let out = child.stdout.take().expect("piped stdout");
-    let err = child.stderr.take().expect("piped stderr");
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::try_join!(
-            async { child.wait().await.map_err(|e| e.to_string()) },
-            read(out, &mut stdout, "stdout"),
-            read(err, &mut stderr, "stderr"),
-        )
-    })
-    .await;
-    let stdout = display(&stdout);
-    let stderr = display(&stderr);
-    let mut sections = Vec::new();
-    let failure = match result {
-        Ok(Ok((status, (), ()))) if status.success() => None,
-        Ok(Err(message)) => Some(message),
-        result => {
-            let mut message = format!("Command failed: {program} {}", args.join(" "));
-            if !stderr.is_empty() {
-                message.push_str(&format!("\n{stderr}"));
-            }
-            match result {
-                Ok(Ok((status, (), ()))) => {
-                    if let Some(code) = status.code() {
-                        message.push_str(&format!("\nexit code: {code}"));
-                    } else if let Some(signal) = status.signal() {
-                        message.push_str(&format!("\nsignal: {signal}"));
-                    }
-                }
-                _ => message.push_str("\nsignal: SIGKILL"),
-            }
-            Some(message)
-        }
-    };
-    if let Some(message) = failure {
-        sections.push(message);
-        if !stderr.is_empty() {
-            sections.push(format!("stderr: {stderr}"));
-        }
-        if !stdout.is_empty() {
-            sections.push(format!("stdout: {stdout}"));
-        }
-    } else {
-        if !stdout.is_empty() {
-            sections.push(stdout.clone());
-        }
-        if !stderr.is_empty() {
-            sections.push(format!("stderr: {stderr}"));
-        }
-        if sections.is_empty() {
-            sections.push("(no output)".into());
-        }
-    }
-    (stdout, sections.join("\n"))
-}
-
-async fn diagnostic_output(mut command: Command) -> String {
-    super::process::strip_daemon_password(&mut command);
-    match tokio::task::spawn_blocking(move || {
-        run_bounded_capturing_output(&mut command, None, Duration::from_secs(5))
-    })
-    .await
-    {
-        Ok(Ok(output)) => {
-            let text = [output.stdout, output.stderr]
-                .iter()
-                .map(|bytes| {
-                    String::from_utf8_lossy(bytes)
-                        .trim()
-                        .replace('\n', "\n    ")
-                })
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n    ");
-            if text.is_empty() {
-                "(none)".into()
-            } else {
-                text
-            }
-        }
-        Ok(Err(error)) => format!("error: {error}"),
-        Err(error) => format!("error: {error}"),
-    }
 }
 
 /// The body at `url`, or for a GitHub release page the address it redirects to.

@@ -1,5 +1,9 @@
 //! Workspace explorer and its native Files tab.
-use super::{ScrollBarExt, action_button, icon_button, with_tab_wheel_scroll};
+use super::workspace::{
+    ChipClose, ChipParts, IdleMark, TabGlyph, draggable_tab, explorer_chip, explorer_content,
+    pane_drop_target, strip_end_target, tab_chip,
+};
+use super::{Chrome, ScrollBarExt, action_button, icon_button, with_tab_wheel_scroll};
 use crate::explorer::Action;
 use crate::i18n::{Lang, tr, trf};
 use crate::{
@@ -8,35 +12,51 @@ use crate::{
         ChangesSurface, ExplorerTab, Kind, Listing, Model, PendingDiscard, ROOT, Row, Sort,
         visible_rows,
     },
+    explorer_tabs::Closes,
     icons,
     plugin_view::PluginPalette,
     preferences::OpenSource,
-    theme::{Theme, type_scale},
+    state::{AgentStatus, EXPLORER_PANE, ShellMenu, set_open_menu},
+    theme::{Theme, metrics, type_scale},
 };
 use paseo_protocol::CheckoutDiffMode;
 use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput, context_menu};
 
 /// Asks before a tab with unsaved changes closes.
+/// Asks before tabs close, `together` or because of the unsaved changes of the `modified` ones.
 fn discard_tab_dialog(
     lang: Lang,
-    title: &str,
+    together: Option<(&'static str, usize)>,
+    modified: &[&str],
     resolve: fn(&mut State, bool),
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let message = "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。";
-    Dialog::new("tab-confirm", tr(lang, "未保存の変更"))
+    let (title, message, action) = if let Some((question, tabs)) = together {
+        let mut message = trf(lang, "{0}件のタブを閉じます。", &[&tabs.to_string()]);
+        if !modified.is_empty() {
+            let unsaved = "{0} 個のタブに未保存の変更があります。閉じると下書きが破棄されます。";
+            message.push_str("\n\n");
+            message.push_str(&trf(lang, unsaved, &[&modified.len().to_string()]));
+        }
+        (question, message, "閉じる")
+    } else {
+        let unsaved = "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。";
+        let name = modified.first().copied().unwrap_or_default();
+        (
+            "未保存の変更",
+            trf(lang, unsaved, &[name]),
+            "保存せずに閉じる",
+        )
+    };
+    let action = tr(lang, action);
+    Dialog::new("tab-confirm", tr(lang, title))
         .open(true)
         .width(480.)
         .fit()
-        .child(
-            text(trf(lang, message, &[title]))
-                .wrap()
-                .w_full()
-                .color(t.foreground),
-        )
+        .child(text(message).wrap().w_full().color(t.foreground))
         .footer(
             row()
                 .gap(8.)
@@ -51,8 +71,8 @@ fn discard_tab_dialog(
                 ))
                 .child(action_button(
                     "tab-archive",
-                    tr(lang, "保存せずに閉じる"),
-                    tr(lang, "保存せずに閉じる"),
+                    action,
+                    action,
                     true,
                     t.destructive,
                     Color::WHITE,
@@ -63,11 +83,273 @@ fn discard_tab_dialog(
         .build(kit, layer);
 }
 
+/// The key of a tab's chip.
+fn tab_key(tab: &ExplorerTab) -> String {
+    match tab {
+        ExplorerTab::Files => "explorer-tab-files".into(),
+        ExplorerTab::Changes => "explorer-tab-changes".into(),
+        ExplorerTab::PullRequest => "explorer-tab-pull-request".into(),
+        ExplorerTab::Launcher | ExplorerTab::Slot(_) => "explorer-tab-launcher".into(),
+        ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
+            agent_id: None,
+            instance,
+        } => {
+            let instance = crate::state::instance_key(instance);
+            format!("explorer-tab-{plugin_id}-{panel_id}{instance}")
+        }
+        ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
+            agent_id: Some(agent),
+            instance,
+        } => {
+            let instance = crate::state::instance_key(instance);
+            format!("explorer-tab-{plugin_id}:{panel_id}:agent:{agent}{instance}")
+        }
+    }
+}
+
+/// What a tab is called, and its icon.
+fn tab_face<'a>(s: &'a State, tab: &ExplorerTab, t: &Theme) -> (String, TabGlyph<'a>) {
+    let lang = s.settings.lang();
+    match tab {
+        ExplorerTab::Files => (
+            tr(lang, "ファイル").into(),
+            TabGlyph::Static(&icons::FOLDER),
+        ),
+        ExplorerTab::Changes => (
+            tr(lang, "変更").into(),
+            TabGlyph::Static(&icons::GIT_BRANCH),
+        ),
+        ExplorerTab::PullRequest => {
+            let shown = s.selected_pull_request();
+            let number = shown.and_then(|pull_request| pull_request.number);
+            (
+                number.map_or_else(|| "—".into(), |number| number.to_string()),
+                TabGlyph::Static(shown.map_or(&icons::GIT_PULL_REQUEST, |pull_request| {
+                    super::pull_request::glyph(pull_request, t).0
+                })),
+            )
+        }
+        ExplorerTab::Plugin {
+            plugin_id,
+            panel_id,
+            agent_id,
+            instance,
+        } => {
+            let agent = agent_id.as_deref();
+            let panel = s
+                .plugin_panel(plugin_id, panel_id, agent, instance, "explorer")
+                .or_else(|| {
+                    let registered = s.registered_panel(plugin_id, panel_id);
+                    registered.filter(|_| agent.is_none())
+                });
+            (
+                panel.map_or_else(|| panel_id.clone(), |panel| panel.tab_title()),
+                TabGlyph::Plugin(s, panel.and_then(|panel| panel.icon.as_ref())),
+            )
+        }
+        ExplorerTab::Launcher | ExplorerTab::Slot(_) => {
+            (String::new(), TabGlyph::Static(&icons::PLUS))
+        }
+    }
+}
+
+/// The Explorer's tabs with their menu, and the "+" that opens the views it has no tab of.
+fn tab_rail(s: &State, current: &ExplorerTab, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
+    let tabs = s.explorer_tabs();
+    let mut strip = row().key("explorer-tab-strip").h_full().gap(4.).center_y();
+    let draggable = |chip: El, index: usize| {
+        let indicator = "explorer-tab-drop-indicator";
+        draggable_tab(s, chip, EXPLORER_PANE, &tabs, index, indicator, t)
+    };
+    for (index, tab) in tabs.iter().enumerate() {
+        if let ExplorerTab::Slot(slot) = tab {
+            if let Some(chip) = explorer_chip(s, slot, tab == current, t) {
+                strip.push_child(draggable(chip, index));
+            }
+            continue;
+        }
+        let (title, glyph) = tab_face(s, tab, t);
+        // Upstream shows none on these two. Their menu and a middle click close them.
+        let fixed = matches!(tab, ExplorerTab::Files | ExplorerTab::Changes);
+        let selected = tab.clone();
+        let label = (!fixed).then(|| trf(lang, "{0}を閉じる", &[&title]));
+        let close = ChipClose::explorer(tab.clone(), label);
+        let parts = ChipParts {
+            glyph,
+            status: AgentStatus::Idle,
+            idle: IdleMark::None,
+            close: Some(close),
+        };
+        let mut chip = tab_chip(lang, tab_key(tab), title, parts, tab == current, true, t);
+        if *tab == ExplorerTab::PullRequest {
+            chip = chip.label(tr(lang, "プルリクエストの詳細"));
+        }
+        let chip = chip.on_press(move |s: &mut State| s.select_explorer_tab(selected.clone()));
+        strip.push_child(draggable(chip, index));
+    }
+    let scroll = row()
+        .key("explorer-tab-scroll")
+        .h_full()
+        .shrink()
+        .min_w(0.)
+        .center_y()
+        .scroll_x()
+        .scroll_edge_fade(16.)
+        .child(tab_menu(s, strip, t, kit, layer));
+    let rail = row()
+        .key("explorer-tabs")
+        .role("tablist")
+        .label("Explorer tabs")
+        .w_full()
+        .h(36.)
+        .px(4.)
+        .gap(4.)
+        .center_y()
+        .child(with_tab_wheel_scroll(
+            scroll,
+            "explorer-tab-scroll".into(),
+            s,
+            t,
+        ))
+        .child(new_tab_menu(s, t, kit, layer));
+    strip_end_target(rail, EXPLORER_PANE)
+}
+
+fn tab_menu(s: &State, strip: El, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
+    let open = s.explorer_tab_actions.menu.as_ref();
+    let target =
+        open.filter(|(ws, tab, _)| *ws == s.selected_workspace && s.explorer_tabs().contains(tab));
+    let mut menu = context_menu("explorer-tab-menu", strip, target.map(|target| target.2))
+        .label(tr(lang, "タブアクション"));
+    if let Some((ws, tab, _)) = target {
+        let slot = match tab {
+            ExplorerTab::Slot(slot) => Some(slot),
+            _ => None,
+        };
+        let menu_key = |name: &str| format!("explorer-tab-menu-{name}");
+        if let Some(slot) = slot {
+            menu = crate::tab_menu::slot_items(s, menu, ws, slot, &menu_key, t);
+        }
+        for (key, label, closes) in [
+            ("left", tr(lang, "左のタブを閉じる"), Closes::Left),
+            ("right", tr(lang, "右のタブを閉じる"), Closes::Right),
+            ("others", tr(lang, "他のタブを閉じる"), Closes::Others),
+            ("close", tr(lang, "閉じる"), Closes::Itself),
+        ] {
+            if closes == Closes::Itself {
+                let reload = |slot| crate::tab_menu::reload_item(s, slot, menu_key("reload"));
+                if let Some(item) = slot.and_then(reload) {
+                    menu = menu.item(item);
+                }
+                menu = menu.separator();
+            }
+            let tab = tab.clone();
+            menu = menu.item(
+                MenuItem::new(label)
+                    .key(format!("explorer-tab-menu-{key}"))
+                    .disabled(s.explorer_tabs_closed_by(&tab, closes).is_empty())
+                    .on_select(move |s: &mut State| {
+                        s.explorer_tab_actions.menu = None;
+                        let tabs = s.explorer_tabs_closed_by(&tab, closes);
+                        s.request_explorer_tabs_close(tabs, closes.question());
+                    }),
+            );
+        }
+    }
+    menu.on_close(|s: &mut State| s.explorer_tab_actions.menu = None)
+        .build(kit, layer)
+}
+
+fn new_tab_menu(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
+    let open = s.open_menu == Some(ShellMenu::ExplorerNewTab);
+    let launches = s.explorer_launches();
+    let trigger = icon_button(
+        "explorer-new-tab-button",
+        &icons::PLUS,
+        tr(lang, "新しいタブ"),
+        metrics::TAB_HEIGHT,
+        metrics::ICON_SM,
+        t.foreground_extra_muted,
+        t,
+    )
+    .disabled(launches.is_empty())
+    .expanded(open)
+    .on_press(move |s: &mut State| {
+        set_open_menu(s, (!open).then_some(ShellMenu::ExplorerNewTab));
+    });
+    let mut menu = Menu::new("explorer-new-tab-menu")
+        .label(tr(lang, "新しいタブ"))
+        .trigger(trigger)
+        .open(open)
+        .min_width(200.);
+    for tab in launches {
+        let (title, glyph) = launch_face(s, &tab, t);
+        menu = menu.item(
+            MenuItem::new(title)
+                .key(format!("explorer-new-{}", launch_key(&tab)))
+                .lead(glyph.draw(metrics::ICON_SM, t.foreground))
+                .on_select(move |s: &mut State| s.launch_explorer_tab(tab.clone())),
+        );
+    }
+    menu.on_close(|s: &mut State| set_open_menu(s, None))
+        .build(kit, layer)
+}
+
+fn launch_face<'a>(s: &'a State, tab: &ExplorerTab, t: &Theme) -> (String, TabGlyph<'a>) {
+    let (title, glyph) = tab_face(s, tab, t);
+    match tab {
+        // Its tab says only the number.
+        ExplorerTab::PullRequest => {
+            let title = tr(s.settings.lang(), "プルリクエストの詳細");
+            (title.to_owned(), glyph)
+        }
+        _ => (title, glyph),
+    }
+}
+
+fn launch_key(tab: &ExplorerTab) -> String {
+    tab_key(tab).replacen("explorer-", "", 1)
+}
+
+/// What an Explorer without tabs shows: the views it can open.
+fn launcher(s: &State, t: &Theme) -> El {
+    let mut list = col().w_full().padding(8.).gap(2.);
+    for tab in s.explorer_launches() {
+        let (title, glyph) = launch_face(s, &tab, t);
+        list.push_child(
+            row()
+                .key(format!("explorer-launch-{}", launch_key(&tab)))
+                .role("button")
+                .label(title.clone())
+                .focusable(true)
+                .w_full()
+                .h(32.)
+                .px(8.)
+                .gap(8.)
+                .center_y()
+                .radius(6.)
+                .hover_fill(t.surface_hover)
+                .child(glyph.draw(metrics::ICON_SM, t.foreground_muted))
+                .child(text(title).font(type_scale::base()).color(t.foreground))
+                .on_press(move |s: &mut State| s.launch_explorer_tab(tab.clone())),
+        );
+    }
+    list
+}
+
 /// `available` is the width the Explorer shares with the workspace, unless it covers it.
 pub(super) fn panel(
     s: &State,
     t: &Theme,
     kit: &Kit,
+    chrome: Chrome,
     layer: &mut Vec<El>,
     available: Option<f32>,
 ) -> El {
@@ -75,77 +357,36 @@ pub(super) fn panel(
     let lang = s.settings.lang();
     if let Some(pending) = &s.file_discard {
         let resolve = State::resolve_file_discard;
-        discard_tab_dialog(lang, &pending.path, resolve, t, kit, layer);
+        discard_tab_dialog(lang, None, &[pending.path()], resolve, t, kit, layer);
         if !pending.explorer_was_open {
             return el().w(0.);
         }
     }
-    if let Some((_, tab)) = &s.explorer_discard {
-        let panel = s.explorer_agent_panel(tab);
-        let title = panel.map_or(&tab.1.panel_id, |panel| &panel.title);
+    if let Some((_, tabs, question)) = &s.explorer_tab_actions.discard {
+        let panels = s.modified_explorer_tabs(tabs);
+        let modified: Vec<_> = panels.map(|panel| panel.title.as_str()).collect();
+        let together = question.map(|question| (question, tabs.len()));
         let resolve = State::resolve_explorer_discard;
-        discard_tab_dialog(lang, title, resolve, t, kit, layer);
+        discard_tab_dialog(lang, together, &modified, resolve, t, kit, layer);
     }
     let current = s.explorer_tab();
-    let tab = |key: String, title: String, glyph: El, id: ExplorerTab| {
-        let active = current == id;
-        let mut button = row()
-            .key(key)
-            .role("button")
-            .label(title.clone())
-            .h(30.)
-            .px(8.)
-            .radius(5.)
-            .center_y()
-            .gap(6.)
-            .hover_fill(t.surface_hover)
-            .child(glyph)
-            .child(text(title).font(type_scale::base()).color(if active {
-                t.foreground
-            } else {
-                t.foreground_muted
-            }));
-        if active {
-            button = button.fill(t.surface_selected);
-        }
-        button.on_press(move |s: &mut State| s.select_explorer_tab(id.clone()))
-    };
-    let mut tabs = row()
-        .key("explorer-tab-scroll")
-        .h(36.)
-        .w_full()
-        .px(4.)
-        .center_y()
-        .scroll_x()
-        .child(tab(
-            "explorer-tab-files".into(),
-            tr(lang, "ファイル").into(),
-            icon(&icons::FOLDER, 16.).color(t.foreground),
-            ExplorerTab::Files,
-        ))
-        .child(tab(
-            "explorer-tab-changes".into(),
-            tr(lang, "変更").into(),
-            icon(&icons::GIT_BRANCH, 16.).color(t.foreground),
-            ExplorerTab::Changes,
-        ));
     let mut body = col().grow(1.).min_h(0.).w_full();
-    if let Some(pull_request) = s.selected_pull_request() {
-        let (glyph, _) = super::pull_request::glyph(pull_request, t);
-        let number = pull_request.number.map(|number| number.to_string());
-        let mut button = tab(
-            "explorer-tab-pull-request".into(),
-            number.unwrap_or_else(|| "—".into()),
-            icon(glyph, 16.).color(t.foreground),
-            ExplorerTab::PullRequest,
-        );
-        button = button
-            .label(tr(lang, "プルリクエストの詳細"))
-            .on_press(move |s: &mut State| s.open_pull_request(overlay));
-        tabs.push_child(button);
-        if current == ExplorerTab::PullRequest {
-            body = body.child(super::pull_request::panel(s, pull_request, t));
-        }
+    if s.focused_pane_id() == Some(EXPLORER_PANE) {
+        // The focused pane has the dialogs of the tabs.
+        crate::tab_menu::dialogs(s, t, kit, layer);
+    }
+    if matches!(current, ExplorerTab::Slot(_))
+        && let Some(content) = explorer_content(s, t, kit, chrome, layer)
+    {
+        body = body.child(content);
+    }
+    if current == ExplorerTab::PullRequest
+        && let Some(pull_request) = s.selected_pull_request()
+    {
+        body = body.child(super::pull_request::panel(s, pull_request, t));
+    }
+    if current == ExplorerTab::Launcher {
+        body = body.child(launcher(s, t));
     }
     if current == ExplorerTab::Files {
         let empty = Model::default();
@@ -210,6 +451,19 @@ pub(super) fn panel(
                 .center_y()
                 .child(comparison_menu(s, ChangesSurface::List, t, kit, layer))
                 .child(spacer())
+                .children(s.selected_pull_request().map(|pull_request| {
+                    let (glyph, color) = super::pull_request::glyph(pull_request, t);
+                    icon_button(
+                        "explorer-open-pull-request",
+                        glyph,
+                        tr(lang, "プルリクエストの詳細"),
+                        28.,
+                        16.,
+                        color,
+                        t,
+                    )
+                    .on_press(move |s: &mut State| s.open_pull_request(overlay))
+                }))
                 .child(
                     icon_button(
                         "explorer-refresh",
@@ -227,58 +481,21 @@ pub(super) fn panel(
             body = body.child(error_row(lang, error, t));
         }
         discard_dialog(s, ChangesSurface::List, t, kit, layer);
-        body = body.child(changes(s, t, kit, layer, overlay));
-    }
-    for p in s.explorer_plugin_panels() {
-        tabs.push_child(tab(
-            format!("explorer-tab-{}-{}", p.plugin_id, p.panel_id),
-            p.tab_title(),
-            crate::plugin_icons::glyph(s, p.icon.as_ref(), 16., t.foreground),
-            ExplorerTab::Plugin {
-                plugin_id: p.plugin_id.clone(),
-                panel_id: p.panel_id.clone(),
-                agent_id: None,
-            },
-        ));
-    }
-    for opened @ (plugin, target) in s.open_explorer_agent_tabs() {
-        let Some(agent) = &target.agent_id else {
-            continue;
-        };
-        let panel_id = &target.panel_id;
-        let panel = s.plugin_panel(plugin, panel_id, Some(agent), "explorer");
-        let key = format!("{plugin}:{panel_id}:agent:{agent}");
-        tabs.push_child(tab(
-            format!("explorer-tab-{key}"),
-            panel.map_or_else(|| panel_id.clone(), |p| p.tab_title()),
-            crate::plugin_icons::glyph(s, panel.and_then(|p| p.icon.as_ref()), 16., t.foreground),
-            ExplorerTab::Plugin {
-                plugin_id: plugin.clone(),
-                panel_id: panel_id.clone(),
-                agent_id: Some(agent.clone()),
-            },
-        ));
-        let opened = opened.clone();
-        tabs.push_child(
-            icon_button(
-                format!("explorer-close-{key}"),
-                &icons::X,
-                tr(lang, "閉じる"),
-                22.,
-                14.,
-                t.foreground_muted,
-                t,
-            )
-            .on_press(move |s: &mut State| s.request_explorer_agent_tab_close(&opened)),
-        );
+        const PANEL: &str = "explorer-changes-panel";
+        body = body
+            .key(PANEL)
+            .child(changes(s, t, kit, layer, overlay))
+            .children(super::commits::section(s, PANEL, t));
     }
     if let ExplorerTab::Plugin {
         plugin_id,
         panel_id,
         agent_id,
+        instance,
     } = &current
     {
-        let panel = s.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer");
+        let agent = agent_id.as_deref();
+        let panel = s.plugin_panel(plugin_id, panel_id, agent, instance, "explorer");
         body = body.scroll(ScrollSpec::default());
         if let Some(p) = panel
             && agent_id
@@ -291,11 +508,19 @@ pub(super) fn panel(
                         .color(t.status_danger)
                         .wrap(),
                 );
+                if p.render_failed {
+                    body.push_child(row().pt(12.).child(crate::plugin_view::retry_button(
+                        s,
+                        p,
+                        "explorer-plugin-retry".into(),
+                        t,
+                    )));
+                }
             } else if let Some(tree) = &p.tree {
                 let root = agent_id.as_ref().map_or_else(
                     || "explorer-root".to_owned(),
                     |id| format!("explorer-root-agent-{id}"),
-                );
+                ) + &crate::state::instance_key(instance);
                 body.push_child(crate::plugin_view::render_panel_tree(
                     s,
                     tree,
@@ -314,18 +539,8 @@ pub(super) fn panel(
         .label("Explorer")
         .h_full();
     let panel = if let Some(available) = available {
-        let min_width = match &current {
-            ExplorerTab::Plugin {
-                plugin_id,
-                panel_id,
-                agent_id,
-            } => s
-                .plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer")
-                .and_then(|panel| panel.min_width),
-            _ => None,
-        };
         panel
-            .w(width(min_width, available))
+            .w(s.explorer_width(available))
             .child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
     } else {
         panel.absolute(0., 0.).w_full().fill(t.surface0)
@@ -335,35 +550,43 @@ pub(super) fn panel(
     } else {
         body
     };
-    panel.child(
-        col()
-            .grow(1.)
-            .min_w(0.)
-            .h_full()
-            .child(with_tab_wheel_scroll(
-                tabs,
-                "explorer-tab-scroll".into(),
-                s,
-                t,
-            ))
-            .child(body),
-    )
+    panel
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .h_full()
+                .child(tab_rail(s, &current, t, kit, layer))
+                .child(pane_drop_target(s, body, EXPLORER_PANE, t)),
+        )
+        .children(available.map(|available| resize_handle(s, available, t)))
 }
 
-/// Upstream `resolveExplorerSidebarWidth`: a panel may ask for more than the usual width, which
-/// leaves the workspace at least 360px of the `available` ones.
-fn width(min_width: Option<u32>, available: f32) -> f32 {
-    let wanted = min_width.map_or(320., |width| (width as f32).max(320.));
-    wanted.min((available - 360.).max(320.))
-}
-
-#[test]
-fn a_panel_widens_the_explorer_without_crowding_the_workspace() {
-    assert_eq!(width(None, 1000.), 320.);
-    assert_eq!(width(Some(100), 1000.), 320.);
-    assert_eq!(width(Some(500), 1000.), 500.);
-    assert_eq!(width(Some(900), 1000.), 640.);
-    assert_eq!(width(Some(900), 500.), 320.);
+/// Drags the Explorer's left edge (upstream `useEdgeResize`).
+fn resize_handle(s: &State, available: f32, t: &Theme) -> El {
+    let width = s.explorer_width(available);
+    let minimum = s.explorer_minimum();
+    let clamp = move |width: f32| crate::state::explorer_width(width, minimum, available);
+    el().key("explorer-resize")
+        .role("separator")
+        .label(tr(s.settings.lang(), "エクスプローラーの幅を変更"))
+        .pin(Some(0.), Some(0.), None, Some(0.))
+        .w(10.)
+        .hit()
+        .cursor(rune::Cursor::ResizeEw)
+        .hover_fill(t.interaction_highlight)
+        .claims_drag_axis(true)
+        .on_drag(move |s: &mut State, drag, _| match drag.phase {
+            rune::Phase::Down => drag.data = width,
+            rune::Phase::Move => s.explorer_drag_width = Some(clamp(drag.data - drag.dx)),
+            rune::Phase::Up => {
+                s.explorer_drag_width = None;
+                let next = clamp(drag.data - drag.dx);
+                if !drag.cancelled() && next != drag.data {
+                    s.resize_explorer(next);
+                }
+            }
+        })
 }
 
 /// Why the last file operation failed.
@@ -404,7 +627,7 @@ pub(super) fn comparison_menu(
     let lang = s.settings.lang();
     let prefix = match surface {
         ChangesSurface::List => "changes",
-        ChangesSurface::Diff => "working",
+        ChangesSurface::Diff(_) => "working",
     };
     let current = s.diff_comparison();
     let open = s
@@ -520,7 +743,7 @@ pub(super) fn other_comparison_link(s: &State, surface: ChangesSurface, t: &Them
     };
     let key = match surface {
         ChangesSurface::List => "changes-other-comparison",
-        ChangesSurface::Diff => "working-diff-other-comparison",
+        ChangesSurface::Diff(_) => "working-diff-other-comparison",
     };
     Some(
         row()
@@ -565,7 +788,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             tr(lang, "表示する変更はありません")
         }
         Some(Ok(files)) => {
-            for file in files {
+            for file in files.iter() {
                 list.push_child(change_row(lang, file, discard, t, overlay));
             }
             let target =
@@ -623,6 +846,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
             return menu
                 .on_close(|s: &mut State| s.explorer_model_mut().menu = None)
                 .build(kit, layer)
+                .grow(1.)
                 .shrink()
                 .min_h(0.);
         }
@@ -868,7 +1092,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
         }
     }
     for item in rows {
-        list.push_child(tree_row(lang, item, m, t, kit, overlay));
+        list.push_child(tree_row(s, item, m, t, kit, overlay));
     }
     if s.explorer_can_edit() {
         list.push_child(el().w_full().grow(1.).min_h(24.).on_secondary_press(
@@ -941,7 +1165,9 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
                             Action::Download => s.explorer_download(&path),
                             Action::AddToChat => s.explorer_add_to_chat(&path),
                             Action::Copy | Action::Relative => {
-                                tx.copy(s.explorer_copy_path(&path, action == Action::Relative))
+                                let relative = action == Action::Relative;
+                                let path = s.explorer_copy_path(&path, relative);
+                                s.copy_file_path(path, relative, tx);
                             }
                             Action::Rename => s.explorer_begin_rename(&path),
                             Action::Duplicate => s.explorer_duplicate(&path),
@@ -958,7 +1184,8 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
         .min_h(0.)
 }
 
-fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: bool) -> El {
+fn tree_row(s: &State, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: bool) -> El {
+    let lang = s.settings.lang();
     if item.error {
         let path = item.path;
         return col()
@@ -1083,6 +1310,12 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
                 .shrink()
                 .truncate(),
         );
+    }
+    if !dir {
+        line = line.drag_payload(crate::composer::DraggedFile {
+            workspace: s.selected_workspace.clone(),
+            path: path.clone(),
+        });
     }
     line.on_press_tx(move |s: &mut State, tx| {
         if dir {

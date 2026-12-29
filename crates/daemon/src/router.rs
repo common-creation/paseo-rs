@@ -1507,6 +1507,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AgentQueuePromote(_)
         | SessionInboundMessage::StopBackgroundWork { .. }
         | SessionInboundMessage::ArchiveAgent { .. }
+        | SessionInboundMessage::UnarchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
@@ -1701,6 +1702,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
         | SessionInboundMessage::CheckoutRefresh { .. }
         | SessionInboundMessage::CheckoutDiffGet(_)
+        | SessionInboundMessage::CheckoutCommitsList(_)
+        | SessionInboundMessage::CheckoutCommitFileDiff(_)
         | SessionInboundMessage::SubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::DiffSubscribe(_)
@@ -1929,6 +1932,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::StopBackgroundWork { .. } => "agent.background_work.stop.request",
         SessionInboundMessage::DeleteAgent { .. } => "delete_agent_request",
         SessionInboundMessage::ArchiveAgent { .. } => "archive_agent_request",
+        SessionInboundMessage::UnarchiveAgent { .. } => "agent.unarchive.request",
         SessionInboundMessage::UpdateAgent { .. } => "update_agent_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
         SessionInboundMessage::AgentPermissionResponse { .. } => "agent_permission_response",
@@ -2017,6 +2021,8 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::CheckoutMergeFromBase(_) => "checkout_merge_from_base_request",
         SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
         SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
+        SessionInboundMessage::CheckoutCommitsList(_) => "checkout.commits.list.request",
+        SessionInboundMessage::CheckoutCommitFileDiff(_) => "checkout.commits.file_diff.request",
         SessionInboundMessage::SubscribeCheckoutDiffRequest(_) => "subscribe_checkout_diff_request",
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => {
             "unsubscribe_checkout_diff_request"
@@ -2215,6 +2221,7 @@ pub(crate) fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::UnarchiveAgent { request_id, .. }
         | SessionInboundMessage::ListProviderSubagents { request_id, .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
         | SessionInboundMessage::DetachAgent { request_id, .. }
@@ -2572,6 +2579,15 @@ fn request_handler(
             services
                 .agent
                 .archive_agent(&ctx, request_id, agent_id)
+                .await;
+        }
+        SessionInboundMessage::UnarchiveAgent {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .unarchive_agent(&ctx, request_id, agent_id)
                 .await;
         }
         SessionInboundMessage::UpdateAgent {
@@ -3322,6 +3338,12 @@ fn request_handler(
         SessionInboundMessage::CheckoutDiffGet(payload) => {
             services.workspace.git().handle_diff(&ctx, *payload).await;
         }
+        SessionInboundMessage::CheckoutCommitsList(payload) => {
+            services.workspace.git().handle_commits_list(&ctx, *payload).await;
+        }
+        SessionInboundMessage::CheckoutCommitFileDiff(payload) => {
+            services.workspace.git().handle_commit_file_diff(&ctx, *payload).await;
+        }
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => {
             services.workspace.git().subscribe_diff(&ctx, *payload).await;
         }
@@ -3645,14 +3667,6 @@ fn request_handler(
             .await;
         }
         SessionInboundMessage::ShutdownServer(payload) => {
-            if services.server_info().desktop_managed == Some(true) {
-                ctx.send_handler_error(
-                    payload.request_id,
-                    "shutdown_server_request",
-                    "this daemon runs inside the Paseo.rs desktop app; quit the app to stop it",
-                ).await;
-                return;
-            }
             let Some(client_id) = ctx.client_id.get() else {
                 return;
             };

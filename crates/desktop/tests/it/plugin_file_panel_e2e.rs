@@ -74,6 +74,7 @@ fn a_plugin_panel_draws_writes_and_follows_a_workspace_file() {
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: false,
             daemon_launcher: offline_daemon::launcher(),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

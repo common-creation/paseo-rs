@@ -1,6 +1,8 @@
 //! Workspace navigation and the durable subset of the desktop tab strip.
 use super::*;
 use crate::browser::{BrowserState, DEFAULT_PROFILE, normalize_profile};
+use crate::explorer::ExplorerTab;
+use crate::explorer_tabs::ExplorerTabs;
 use crate::preferences::PullRequestLocation;
 use crate::theme_variants::VARIANTS;
 use serde::{Deserialize, Serialize};
@@ -8,8 +10,12 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+/// How many visited workspaces are remembered for a host.
+const MAX_VISITS: usize = 40;
+
 #[derive(Default)]
 pub(super) struct Layout {
+    /// The last one first. An archived workspace keeps its place for when it is restored.
     pub(super) visits: Vec<String>,
     pub(super) explicit: bool,
     pub(super) dirty: bool,
@@ -40,6 +46,120 @@ struct Document<T = WorkspaceLayout<Tabs>> {
     focus_mode: bool,
     #[serde(default)]
     pull_requests: BTreeSet<String>,
+    /// Each host's workspaces, the last one visited first.
+    #[serde(default)]
+    visits: BTreeMap<String, Vec<String>>,
+    /// The Explorer's tabs of the workspaces where they were changed.
+    #[serde(default)]
+    explorers: BTreeMap<String, ExplorerStrip>,
+    /// The Explorer's width in the workspaces where it was changed.
+    #[serde(default)]
+    explorer_widths: BTreeMap<String, f32>,
+    /// The workspaces that have the Explorer beside them.
+    #[serde(default)]
+    explorers_shown: BTreeSet<String>,
+    /// The workspaces whose commits are listed below their changes.
+    #[serde(default)]
+    commits_shown: BTreeSet<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct ExplorerStrip {
+    order: Vec<ExplorerTabId>,
+    selected: Option<ExplorerTabId>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExplorerTabId {
+    Files,
+    Changes,
+    PullRequest,
+    Panel {
+        plugin_id: String,
+        panel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "PanelInstance::is_default")]
+        instance: PanelInstance,
+        #[serde(default, skip_serializing_if = "PanelParams::is_empty")]
+        params: PanelParams,
+    },
+    /// One of the workspace's own tabs.
+    Tab(TabId),
+}
+
+/// What the tabs of a workspace show, saved with them.
+struct Shown<'a> {
+    workspace: &'a str,
+    browsers: &'a BTreeMap<String, BrowserState>,
+    panels: &'a BTreeMap<(String, String, PluginPanelTarget), PanelOpening>,
+}
+
+impl Shown<'_> {
+    fn params(&self, plugin_id: &str, target: PluginPanelTarget) -> PanelParams {
+        let key = (self.workspace.to_owned(), plugin_id.to_owned(), target);
+        let opening = self.panels.get(&key);
+        opening
+            .map(|opening| opening.params.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl ExplorerTabId {
+    fn from_tab(tab: &ExplorerTab, shown: &Shown) -> Option<Self> {
+        Some(match tab {
+            ExplorerTab::Slot(slot) => Self::Tab(TabId::from_slot(slot, shown)?),
+            ExplorerTab::Files => Self::Files,
+            ExplorerTab::Changes => Self::Changes,
+            ExplorerTab::PullRequest => Self::PullRequest,
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id,
+                instance,
+            } => Self::Panel {
+                // The layout is the host's already.
+                plugin_id: super::split_host_plugin(plugin_id).0.to_owned(),
+                panel_id: panel_id.clone(),
+                agent_id: agent_id.clone(),
+                instance: instance.clone(),
+                params: shown.params(
+                    plugin_id,
+                    PluginPanelTarget {
+                        panel_id: panel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        instance: instance.clone(),
+                    },
+                ),
+            },
+            ExplorerTab::Launcher => return None,
+        })
+    }
+
+    fn tab(&self, plugin_host: Option<&str>) -> ExplorerTab {
+        match self {
+            Self::Files => ExplorerTab::Files,
+            Self::Changes => ExplorerTab::Changes,
+            Self::PullRequest => ExplorerTab::PullRequest,
+            Self::Tab(id) => ExplorerTab::Slot(id.slot()),
+            Self::Panel {
+                plugin_id,
+                panel_id,
+                agent_id,
+                instance,
+                ..
+            } => ExplorerTab::Plugin {
+                plugin_id: plugin_host.map_or_else(
+                    || plugin_id.clone(),
+                    |host| super::host_plugin_id(host, plugin_id),
+                ),
+                panel_id: panel_id.clone(),
+                agent_id: agent_id.clone(),
+                instance: instance.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +201,10 @@ enum TabId {
         panel_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "PanelInstance::is_default")]
+        instance: PanelInstance,
+        #[serde(default, skip_serializing_if = "PanelParams::is_empty")]
+        params: PanelParams,
     },
     Browser {
         browser_id: String,
@@ -92,6 +216,11 @@ enum TabId {
     },
     Terminal {
         terminal_id: String,
+    },
+    /// One more tab of what another one shows.
+    Another {
+        of: Box<TabId>,
+        copy: u32,
     },
 }
 
@@ -114,10 +243,7 @@ fn is_chat(slot: &WorkspaceTabSlot) -> bool {
 }
 
 impl TabId {
-    fn from_slot(
-        slot: &WorkspaceTabSlot,
-        browsers: &BTreeMap<String, BrowserState>,
-    ) -> Option<Self> {
+    fn from_slot(slot: &WorkspaceTabSlot, shown: &Shown) -> Option<Self> {
         match slot {
             WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff) => {
                 Some(Self::WorkingDiff { working_diff: () })
@@ -137,7 +263,7 @@ impl TabId {
                 })
             }
             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
-                let browser = browsers.get(browser_id)?;
+                let browser = shown.browsers.get(browser_id)?;
                 Some(Self::Browser {
                     browser_id: browser_id.clone(),
                     url: browser.url.clone(),
@@ -150,15 +276,32 @@ impl TabId {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
             }) => Some(Self::Panel {
                 agent_id: agent_id.clone(),
+                instance: instance.clone(),
                 // The layout is the host's already.
                 plugin_id: super::split_host_plugin(plugin_id).0.to_owned(),
                 panel_id: panel_id.clone(),
+                params: shown.params(
+                    plugin_id,
+                    PluginPanelTarget {
+                        panel_id: panel_id.clone(),
+                        agent_id: agent_id.clone(),
+                        instance: instance.clone(),
+                    },
+                ),
             }),
             WorkspaceTabSlot::Other(WorkspaceTab::Terminal { terminal_id }) => {
                 Some(Self::Terminal {
                     terminal_id: terminal_id.clone(),
+                })
+            }
+            WorkspaceTabSlot::Other(WorkspaceTab::Another { of, copy }) => {
+                let of = Self::from_slot(&WorkspaceTabSlot::Other((**of).clone()), shown)?;
+                Some(Self::Another {
+                    of: Box::new(of),
+                    copy: *copy,
                 })
             }
             _ => None,
@@ -188,14 +331,23 @@ impl TabId {
                 plugin_id,
                 panel_id,
                 agent_id,
+                instance,
+                ..
             } => WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 agent_id: agent_id.clone(),
+                instance: instance.clone(),
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
             }),
             Self::Terminal { terminal_id } => WorkspaceTabSlot::Other(WorkspaceTab::Terminal {
                 terminal_id: terminal_id.clone(),
             }),
+            Self::Another { of, copy } => match of.slot() {
+                WorkspaceTabSlot::Other(tab) if tab.copy() == 0 && tab.has_copies() => {
+                    WorkspaceTabSlot::Other(tab.with_copy(*copy))
+                }
+                slot => slot,
+            },
         }
     }
 }
@@ -220,6 +372,8 @@ impl Document {
                                     (
                                         key,
                                         WorkspaceLayout {
+                                            explorer: Pane::explorer(),
+                                            main_pane_id: 0,
                                             focused_pane_id: tabs.id,
                                             side_pane_id: None,
                                             root: SplitNode::Pane(tabs),
@@ -230,6 +384,11 @@ impl Document {
                             last_workspace: old.last_workspace,
                             focus_mode: old.focus_mode,
                             pull_requests: old.pull_requests,
+                            visits: old.visits,
+                            explorers: old.explorers,
+                            explorer_widths: old.explorer_widths,
+                            explorers_shown: old.explorers_shown,
+                            commits_shown: old.commits_shown,
                         };
                     }
                     match result {
@@ -247,6 +406,11 @@ impl Document {
             last_workspace: None,
             focus_mode: false,
             pull_requests: BTreeSet::new(),
+            visits: BTreeMap::new(),
+            explorers: BTreeMap::new(),
+            explorer_widths: BTreeMap::new(),
+            explorers_shown: BTreeSet::new(),
+            commits_shown: BTreeSet::new(),
         }
     }
 
@@ -362,6 +526,28 @@ impl State {
         let fallback_host = super::displayed_host_id(self);
         let plugin_host = self.active_host.clone();
         let mut restored_hosts = BTreeSet::new();
+        let mut panels = BTreeMap::new();
+        let mut open_panel = |ws: &str, slot: Option<WorkspaceTabSlot>, params: &PanelParams| {
+            if let Some(WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                plugin_id,
+                panel_id,
+                agent_id,
+                instance,
+            })) = slot
+                && !params.is_empty()
+            {
+                let target = PluginPanelTarget {
+                    panel_id,
+                    agent_id,
+                    instance,
+                };
+                let opening = PanelOpening {
+                    params: params.clone(),
+                    revision: 0,
+                };
+                panels.insert((ws.to_owned(), plugin_id, target), opening);
+            }
+        };
         let Some(store) = &mut self.layout.store else {
             return false;
         };
@@ -378,14 +564,81 @@ impl State {
         {
             self.selected_workspace = last.workspace_id.clone();
         }
+        // Any since the app opened are more recent.
+        for id in store.saved.visits.get(server).into_iter().flatten() {
+            if !self.layout.visits.contains(id) {
+                self.layout.visits.push(id.clone());
+            }
+        }
+        self.layout.visits.truncate(MAX_VISITS);
         for ws in &self.workspaces {
             if shown.as_ref().is_some_and(|shown| shown.contains(&ws.id)) {
                 continue;
             }
-            let Some(saved) = store.saved.workspaces.get(&format!("{server}:{}", ws.id)) else {
+            let key = format!("{server}:{}", ws.id);
+            let mut explorer = match self.workspace_tabs.get(&ws.id) {
+                Some(layout) => layout.explorer.clone(),
+                None => Pane::explorer(),
+            };
+            if let Some(width) = store.saved.explorer_widths.get(&key)
+                && width.is_finite()
+                && *width > 0.0
+            {
+                self.explorer_widths.entry(ws.id.clone()).or_insert(*width);
+            }
+            if store.saved.explorers_shown.contains(&key) {
+                self.explorers_shown.entry(ws.id.clone()).or_insert(true);
+            }
+            if store.saved.commits_shown.contains(&key) {
+                self.commits_shown.insert(ws.id.clone());
+            }
+            // One that was changed since the app opened is more recent.
+            if let Some(saved) = store.saved.explorers.get(&key)
+                && !self.explorer_strips.contains_key(&ws.id)
+            {
+                let mut tabs = Vec::new();
+                for id in &saved.order {
+                    let tab = id.tab(plugin_host.as_deref());
+                    let listed = |id: &String| ws.agents.iter().any(|agent| agent.id == *id);
+                    let gone = match &tab {
+                        ExplorerTab::Plugin { agent_id, .. } => {
+                            agent_id.as_ref().is_some_and(|id| !listed(id))
+                        }
+                        ExplorerTab::Slot(WorkspaceTabSlot::Agent(id)) => {
+                            !listed(id) || self.pending_archives.contains_key(id)
+                        }
+                        _ => false,
+                    };
+                    if !gone && !tabs.contains(&tab) {
+                        if let ExplorerTab::Slot(slot) = &tab {
+                            explorer.slots.push(slot.clone());
+                        }
+                        if let ExplorerTabId::Panel { params, .. } = id {
+                            open_panel(&ws.id, tab.slot(), params);
+                        }
+                        tabs.push(tab);
+                    }
+                }
+                let selected = saved.selected.as_ref();
+                let selected = selected.map(|id| id.tab(plugin_host.as_deref()));
+                if let Some(ExplorerTab::Slot(slot)) = &selected {
+                    explorer.selected = Some(slot.clone());
+                }
+                explorer.repair_selection();
+                self.explorer_strips.insert(
+                    ws.id.clone(),
+                    ExplorerTabs {
+                        tabs,
+                        selected,
+                        history: Vec::new(),
+                    },
+                );
+            }
+            let Some(saved) = store.saved.workspaces.get(&key) else {
                 continue;
             };
-            let mut seen = Vec::new();
+            // A tab is in one place, and the Explorer's strip is the more recent.
+            let mut seen = explorer.slots.clone();
             let mut browsers = BTreeMap::new();
             // Order and selection both refer to the old numeric ID.
             let mut migrated = BTreeMap::new();
@@ -448,6 +701,9 @@ impl State {
                             }
                             browsers.insert(browser_id.clone(), browser);
                         }
+                        (_, TabId::Panel { params, .. }) => {
+                            open_panel(&ws.id, Some(slot.clone()), params);
+                        }
                         _ => (),
                     }
                     seen.push(slot.clone());
@@ -461,6 +717,8 @@ impl State {
                 root,
                 focused_pane_id: saved.focused_pane_id,
                 side_pane_id: saved.side_pane_id,
+                explorer,
+                main_pane_id: saved.focused_pane_id,
             };
             if !layout.root.validate(&mut BTreeSet::new(), 1) {
                 continue;
@@ -486,7 +744,7 @@ impl State {
             // Agents absent from the file retain directory order. Also keep
             // tabs opened while waiting for the initial directory.
             let target = if ws.id == self.selected_workspace {
-                layout.focused_pane_id
+                layout.main_pane_id()
             } else {
                 layout.panes().next().unwrap().0.id
             };
@@ -505,11 +763,15 @@ impl State {
                     .find(|(p, _)| p.slots.contains(active))
                     .map(|(p, _)| p.id);
                 if let Some(id) = owner {
-                    layout.focused_pane_id = id;
+                    layout.focus(id);
                     layout.focused_mut().select(Some(active.clone()));
                 }
             }
             *previous = layout;
+        }
+        for (key, opening) in panels {
+            // One that was opened since the app started is more recent.
+            self.panel_openings.entry(key).or_insert(opening);
         }
         // Webviews open each tab through its own host's proxy; restore also needs the proxy
         // routes for hosts other than the displayed one. Until a host's features and connection
@@ -525,7 +787,7 @@ impl State {
     }
 
     /// Adds a tab for the selected workspace's pull request the first time it is found, without
-    /// selecting it (upstream `autoOpenWorkspacePullRequest`). The explorer always has its own.
+    /// selecting it (upstream `autoOpenWorkspacePullRequest`).
     pub(crate) fn add_found_pull_request(&mut self) -> bool {
         let Some(store) = self.layout.store.as_ref().filter(|store| store.restored) else {
             return false;
@@ -535,7 +797,7 @@ impl State {
         };
         // A narrow window has the explorer only, and nowhere to show it while that is closed.
         if self.page != Page::Workspace
-            || (narrow && !self.explorer_open)
+            || (narrow && !self.explorer_open())
             || self.selected_pull_request().is_none()
         {
             return false;
@@ -544,10 +806,14 @@ impl State {
         if self.layout.pull_requests.contains(&key) {
             return false;
         }
-        let add = !narrow
-            && self.settings.pull_request_location != PullRequestLocation::Explorer
-            && self.explorer_tab() != crate::explorer::ExplorerTab::PullRequest
-            && !self.pull_request_in_main();
+        let shown =
+            self.pull_request_in_main() || self.explorer_tabs().contains(&ExplorerTab::PullRequest);
+        let explorer =
+            narrow || self.settings.pull_request_location == PullRequestLocation::Explorer;
+        if explorer && !shown {
+            self.add_explorer_pull_request();
+        }
+        let add = !explorer && !shown;
         if add {
             let side = (self.settings.pull_request_location == PullRequestLocation::Side)
                 .then(|| self.ensure_side_pane())
@@ -573,7 +839,7 @@ impl State {
             // A side panel made for it shows it at once.
             self.sync_changes();
         }
-        add
+        add || (explorer && !shown)
     }
 
     pub(crate) fn set_browser_profile(&mut self, id: &str, slug: &str) {
@@ -592,6 +858,7 @@ impl State {
         browser.page_title = None;
         browser.loading = false;
         browser.webview_error = None;
+        browser.element = None;
         self.browser_tabs.borrow_mut().set_profile(id, profile);
         self.layout.dirty = true;
     }
@@ -607,7 +874,7 @@ impl State {
         }
         self.layout.dirty = false;
         self.remember_workspace_tab();
-        let Some(store) = &mut self.layout.store else {
+        let Some(store) = &self.layout.store else {
             return;
         };
         let mut doc = store.saved.clone();
@@ -622,16 +889,50 @@ impl State {
                 key.strip_prefix(&prefix)
                     .is_none_or(|id| self.workspaces.iter().any(|ws| ws.id == id))
             });
+            doc.explorers.retain(|key, _| !key.starts_with(&prefix));
+            doc.explorer_widths
+                .retain(|key, _| !key.starts_with(&prefix));
+            doc.explorers_shown.retain(|key| !key.starts_with(&prefix));
+            doc.commits_shown.retain(|key| !key.starts_with(&prefix));
             for ws in &self.workspaces {
+                let shown = Shown {
+                    workspace: &ws.id,
+                    browsers: &self.browsers,
+                    panels: &self.panel_openings,
+                };
+                if let Some(width) = self.explorer_widths.get(&ws.id) {
+                    let key = format!("{prefix}{}", ws.id);
+                    doc.explorer_widths.insert(key, *width);
+                }
+                if self.explorers_shown.get(&ws.id) == Some(&true) {
+                    doc.explorers_shown.insert(format!("{prefix}{}", ws.id));
+                }
+                if self.commits_shown.contains(&ws.id) {
+                    doc.commits_shown.insert(format!("{prefix}{}", ws.id));
+                }
+                let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &shown);
+                if self.explorer_strips.contains_key(&ws.id) {
+                    let saved = ExplorerStrip {
+                        order: self
+                            .explorer_order(&ws.id)
+                            .iter()
+                            .filter_map(from_tab)
+                            .collect(),
+                        selected: self.explorer_selected(&ws.id).as_ref().and_then(from_tab),
+                    };
+                    doc.explorers.insert(format!("{prefix}{}", ws.id), saved);
+                }
                 let Some(layout) = self.workspace_tabs.get(&ws.id) else {
                     continue;
                 };
-                let from_slot = |slot: &WorkspaceTabSlot| TabId::from_slot(slot, &self.browsers);
+                let from_slot = |slot: &WorkspaceTabSlot| TabId::from_slot(slot, &shown);
                 doc.workspaces.insert(
                     format!("{prefix}{}", ws.id),
                     WorkspaceLayout {
-                        focused_pane_id: layout.focused_pane_id,
+                        focused_pane_id: layout.main_pane_id(),
                         side_pane_id: layout.side_pane_id,
+                        explorer: Pane::explorer(),
+                        main_pane_id: 0,
                         root: layout.root.map_panes(&mut |pane| Tabs {
                             id: pane.id,
                             order: pane.slots.iter().filter_map(from_slot).collect(),
@@ -640,15 +941,19 @@ impl State {
                     },
                 );
             }
+            doc.visits
+                .insert(server.clone(), self.layout.visits.clone());
             doc.last_workspace = (!self.selected_workspace.is_empty()).then(|| Selection {
                 server_key: server.clone(),
                 workspace_id: self.selected_workspace.clone(),
             });
         }
         if doc != store.saved {
-            match doc.save(&store.path) {
-                Ok(()) => store.saved = doc,
-                Err(err) => eprintln!("Cannot save desktop layout: {err}"),
+            let saved = doc.save(&store.path);
+            match (saved, &mut self.layout.store) {
+                (Err(err), _) => eprintln!("Cannot save desktop layout: {err}"),
+                (Ok(()), Some(store)) => store.saved = doc,
+                (Ok(()), None) => {}
             }
         }
     }
@@ -691,8 +996,8 @@ impl State {
         let used = self.layout.chats.get(&self.selected_workspace);
         let used = || used.into_iter().flatten().rev();
         let shown = || {
-            let root = self.maximized_pane().unwrap_or(&layout.root);
-            root.leaves().filter_map(|pane| pane.selected.as_ref())
+            self.visible_panes()
+                .filter_map(|pane| pane.selected.as_ref())
         };
         used()
             .find(|chat| shown().any(|slot| slot == *chat))
@@ -702,7 +1007,7 @@ impl State {
             })
     }
 
-    pub(super) fn remember_workspace_tab(&mut self) {
+    pub(crate) fn remember_workspace_tab(&mut self) {
         let slot = self.active_slot();
         if let Some(chat) = slot.as_ref().filter(|slot| is_chat(slot)) {
             let chats = &mut self.layout.chats;
@@ -754,6 +1059,7 @@ impl State {
             self.layout
                 .visits
                 .insert(0, self.selected_workspace.clone());
+            self.layout.visits.truncate(MAX_VISITS);
         }
     }
 }
@@ -791,13 +1097,14 @@ impl State {
     }
 
     pub(crate) fn select_workspace_tab_at(&mut self, index: usize) -> bool {
+        self.leave_explorer();
         self.select_slot(self.selected_workspace_tabs().get(index).cloned())
     }
 
     pub(crate) fn select_slot(&mut self, slot: Option<WorkspaceTabSlot>) -> bool {
         match slot {
             Some(WorkspaceTabSlot::Agent(id)) => {
-                select_agent(self, &self.selected_workspace.clone(), &id)
+                super::show_agent(self, &self.selected_workspace.clone(), &id)
             }
             Some(WorkspaceTabSlot::Other(tab)) => select_workspace_tab(self, &tab),
             _ => return false,
@@ -806,6 +1113,7 @@ impl State {
     }
 
     pub(crate) fn select_adjacent_workspace_tab(&mut self, delta: isize) -> bool {
+        self.leave_explorer();
         let count = self.focusable_tabs().count();
         if count == 0 {
             return false;
@@ -869,6 +1177,8 @@ impl State {
         self.layout.maximized_pane = None;
         self.layout.focus = Some(!self.focus_mode());
         self.layout.dirty = true;
+        // What the Explorer shows is not kept current while that is hidden.
+        self.sync_changes();
     }
 }
 
@@ -884,8 +1194,14 @@ mod tests {
                 plugin_id: "p".into(),
                 panel_id: "details".into(),
                 agent_id: agent_id.clone(),
+                instance: PanelInstance::default(),
             });
-            let saved = TabId::from_slot(&slot, &BTreeMap::new()).unwrap();
+            let shown = Shown {
+                workspace: "ws",
+                browsers: &BTreeMap::new(),
+                panels: &BTreeMap::new(),
+            };
+            let saved = TabId::from_slot(&slot, &shown).unwrap();
             let json = serde_json::to_string(&saved).unwrap();
             if agent_id.is_none() {
                 assert_eq!(json, r#"{"plugin_id":"p","panel_id":"details"}"#);
@@ -929,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn remembers_agents_and_drafts_and_prunes_visits() {
+    fn remembers_agents_and_drafts_and_visits() {
         let mut s = State::default();
         select_agent(&mut s, A, "agent-review");
         select_workspace(&mut s, B);
@@ -944,7 +1260,8 @@ mod tests {
         let mut rows = s.workspaces.clone();
         rows.retain(|ws| ws.id != B);
         s.replace_live_workspaces(rows);
-        assert_eq!(s.workspace_visits(), [A]);
+        // An archived workspace takes its place again when it is restored.
+        assert_eq!(s.workspace_visits(), [A, B]);
         assert_eq!(s.selected_agent, "agent-review");
     }
 
@@ -1032,7 +1349,12 @@ mod tests {
         };
         let mut s = restart(false);
         for id in ["agent-claude", "agent-review"] {
-            open_targeted_panel_tab(&mut s, "p", "details", Some(id.into()));
+            let target = PluginPanelTarget {
+                panel_id: "details".into(),
+                agent_id: Some(id.into()),
+                instance: PanelInstance::default(),
+            };
+            open_targeted_panel_tab(&mut s, "p", target, PanelParams::new(), false);
         }
         s.flush_layout();
         let restored = restart(true);
@@ -1102,6 +1424,108 @@ mod tests {
     }
 
     #[test]
+    fn explorer_tabs_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = |without: &str| {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let mut rows = s.workspaces.clone();
+            rows[0].agents.retain(|agent| agent.id != without);
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let panel = |agent: &str| ExplorerTab::Plugin {
+            plugin_id: "p".into(),
+            panel_id: "details".into(),
+            agent_id: Some(agent.into()),
+            instance: Default::default(),
+        };
+        let mut s = restart("");
+        for tab in [panel("agent-claude"), panel("agent-review")] {
+            s.select_explorer_tab(tab);
+        }
+        s.request_explorer_tabs_close(vec![ExplorerTab::Files], None);
+        s.resize_explorer(410.);
+        let wanted = s.explorer_strips[&s.selected_workspace].clone();
+        assert_eq!(wanted.tabs.len(), 3);
+        s.flush_layout();
+        let s = restart("");
+        let kept = &s.explorer_strips[&s.selected_workspace];
+        assert_eq!(kept.tabs, wanted.tabs);
+        assert_eq!(kept.selected, wanted.selected);
+        assert_eq!(s.explorer_width(1000.), 410.);
+        // The one of an agent that is gone is not kept.
+        let s = restart("agent-review");
+        assert_eq!(
+            s.explorer_strips[&s.selected_workspace].tabs,
+            wanted.tabs[..2]
+        );
+
+        // Those that were moved from beside it.
+        let mut s = restart("");
+        let agent = |id: &str| ExplorerTab::Slot(WorkspaceTabSlot::Agent(id.into()));
+        let dragged = crate::explorer_tabs::DraggedTab {
+            workspace: s.selected_workspace.clone(),
+            pane: s.focused_pane_id().unwrap(),
+            tab: agent("agent-review"),
+        };
+        let before = Some(ExplorerTab::Changes);
+        let at = crate::explorer_tabs::DropAt::Strip(before);
+        s.drop_tab(&dragged, EXPLORER_PANE, at);
+        let wanted = s.explorer_order(&s.selected_workspace);
+        assert_eq!(wanted[0], agent("agent-review"));
+        s.flush_layout();
+        let s = restart("");
+        assert_eq!(s.explorer_order(&s.selected_workspace), wanted);
+        assert_eq!(s.explorer_tab(), agent("agent-review"));
+        let beside = WorkspaceTabSlot::Agent("agent-review".into());
+        assert!(!s.selected_workspace_tabs().contains(&beside));
+        let s = restart("agent-review");
+        assert_eq!(s.explorer_order(&s.selected_workspace), wanted[1..3]);
+    }
+
+    #[test]
+    fn each_workspace_keeps_whether_the_explorer_is_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let rows = s.workspaces.clone();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        let first = s.selected_workspace.clone();
+        let other = s.workspaces.iter().find(|ws| ws.id != first).unwrap();
+        let second = other.id.clone();
+        assert!(!s.explorer_open());
+        s.toggle_explorer();
+        crate::state::select_workspace(&mut s, &second);
+        assert!(!s.explorer_open());
+        // Over a narrow window it is another matter, and going elsewhere uncovers that.
+        s.narrow_window.set(Some(true));
+        s.toggle_explorer();
+        assert!(s.explorer_open());
+        crate::state::select_workspace(&mut s, &first);
+        assert!(!s.explorer_open());
+        s.narrow_window.set(Some(false));
+        assert!(s.explorer_open());
+        s.flush_layout();
+
+        let mut s = restart();
+        assert!(s.explorer_open_in(&first));
+        assert!(!s.explorer_open_in(&second));
+        crate::state::select_workspace(&mut s, &first);
+        s.toggle_explorer();
+        s.flush_layout();
+        assert!(!restart().explorer_open_in(&first));
+    }
+
+    #[test]
     fn a_found_pull_request_gets_one_tab_in_the_background() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-layout.json");
@@ -1132,7 +1556,7 @@ mod tests {
         let active = s.active_tab.clone();
         // Nor in a narrow window without the explorer.
         s.narrow_window.set(Some(true));
-        s.explorer_open = false;
+        s.set_explorer_open(false);
         find(&mut s);
         assert!(!s.pull_request_in_main());
         s.narrow_window.set(Some(false));
@@ -1216,8 +1640,8 @@ mod tests {
             } else {
                 PullRequestLocation::Explorer
             });
-            s.explorer_open = true;
             s.narrow_window.set(Some(narrow));
+            s.set_explorer_open(true);
             find(&mut s);
             s.settings.pull_request_location = PullRequestLocation::Main;
             s.narrow_window.set(Some(false));
@@ -1775,6 +2199,29 @@ mod tests {
         restarted.connect_layout("srv-1", "new endpoint");
         restarted.replace_live_workspaces(restarted.workspaces.clone());
         assert_eq!(restarted.selected_agent, "agent-review");
+    }
+
+    #[test]
+    fn visit_order_survives_a_restart_for_each_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let open = |server: &str| {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout(server, "endpoint");
+            s.replace_live_workspaces(s.workspaces.clone());
+            s
+        };
+        let mut s = open("one");
+        select_workspace(&mut s, B);
+        select_workspace(&mut s, A);
+        s.flush_layout();
+        let mut s = open("two");
+        assert!(!s.workspace_visits().contains(&B.to_owned()));
+        select_workspace(&mut s, B);
+        s.flush_layout();
+        let s = open("one");
+        assert_eq!(s.workspace_visits(), [A, B]);
     }
 
     #[test]

@@ -67,6 +67,7 @@ impl Worker {
                             .await
                     };
                 }
+                Some(JsonRpcIncoming::Answered) => {}
                 Some(JsonRpcIncoming::Exited { exit_code, .. }) => {
                     self.link
                         .state()

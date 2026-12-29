@@ -1,7 +1,7 @@
 //! Native Claude Code CLI agent provider.
 //!
 //! This crate implements the verified `stream-json`/control protocol used by the
-//! Claude Agent SDK 0.3.326 / Claude Code 2.1.326. It spawns the native executable
+//! Claude Agent SDK 0.3.354 / Claude Code 2.1.354. It spawns the native executable
 //! directly (no shell or Node sidecar), owns stdin/stdout/stderr through Tokio,
 //! and exposes provider-neutral `paseo_protocol` events rather than raw process or
 //! SDK types.

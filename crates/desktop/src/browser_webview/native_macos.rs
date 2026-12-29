@@ -23,7 +23,10 @@ use objc2_foundation::{
     NSData, NSDictionary, NSError, NSNotFound, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize,
     NSString, NSURL,
 };
-use objc2_web_kit::{WKFrameInfo, WKSnapshotConfiguration, WKUIDelegate, WKWebView};
+use objc2_web_kit::{
+    WKFrameInfo, WKMediaCaptureType, WKPermissionDecision, WKSecurityOrigin,
+    WKSnapshotConfiguration, WKUIDelegate, WKWebView,
+};
 use paseo_protocol::browser::{BrowserDialogAction, BrowserDialogType};
 
 use super::{
@@ -102,6 +105,20 @@ pub(super) fn load_document(
         .ok_or("Cannot load the document".into())
 }
 
+/// The part of `area` inside a view with `bounds`, in the view's coordinates.
+fn visible_area(area: super::ElementArea, bounds: NSRect) -> Option<NSRect> {
+    let (x, y) = (f64::from(area.x), f64::from(area.y));
+    let (left, top) = (x.max(0.), y.max(0.));
+    let right = (x + f64::from(area.width)).min(bounds.size.width);
+    let bottom = (y + f64::from(area.height)).min(bounds.size.height);
+    (left < right && top < bottom).then(|| {
+        NSRect::new(
+            NSPoint::new(bounds.origin.x + left, bounds.origin.y + top),
+            NSSize::new(right - left, bottom - top),
+        )
+    })
+}
+
 pub(super) fn take_screenshot(
     webview: &WKWebView,
     target: ScreenshotTarget,
@@ -123,6 +140,18 @@ pub(super) fn take_screenshot(
         let pixels =
             webview.convertSizeToBacking(NSSize::new(size.width.into(), size.height.into()));
         (Some(configuration), Some((pixels, size)))
+    } else if let ScreenshotTarget::Element(area) = target {
+        let Some(rect) = visible_area(area, webview.bounds()) else {
+            done(Err(ScreenshotError::NoFrame));
+            return;
+        };
+        // SAFETY: The live view supplies the main-thread marker, and the rectangle is inside it.
+        let configuration = unsafe {
+            let configuration = WKSnapshotConfiguration::new(webview.mtm());
+            configuration.setRect(rect);
+            configuration
+        };
+        (Some(configuration), None)
     } else {
         (None, None)
     };
@@ -515,6 +544,9 @@ fn before_unload_response(capturing: bool) -> (BrowserDialogAction, Bool) {
     }
 }
 
+/// `WKDisplayCapturePermissionDecisionDeny` of WebKit's private header.
+const DISPLAY_CAPTURE_DENY: isize = 0;
+
 define_class!(
     // SAFETY: This main-thread NSObject subclass owns its Rust ivars and uses
     // NSObject's initializer. All delegate calls run on WebKit's UI thread.
@@ -563,11 +595,81 @@ define_class!(
             self.emit(BrowserDialogType::BeforeUnload, message, None, action);
             complete.call((accept,));
         }
+
+        // Pages get no device or notification, whatever macOS allows the app itself.
+        // SAFETY: These WebKit SPIs take the arguments below. Each borrowed block is invoked
+        // exactly once inline, with the type its header declares.
+        #[unsafe(method(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:))]
+        fn display_capture(
+            &self,
+            _view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            _system_audio: Bool,
+            decide: &DynBlock<dyn Fn(isize)>,
+        ) {
+            decide.call((DISPLAY_CAPTURE_DENY,));
+        }
+
+        #[unsafe(method(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:))]
+        fn geolocation(
+            &self,
+            _view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            decide: &DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            decide.call((WKPermissionDecision::Deny,));
+        }
+
+        #[unsafe(method(_webView:requestSpeechRecognitionPermissionForOrigin:decisionHandler:))]
+        fn speech_recognition(
+            &self,
+            _view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            decide: &DynBlock<dyn Fn(Bool)>,
+        ) {
+            decide.call((Bool::NO,));
+        }
+
+        #[unsafe(method(_webView:requestNotificationPermissionForSecurityOrigin:decisionHandler:))]
+        fn notification(
+            &self,
+            _view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            decide: &DynBlock<dyn Fn(Bool)>,
+        ) {
+            decide.call((Bool::NO,));
+        }
+
+        #[unsafe(method(_webView:queryPermission:forOrigin:completionHandler:))]
+        fn query_permission(
+            &self,
+            _view: &WKWebView,
+            _name: &NSString,
+            _origin: &WKSecurityOrigin,
+            complete: &DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            complete.call((WKPermissionDecision::Deny,));
+        }
     }
 
     // SAFETY: Selectors and argument types match WKUIDelegate, including the
     // nullable prompt default. Each borrowed block is invoked exactly once inline.
     unsafe impl WKUIDelegate for DialogProxy {
+        // wry's own delegate grants the camera and the microphone.
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn media_capture(
+            &self,
+            _view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            _kind: WKMediaCaptureType,
+            decide: &DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            decide.call((WKPermissionDecision::Deny,));
+        }
+
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn alert(
             &self,
@@ -607,6 +709,23 @@ define_class!(
     }
 );
 
+/// Takes the camera, microphone and screen APIs away from pages. macOS asks the user about the
+/// first two before WebKit asks the delegate, so its denial alone comes too late.
+fn disable_capture(webview: &WKWebView) {
+    // SAFETY: Reads the live view's configuration on the main thread. The copy shares the view's
+    // preferences.
+    let preferences = unsafe { webview.configuration().preferences() };
+    // SAFETY: Both WebKit SPIs are setters of a BOOL property, sent only where they exist.
+    unsafe {
+        if preferences.respondsToSelector(sel!(_setMediaDevicesEnabled:)) {
+            let _: () = msg_send![&preferences, _setMediaDevicesEnabled: false];
+        }
+        if preferences.respondsToSelector(sel!(_setScreenCaptureEnabled:)) {
+            let _: () = msg_send![&preferences, _setScreenCaptureEnabled: false];
+        }
+    }
+}
+
 impl DialogProxy {
     pub(super) fn install(webview: &WKWebView, events: WebviewEventSink) -> Retained<Self> {
         // SAFETY: The view was just built by wry on the main thread. The getter
@@ -623,6 +742,7 @@ impl DialogProxy {
         // SAFETY: The proxy implements WKUIDelegate and the backend keeps it
         // alive alongside the webview, whose delegate reference is weak.
         unsafe { webview.setUIDelegate(Some(ProtocolObject::from_ref(&*proxy))) };
+        disable_capture(webview);
         proxy
     }
 
@@ -699,6 +819,21 @@ mod tests {
         assert_eq!((shot.width, shot.height), (1, 1));
         let decoded = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&shot.png)).unwrap();
         assert_eq!((decoded.pixelsWide(), decoded.pixelsHigh()), (2, 2));
+    }
+
+    #[test]
+    fn pages_get_no_device_or_notification() {
+        use super::{ClassType, DialogProxy, sel};
+        for request in [
+            sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
+            sel!(_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:),
+            sel!(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:),
+            sel!(_webView:requestSpeechRecognitionPermissionForOrigin:decisionHandler:),
+            sel!(_webView:requestNotificationPermissionForSecurityOrigin:decisionHandler:),
+            sel!(_webView:queryPermission:forOrigin:completionHandler:),
+        ] {
+            assert!(DialogProxy::class().responds_to(request), "{request}");
+        }
     }
 
     #[test]

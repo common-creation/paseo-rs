@@ -14,6 +14,7 @@ rustls = { workspace = true }
 qrcode = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 # Noise_NK_25519_ChaChaPoly_SHA256: ring for the cipher and the hash, curve25519-dalek for the keys.
 snow = { version = "0.10.3", default-features = false, features = ["std", "ring-accelerated"] }
 tokio = { workspace = true }

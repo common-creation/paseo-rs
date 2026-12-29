@@ -154,6 +154,26 @@ async fn ls_across_directories_with_filters_and_archive() {
     let all = cli(h, &["agent", "ls", "--all"], 0).await;
     assert_eq!(all[0]["id"], id);
     assert_eq!(all[0]["archivedAt"], archived.archived_at);
+    let table = |args: &'static [&'static str]| async move {
+        let output = Command::new(binary::paseo_rs())
+            .arg("--home")
+            .arg(h)
+            .args(args)
+            .current_dir(h)
+            .env_remove("PASEO_HOME")
+            .env_remove("PASEO_HOST")
+            .env_remove("FORCE_COLOR")
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let inclusive = table(&["ls", "-a", "-g"]).await;
+    let lines: Vec<_> = inclusive.lines().collect();
+    assert!(lines[0].trim_end().ends_with("ARCHIVED"), "{inclusive}");
+    let row = lines.iter().find(|line| line.starts_with(&id[..7]));
+    assert!(row.unwrap().trim_end().ends_with("yes"), "{inclusive}");
+    assert!(!table(&["ls", "-g"]).await.contains("ARCHIVED"));
     timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
 }
 

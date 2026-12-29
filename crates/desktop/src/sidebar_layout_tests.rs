@@ -2,7 +2,7 @@
 use crate::{
     State,
     sidebar_layout::{Grouping, Sort},
-    state::{Page, open_settings},
+    state::{ConnectionStatus, Page, ShellMenu, open_settings},
 };
 use rune::{Env, Runtime};
 
@@ -500,6 +500,125 @@ fn narrow_window_temporarily_hides_sidebar() {
 }
 
 #[test]
+fn a_workspace_opens_as_the_mouse_goes_down() {
+    let mut rt = runtime(State::default());
+    let first = rt.state.selected_workspace.clone();
+    let other = rt.state.workspaces.iter().find(|w| w.id != first).unwrap();
+    let other = other.id.clone();
+    let center = |rt: &rune::Runtime<State>, id: &str| {
+        let ([x, y, w, h], _) = rt.presented(&format!("workspace-{id}")).unwrap();
+        (x + w / 2., y + h / 2.)
+    };
+    let (x, y) = center(&rt, &other);
+    rt.pointer_down(x, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.selected_workspace, other);
+    // The release opens nothing: another selection made meanwhile stays.
+    rt.update(|state, _| crate::sidebar_actions::open_workspace(state, &first));
+    rt.frame(0.016);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.selected_workspace, first);
+}
+
+#[test]
+fn the_usage_keeps_its_height_until_the_host_answers() {
+    let mut state = State::default();
+    let reports = std::mem::take(&mut state.usage_reports);
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connecting {
+        endpoint: "test".into(),
+    };
+    state.usage_settled = false;
+    state.usage_lines = 2;
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.bridge_events = Some(incoming);
+    let height = |rt: &rune::Runtime<State>| rt.presented("sidebar-usage-row").unwrap().0[3];
+    let mut rt = runtime(state);
+    assert!(rt.find("sidebar-usage-skeleton").is_some());
+    assert_eq!(height(&rt), 44.);
+    // Reports that come one by one do not show before the last.
+    for complete in [false, true] {
+        assert!(rt.find("sidebar-usage-skeleton").is_some());
+        let reports = reports.clone();
+        let event = crate::bridge::BridgeEvent::UsageReports { reports, complete };
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0., tx);
+        });
+        rt.frame(0.016);
+    }
+    for _ in 0..60 {
+        rt.frame(0.016);
+    }
+    assert!(rt.find("sidebar-usage-skeleton").is_none());
+    assert_eq!(height(&rt), 28.);
+    assert_eq!(rt.state.usage_lines, 1);
+    assert_eq!(rt.state.prefs.usage_lines(), 1);
+    // The next start reserves what the values take now.
+    rt.update(|state, _| {
+        state.usage_reports.clear();
+        state.usage_settled = false;
+    });
+    rt.frame(0.016);
+    assert!(rt.find("sidebar-usage-skeleton").is_some());
+    assert_eq!(height(&rt), 28.);
+    // A host that cannot be reached has nothing to wait for.
+    rt.update(|state, _| {
+        state.connection = ConnectionStatus::Disconnected {
+            reason: "gone".into(),
+        };
+    });
+    rt.frame(0.016);
+    assert!(rt.find("sidebar-usage-skeleton").is_none());
+}
+
+#[test]
+fn the_header_is_compact_when_little_is_left_of_the_window() {
+    let mut state = State::default();
+    let scenes = crate::spec().scenes;
+    let scene = scenes.iter().find(|scene| scene.0 == "workspace-scripts");
+    (scene.unwrap().1)(&mut state);
+    state.open_menu = None;
+    state.set_explorer_open(false);
+    state.set_sidebar_width(300.);
+    let mut rt = runtime(state);
+    for (width, explorer, compact) in [
+        (810., false, false),
+        (790., false, true),
+        (1130., true, false),
+        (1110., true, true),
+    ] {
+        rt.update(|state, _| state.set_explorer_open(explorer));
+        rt.set_viewport((width, 900.), 1.);
+        rt.frame(0.016);
+        rt.frame(0.016);
+        let shown = rt.find("workspace-scripts").is_some();
+        assert_eq!(shown, !compact, "{width}");
+    }
+    // A menu goes with its button.
+    rt.update(|state, _| state.set_explorer_open(false));
+    rt.frame(0.016);
+    rt.frame(0.016);
+    rt.click("workspace-scripts");
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::Scripts));
+    rt.update(|state, _| state.set_explorer_open(true));
+    for _ in 0..3 {
+        rt.frame(0.016);
+    }
+    assert_eq!(rt.state.open_menu, None);
+    rt.click("workspace-menu-button");
+    rt.frame(0.016);
+    rt.click("workspace-menu-scripts");
+    rt.frame(0.016);
+    assert!(rt.state.header_scripts_open);
+    assert!(rt.find("workspace-script-dev").is_some());
+    rt.click("workspace-script-dev");
+    rt.frame(0.016);
+    assert_eq!(rt.state.open_menu, None);
+}
+
+#[test]
 fn resize_is_only_saved_on_release() {
     let mut rt = runtime(State::default());
     let ([x, y, w, h], _) = rt.presented("sidebar-resize").unwrap();
@@ -516,8 +635,60 @@ fn resize_is_only_saved_on_release() {
 }
 
 #[test]
+fn the_explorer_is_resized_for_its_workspace() {
+    let mut state = State::default();
+    state.set_explorer_open(true);
+    let mut rt = runtime(state);
+    let width = |rt: &rune::Runtime<State>| rt.presented("explorer").unwrap().0[2];
+    let drag = |rt: &mut rune::Runtime<State>, by: f32| {
+        let ([x, y, w, h], _) = rt.presented("explorer-resize").unwrap();
+        let (x, y) = (x + w / 2., y + h / 2.);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + by, y);
+        rt.frame(0.016);
+        let shown = width(rt);
+        assert!(rt.state.explorer_drag_width.is_some());
+        rt.pointer_up(x + by, y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.explorer_drag_width, None);
+        assert_eq!(width(rt), shown);
+        shown
+    };
+    assert_eq!(width(&rt), 320.);
+    assert_eq!(drag(&mut rt, -65.), 385.);
+    // The workspace keeps 360 of the 960 beside the sidebar, and the Explorer 240.
+    assert_eq!(drag(&mut rt, -400.), 600.);
+    assert_eq!(drag(&mut rt, 700.), 240.);
+    assert_eq!(rt.state.explorer_widths["ws-paseo"], 240.);
+    rt.update(|state, _| {
+        state.selected_workspace = "ws-plugins".into();
+        state.set_explorer_open(true);
+    });
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert_eq!(width(&rt), 320.);
+}
+
+#[test]
+fn the_sidebar_gives_way_to_the_explorer_in_a_narrow_window() {
+    let mut state = State::default();
+    assert_eq!(state.sidebar_layout.width, 320.);
+    for (window, open, shown) in [(900., false, true), (900., true, false), (920., true, true)] {
+        state.set_explorer_open(open);
+        assert_eq!(state.sidebar_visible_at(window), shown, "{window}");
+    }
+    // Not while it is dragged, and not where the Explorer does not show.
+    state.sidebar_drag_width = Some(320.);
+    assert!(state.sidebar_visible_at(900.));
+    state.sidebar_drag_width = None;
+    state.page = Page::Schedules;
+    assert!(state.sidebar_visible_at(900.));
+}
+
+#[test]
 fn closed_sidebar_retains_connection_on_both_pages() {
-    for page in [Page::Workspace, Page::History] {
+    for page in [Page::Workspace, Page::Schedules] {
         let mut state = State::default();
         state.page = page;
         state.sidebar_open = false;

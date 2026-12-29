@@ -16,6 +16,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
 use objc2::{ClassType, class, define_class, msg_send};
 
+use super::{Permission, PermissionCheck, PermissionReply};
+
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
 
@@ -59,7 +61,7 @@ fn objc_class(name: &CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
 }
 
-fn bundled() -> bool {
+pub(super) fn bundled() -> bool {
     // SAFETY: `NSBundle.mainBundle` and `bundleIdentifier` are thread-safe Foundation getters.
     unsafe {
         let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
@@ -217,6 +219,59 @@ unsafe fn request_authorization(
     }
 }
 
+/// `UNAuthorizationStatus`: provisional and ephemeral ones may post as well.
+fn permission(status: isize) -> Permission {
+    match status {
+        0 => Permission::NotAsked,
+        1 => Permission::Denied,
+        _ => Permission::Granted,
+    }
+}
+
+/// Reads the permission, or asks for it first, and replies from the system's queue. Dropping
+/// the reply without an answer ends the check.
+pub(super) fn check_permission(check: PermissionCheck, reply: PermissionReply) {
+    if !bundled() {
+        return;
+    }
+    let Some(center_class) = objc_class(c"UNUserNotificationCenter") else {
+        return;
+    };
+    // SAFETY: the app is bundled and the class exists, so `center` is the process singleton.
+    unsafe {
+        let center: *mut AnyObject = msg_send![center_class, currentNotificationCenter];
+        if center.is_null() {
+            return;
+        }
+        match check {
+            PermissionCheck::Refresh => read_permission(center, reply),
+            PermissionCheck::Request => {
+                let done = RcBlock::new(move |_granted: Bool, _error: *mut AnyObject| {
+                    let center: *mut AnyObject = msg_send![center_class, currentNotificationCenter];
+                    read_permission(center, reply.clone());
+                });
+                request_authorization(center, AUTH_ALERT_SOUND, &done);
+            }
+        }
+    }
+}
+
+unsafe fn read_permission(center: *mut AnyObject, reply: PermissionReply) {
+    let done = RcBlock::new(move |settings: *mut AnyObject| {
+        if settings.is_null() {
+            return;
+        }
+        // SAFETY: `settings` is the live `UNNotificationSettings` of this callback.
+        let status: isize = unsafe { msg_send![settings, authorizationStatus] };
+        reply.send(permission(status));
+    });
+    let done: &Block<dyn Fn(*mut AnyObject)> = &done;
+    // SAFETY: `center` is a live notification center, which copies the completion block.
+    unsafe {
+        let _: () = msg_send![center, getNotificationSettingsWithCompletionHandler: done];
+    }
+}
+
 unsafe fn add_notification(
     center: *mut AnyObject,
     request: *mut AnyObject,
@@ -336,6 +391,14 @@ mod tests {
     fn only_unbundled_delivery_falls_back_to_osascript() {
         assert!(should_fallback_osascript(false));
         assert!(!should_fallback_osascript(true));
+    }
+
+    #[test]
+    fn only_an_answered_prompt_grants_or_denies() {
+        assert_eq!(permission(0), Permission::NotAsked);
+        assert_eq!(permission(1), Permission::Denied);
+        assert_eq!(permission(2), Permission::Granted);
+        assert_eq!(permission(3), Permission::Granted);
     }
 
     #[test]

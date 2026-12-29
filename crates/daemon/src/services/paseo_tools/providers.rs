@@ -4,7 +4,7 @@ use super::{
 
 use paseo_protocol::{ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 fn tool(
     name: &'static str,
@@ -24,6 +24,7 @@ fn tool(
         agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema,
+        output_schema: super::output::schema(name),
     }
 }
 
@@ -141,6 +142,35 @@ async fn inspect(ctx: &ToolContext, scope: &ToolScope, args: Inspect) -> Result<
     Ok(result)
 }
 
+/// The usage of the accounts the profiles would run under by report id, which each profile then
+/// refers to.
+async fn add_usage(ctx: &ToolContext, profiles: &mut [Value]) -> Map<String, Value> {
+    let mut usage = Map::new();
+    let Some(service) = ctx.usage.upgrade().filter(|_| !profiles.is_empty()) else {
+        return usage;
+    };
+    let text = |profile: &Value, key: &str| profile[key].as_str().map(str::to_owned);
+    let targets: Vec<_> = profiles
+        .iter()
+        .map(|profile| {
+            let provider = text(profile, "provider").unwrap_or_default();
+            (provider, text(profile, "model"))
+        })
+        .collect();
+    let resolved = service.resolve_targets(&targets).await;
+    for (profile, reports) in profiles.iter_mut().zip(resolved) {
+        if !reports.is_empty() {
+            profile["usageReportIds"] = reports.keys().cloned().collect();
+            usage.extend(
+                reports
+                    .iter()
+                    .map(|(id, report)| (id.clone(), report.project())),
+            );
+        }
+    }
+    usage
+}
+
 pub(super) async fn call(
     ctx: &ToolContext,
     scope: &ToolScope,
@@ -185,7 +215,12 @@ async fn execute(
                     fields.remove("featureValues");
                 }
             }
-            Ok(json!({"profiles":profiles}))
+            let usage = add_usage(ctx, &mut profiles).await;
+            Ok(if usage.is_empty() {
+                json!({"profiles":profiles})
+            } else {
+                json!({"usage":usage,"profiles":profiles})
+            })
         }
         "list_models" => {
             let provider = args["provider"].as_str().ok_or("provider is required")?;

@@ -50,10 +50,13 @@ mod timeline_transform;
 mod timers;
 mod translations;
 mod types;
+mod workspace_layout;
+#[cfg(test)]
+mod workspace_layout_tests;
 
 pub use bundle::ClientPluginBundle;
 pub use notification_open::PluginNotificationOpened;
-pub use runtime::{PluginUiRuntime, PluginUiShutdownReport};
+pub use runtime::{PanelResolver, PluginUiRuntime, PluginUiShutdownReport, is_render_error};
 pub use schema::PluginSchemaShape;
 pub use sidebar_view::PluginSidebarView;
 pub use themes::{PluginThemeAppearance, PluginThemeColors, PluginThemeContribution};
@@ -64,16 +67,19 @@ pub use types::{
     ActionContribution, AttachmentSourceContribution, CommandCenterItemContribution, CommandTarget,
     ComposerPillBehavior, ComposerPillContribution, ComposerPillMenuEntry, ComposerSurface,
     ConsoleStream, FOCUSED_EVENT, FilePanelInput, HOVERED_EVENT, HostCallError, HostCompletion,
-    HostComponentKind, HtmlFrameEvent, KeybindingContribution, NeutralNode, NeutralUiTree,
-    PAN_GESTURE_EVENT, PRESSED_EVENT, PanelLayout, PanelRenderInput, PanelTheme, PluginClientHost,
-    PluginComposerCommand, PluginComposerPillItem, PluginComposerRequest, PluginComposers,
-    PluginContributions, PluginEntities, PluginFilePanel, PluginFileRequest, PluginFileTarget,
-    PluginHostSummary, PluginIcon, PluginLegacySidebarItem, PluginPanelTab, PluginScreen,
-    PluginSessionRequest, PluginSidebarFooterItem, PluginSidebarHeaderItem, PluginTabChange,
-    PluginTextSelection, PluginToast, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
-    PluginWorkspaceRowBadgeItem, RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent,
-    SETTINGS_SECTION_TRAILING_KEY, SlashCommandContribution, SurfaceShortcuts, TimelineRenderInput,
-    TimelineRendererRegistration, ToastVariant, WorkspacePanelContribution,
+    HostComponentKind, HtmlFrameEvent, KeybindingContribution, LayoutCommand, LayoutError,
+    LayoutExplorer, LayoutIntent, LayoutPane, LayoutPlacement, LayoutSide, LayoutState, LayoutTab,
+    LayoutTabLocation, NeutralNode, NeutralUiTree, PAN_GESTURE_EVENT, PRESSED_EVENT, PanelInstance,
+    PanelLaunch, PanelLayout, PanelParams, PanelRenderInput, PanelTabInput, PanelTheme,
+    PluginClientHost, PluginComposerCommand, PluginComposerPillItem, PluginComposerRequest,
+    PluginComposers, PluginContributions, PluginEntities, PluginFilePanel, PluginFileRequest,
+    PluginFileTarget, PluginHostSummary, PluginIcon, PluginLegacySidebarItem, PluginPanelTab,
+    PluginScreen, PluginSessionRequest, PluginSidebarFooterItem, PluginSidebarHeaderItem,
+    PluginTabChange, PluginTextSelection, PluginToast, PluginUiDiagnostic, PluginUiDiagnosticKind,
+    PluginUiEvent, PluginWorkspaceRowBadgeItem, ResolvedPanel, RpcEventSink, RpcInvocation,
+    RpcOutput, RpcSubscriptionEvent, SETTINGS_SECTION_TRAILING_KEY, SlashCommandContribution,
+    SurfaceShortcuts, TimelineRenderInput, TimelineRendererRegistration, ToastVariant,
+    WorkspacePanelContribution,
 };
 
 /// Apply the same SVG checks used for plugin contributions to a provider snapshot.

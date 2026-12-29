@@ -2871,10 +2871,19 @@ fn node_host_sends_requests_through_the_proxy_of_the_environment() {
     let address = format!("me%40work:secret@{}", proxy.local_addr().unwrap());
     let served = thread::spawn(move || {
         let (mut stream, _) = proxy.accept().unwrap();
-        let mut request = String::new();
         let mut lines = BufReader::new(stream.try_clone().unwrap());
-        while !request.ends_with("\r\n\r\n") {
-            assert!(lines.read_line(&mut request).unwrap() > 0);
+        let mut read = || {
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(lines.read_line(&mut request).unwrap() > 0);
+            }
+            request
+        };
+        let mut request = read();
+        // Node.js 24 opens a tunnel for plain HTTP too, where 26 has the request forwarded.
+        if request.starts_with("CONNECT ") {
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            request += &read();
         }
         let answer = "HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\nby proxy\n";
         stream.write_all(answer.as_bytes()).unwrap();
@@ -2911,7 +2920,8 @@ fn node_host_sends_requests_through_the_proxy_of_the_environment() {
     assert_eq!(output, json!(["by proxy\n", "direct"]));
     let request = served.join().unwrap();
     assert!(
-        request.starts_with("GET http://paseo.invalid/a "),
+        request.starts_with("GET http://paseo.invalid/a ")
+            || request.starts_with("CONNECT paseo.invalid:80 ") && request.contains("GET /a "),
         "{request}"
     );
     assert!(request.contains("Basic bWVAd29yazpzZWNyZXQ="), "{request}");

@@ -164,6 +164,8 @@ fn patch(
         enabled: None,
         connection: args.get_one::<String>("connection").cloned(),
         replace_identity: args.get_flag("replace-identity").then_some(true),
+        pairing: None,
+        remove_route: None,
     })
 }
 
@@ -182,6 +184,7 @@ async fn execute(
             label: args.get_one::<String>("label").cloned(),
             metadata: Some(metadata(args)?),
             source_key: None,
+            merge: None,
         };
         return Ok(vec![client.hosts_add(input).await?.host]);
     }

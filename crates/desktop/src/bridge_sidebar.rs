@@ -31,9 +31,9 @@ use paseo_protocol::workspace::{
     WorkspaceProjectDescriptor, WorkspaceStatus,
 };
 use paseo_protocol::{
-    AgentDirectoryFilter, AgentDirectoryResponseEntry, AgentSnapshot, AgentSort, AgentSortKey,
-    FetchAgentHistoryRequestPayload, OptionalNullable, PageRequest, SessionInboundMessage,
-    SessionOutboundMessage, SortDirection,
+    AgentDirectoryFilter, AgentDirectoryResponseEntry, AgentRefreshedStatusPayload, AgentSnapshot,
+    AgentSort, AgentSortKey, FetchAgentHistoryRequestPayload, OptionalNullable, PageRequest,
+    SessionInboundMessage, SessionOutboundMessage, SortDirection,
 };
 
 use crate::agent_usage::AgentRef;
@@ -64,6 +64,7 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
         archived_only,
         workspace_id,
         limit: page_limit,
+        include_background,
     } = query;
     let (limit, key) = if workspace_id.is_some() {
         (5, AgentSortKey::ArchivedAt)
@@ -90,7 +91,7 @@ fn history_payload(query: HistoryQuery) -> Box<FetchAgentHistoryRequestPayload> 
             requires_attention: None,
             thinking_option_id: Default::default(),
             include_internal: None,
-            include_background: None,
+            include_background: include_background.then_some(true),
         }),
         sort: Some(vec![AgentSort {
             key,
@@ -122,6 +123,7 @@ enum Pending {
     CreateWorkspace,
     History,
     Refresh(String),
+    Unarchive(String),
     Usage,
     AgentUsage {
         agent: AgentRef,
@@ -688,6 +690,21 @@ impl SidebarRequests {
         message
     }
 
+    /// Brings an archived agent back. Hosts without the request for it reload the agent.
+    pub(crate) fn unarchive_request(
+        &mut self,
+        request_id: String,
+        agent_id: String,
+        supported: bool,
+    ) -> SessionInboundMessage {
+        if !supported {
+            return self.refresh_request(request_id, agent_id);
+        }
+        let message = paseo_client::unarchive_agent_request(&request_id, &agent_id);
+        self.track(request_id, Pending::Unarchive(agent_id));
+        message
+    }
+
     /// Reads the usage of the account `agent` runs under. Only for hosts with usage sources.
     pub(crate) fn agent_usage_request(
         &mut self,
@@ -880,7 +897,7 @@ impl SidebarRequests {
                     .or_default()
                     .insert(payload.report.id.clone());
                 self.upsert_usage((*payload.report).clone());
-                observed.events.push(self.usage_event());
+                observed.events.push(self.usage_event(false));
             }
             SessionOutboundMessage::UsageListReportsResponse { payload } if !self.legacy_usage => {
                 match self.pending.remove(&payload.request_id)? {
@@ -906,6 +923,25 @@ impl SidebarRequests {
                     None => self.settle_usage(listed),
                 });
             }
+            SessionOutboundMessage::AgentUnarchiveResponse { payload } => {
+                let id = &payload.request_id;
+                if !matches!(self.pending.get(id)?, Pending::Unarchive(agent) if *agent == payload.agent_id)
+                {
+                    return None;
+                }
+                self.pending.remove(id);
+                let request_id = id.clone();
+                observed.events.push(match payload.error.as_option() {
+                    Some(message) => BridgeEvent::HistoryFailed {
+                        request_id,
+                        message: message.clone(),
+                    },
+                    None => BridgeEvent::HistoryRefreshed {
+                        request_id,
+                        diverged: false,
+                    },
+                });
+            }
             SessionOutboundMessage::OtherStatus { payload }
                 if payload.status == "agent_refreshed" =>
             {
@@ -917,8 +953,11 @@ impl SidebarRequests {
                     return None;
                 }
                 self.pending.remove(id);
+                let status = AgentRefreshedStatusPayload::from_status_value(&payload.to_value());
+                let diverged = status.is_some_and(|status| status.history_diverged == Some(true));
                 observed.events.push(BridgeEvent::HistoryRefreshed {
                     request_id: id.to_owned(),
+                    diverged,
                 });
             }
             SessionOutboundMessage::OtherStatus { payload } => {
@@ -930,7 +969,7 @@ impl SidebarRequests {
                         });
                     }
                     if self.apply_pushed_usage(report) {
-                        observed.events.push(self.usage_event());
+                        observed.events.push(self.usage_event(false));
                     }
                 }
             }
@@ -1161,10 +1200,12 @@ impl SidebarRequests {
                 error: Some(message),
             },
             Pending::CreateWorkspace => BridgeEvent::WorkspaceCreateFailed { message },
-            Pending::History | Pending::Refresh(_) => BridgeEvent::HistoryFailed {
-                request_id: request_id.to_owned(),
-                message,
-            },
+            Pending::History | Pending::Refresh(_) | Pending::Unarchive(_) => {
+                BridgeEvent::HistoryFailed {
+                    request_id: request_id.to_owned(),
+                    message,
+                }
+            }
             Pending::Usage => {
                 self.usage_listed.remove(request_id);
                 BridgeEvent::UsageFailed { message }
@@ -1193,7 +1234,7 @@ impl SidebarRequests {
     /// A completed list drops reports the host no longer has (logout or account change).
     fn settle_usage(&mut self, listed: BTreeSet<String>) -> BridgeEvent {
         self.usage.retain(|report| listed.contains(&report.id));
-        self.usage_event()
+        self.usage_event(true)
     }
 
     /// Upstream `upsertReport`: a streamed report replaces its shown copy unless that copy
@@ -1235,7 +1276,7 @@ impl SidebarRequests {
         true
     }
 
-    fn usage_event(&self) -> BridgeEvent {
+    fn usage_event(&self, complete: bool) -> BridgeEvent {
         let lang = self.lang.get();
         BridgeEvent::UsageReports {
             reports: self
@@ -1243,6 +1284,7 @@ impl SidebarRequests {
                 .iter()
                 .map(|entry| usage_report_view(entry, lang))
                 .collect(),
+            complete,
         }
     }
 }
@@ -2402,6 +2444,35 @@ mod tests {
     }
 
     #[test]
+    fn unarchiving_reloads_only_on_hosts_without_the_request() {
+        let mut sidebar = SidebarRequests::default();
+        for (supported, kind) in [
+            (true, "agent.unarchive.request"),
+            (false, "refresh_agent_request"),
+        ] {
+            let request = sidebar.unarchive_request("r".into(), "a".into(), supported);
+            let expected = json!({"type":kind,"agentId":"a","requestId":"r"});
+            assert_eq!(serde_json::to_value(request).unwrap(), expected);
+        }
+        let reply = |error: serde_json::Value| {
+            session(
+                json!({"type":"agent.unarchive.response","payload":{"agentId":"a","requestId":"r","error":error}}),
+            )
+        };
+        sidebar.unarchive_request("r".into(), "a".into(), true);
+        assert!(matches!(
+            sidebar.observe(&reply(json!(null))).unwrap().events.as_slice(),
+            [BridgeEvent::HistoryRefreshed { request_id, diverged: false }] if request_id == "r"
+        ));
+        assert!(sidebar.observe(&reply(json!(null))).is_none());
+        sidebar.unarchive_request("r".into(), "a".into(), true);
+        assert!(matches!(
+            sidebar.observe(&reply(json!("Unknown agent 'a'"))).unwrap().events.as_slice(),
+            [BridgeEvent::HistoryFailed { message, .. }] if message == "Unknown agent 'a'"
+        ));
+    }
+
+    #[test]
     fn history_refresh_matches_status_and_rpc_errors() {
         let mut sidebar = SidebarRequests::default();
         let request = sidebar.refresh_request("r".into(), "a".into());
@@ -2410,10 +2481,10 @@ mod tests {
             json!({"type":"refresh_agent_request","agentId":"a","requestId":"r"})
         );
         let reply = session(
-            json!({"type":"status","payload":{"status":"agent_refreshed","agentId":"a","requestId":"r"}}),
+            json!({"type":"status","payload":{"status":"agent_refreshed","agentId":"a","requestId":"r","historyDiverged":true}}),
         );
         assert!(
-            matches!(sidebar.observe(&reply).unwrap().events.as_slice(),[BridgeEvent::HistoryRefreshed{request_id}] if request_id=="r")
+            matches!(sidebar.observe(&reply).unwrap().events.as_slice(),[BridgeEvent::HistoryRefreshed{request_id, diverged: true}] if request_id=="r")
         );
         assert!(sidebar.observe(&reply).is_none());
         sidebar.refresh_request("f".into(), "a".into());
@@ -2621,7 +2692,7 @@ mod tests {
                 .unwrap(),
             };
             let observed = sidebar.observe(&response).unwrap();
-            let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+            let [BridgeEvent::UsageReports { reports, .. }] = observed.events.as_slice() else {
                 panic!("expected usage reports");
             };
             assert_eq!(reports.len(), providers.len());
@@ -2745,7 +2816,7 @@ mod tests {
         let observed = sidebar
             .observe(&fixture_for("usage_list_reports_update.json", &id))
             .expect("usage update");
-        let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+        let [BridgeEvent::UsageReports { reports, .. }] = observed.events.as_slice() else {
             panic!("expected usage reports");
         };
         assert_eq!(reports.len(), 1);
@@ -2762,7 +2833,7 @@ mod tests {
                 &id,
             ))
             .expect("second report");
-        let [BridgeEvent::UsageReports { reports }] = observed.events.as_slice() else {
+        let [BridgeEvent::UsageReports { reports, .. }] = observed.events.as_slice() else {
             panic!("expected usage reports");
         };
         assert_eq!(reports.len(), 2);
@@ -2778,7 +2849,7 @@ mod tests {
             .expect("usage response");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.len() == 2
+            [BridgeEvent::UsageReports { reports, .. }] if reports.len() == 2
         ));
         assert!(!sidebar.usage_pending());
 
@@ -2788,7 +2859,7 @@ mod tests {
             .expect("usage push");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.len() == 2
+            [BridgeEvent::UsageReports { reports, .. }] if reports.len() == 2
         ));
 
         let request = sidebar.usage_request(false);
@@ -2809,7 +2880,7 @@ mod tests {
             .expect("usage response");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.len() == 1
+            [BridgeEvent::UsageReports { reports, .. }] if reports.len() == 1
         ));
         let request = sidebar.usage_request(false);
         let observed = sidebar
@@ -2820,7 +2891,7 @@ mod tests {
             .expect("empty usage response");
         assert!(matches!(
             observed.events.as_slice(),
-            [BridgeEvent::UsageReports { reports }] if reports.is_empty()
+            [BridgeEvent::UsageReports { reports, .. }] if reports.is_empty()
         ));
 
         // A push for a report the last list no longer had (a logout) does not bring it back.

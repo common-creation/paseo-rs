@@ -15,6 +15,7 @@ mod daemon_config;
 mod daemon_lifecycle;
 mod daemon_pair;
 mod daemon_password;
+pub(crate) mod desktop;
 pub mod hooks;
 pub mod host;
 pub mod hub;

@@ -1,4 +1,6 @@
-use super::{ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope};
+use super::{
+    ToolCaller, ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope,
+};
 use crate::services::plugin::{
     AgentLaunch, AgentOpenRequest, AgentOpening, AgentToolDescriptor, AgentToolResult,
     PluginAgentTools, PluginHookAgent, PluginService, SessionCapabilities,
@@ -466,6 +468,7 @@ fn merge(attachments: &[PluginAgentTools]) -> (Vec<Arc<PluginTool>>, Vec<String>
                         title: tool.title,
                         description: tool.description,
                         input_schema: tool.input_schema,
+                        output_schema: Value::Null,
                         group: ToolGroup::Plugin,
                         agent_only: true,
                     },
@@ -483,12 +486,10 @@ pub(super) async fn catalog(
     scope: &ToolScope,
 ) -> Result<(Vec<ToolDefinition>, Vec<Arc<PluginTool>>), String> {
     let mut plugins = match scope {
-        ToolScope::Agent(caller) => {
+        // A new agent can list its tools before its record is saved.
+        ToolScope::Agent(ToolCaller { agent_id: id, .. }) | ToolScope::UnknownAgent(id) => {
             ctx.plugin_tools.ready().await?;
-            ctx.plugin_tools
-                .refresh(ctx, &caller.agent_id)
-                .await
-                .unwrap_or_default()
+            ctx.plugin_tools.refresh(ctx, id).await.unwrap_or_default()
         }
         _ => Vec::new(),
     };

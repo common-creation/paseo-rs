@@ -28,7 +28,7 @@ fn seed(home: &Path, cwd: &Path) {
         json!({
             "daemon":{"listen":"0"},
             // The other providers would list what the host really has.
-            "agents":{"providers":{"codex":{"enabled":false},"copilot":{"enabled":false},"opencode":{"enabled":false},"pi":{"enabled":false},"antigravity":{"enabled":false},"muse":{"enabled":false},"claude":{"command":[fake],"env":{
+            "agents":{"providers":{"codex":{"enabled":false},"copilot":{"enabled":false},"opencode":{"enabled":false},"pi":{"enabled":false},"antigravity":{"enabled":false},"mistral-vibe":{"enabled":false},"muse":{"enabled":false},"claude":{"command":[fake],"env":{
                 "CLAUDE_CONFIG_DIR":root,
                 "PASEO_FAKE_CLAUDE_SCRIPT":"rewind",
                 "PASEO_FAKE_CLAUDE_RECORD_DIR":home.join("record")

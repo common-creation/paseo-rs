@@ -7,13 +7,15 @@
 //! list the tool in HOST_TOOLS when hosts.rs can run it on another host.
 //! Trust scope for session identity. Use ctx.agent()?, ctx.workspace()?,
 //! ctx.schedule()?, ctx.config(), ctx.browser() and ctx.server_id().
-//! Return Ok(ToolOutput::structured(json!(...))) or Err(message) for a tool error.
+//! Return Ok(ToolOutput::structured(json!(...))) or Err(message) for a tool error, and describe
+//! the result in output.rs.
 mod agent_messaging;
 mod agents;
 mod browser;
 mod change_requests;
 mod hosts;
 pub(crate) mod mcp;
+mod output;
 pub(super) mod plugin_tools;
 mod providers;
 mod schedules;
@@ -23,7 +25,7 @@ mod workspaces;
 use super::{
     AgentService, WorkspaceService, browser::BrowserToolsBroker,
     connected_hosts::ConnectedHostsService, daemon_config::DaemonConfigStore,
-    schedule::service::ScheduleService,
+    schedule::service::ScheduleService, usage::plugin_sources::WeakPluginUsageService,
 };
 use paseo_protocol::DaemonPermission;
 use serde_json::{Value, json};
@@ -50,6 +52,8 @@ pub(crate) struct ToolDefinition<T = &'static str> {
     #[serde(skip)]
     pub agent_only: bool,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub output_schema: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -99,8 +103,9 @@ impl ToolScope {
     fn resolve_cwd(&self, input: Option<&str>) -> Result<String, String> {
         let path = input.map(str::trim).filter(|s| !s.is_empty());
         let Some(caller) = self.resolved_caller()? else {
-            return Ok(paseo_core::workspace_provisioning::expand_tilde(
-                path.ok_or("cwd is required")?,
+            let path = path.ok_or("cwd is required")?;
+            return Ok(paseo_core::paths::resolve_path_string(
+                &paseo_core::workspace_provisioning::expand_tilde(path),
             ));
         };
         Ok(path
@@ -134,6 +139,7 @@ pub(crate) struct ToolContext {
     pub(super) workspace: WorkspaceTools,
     pub(super) schedule: Weak<ScheduleService>,
     pub(super) config: DaemonConfigStore,
+    pub(super) usage: WeakPluginUsageService,
     pub(super) browser: BrowserToolsBroker,
     pub(super) hosts: Arc<ConnectedHostsService>,
     pub(super) info: Arc<paseo_protocol::ServerInfoStatusPayload>,
@@ -367,6 +373,13 @@ mod tests {
                 "{}",
                 tool.name
             );
+        }
+    }
+
+    #[test]
+    fn every_tool_describes_its_result() {
+        for tool in definitions(true).into_iter().chain(definitions(false)) {
+            assert_eq!(tool.output_schema["type"], "object", "{}", tool.name);
         }
     }
 

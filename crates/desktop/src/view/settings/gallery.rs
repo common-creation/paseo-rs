@@ -1126,6 +1126,7 @@ mod tests {
                 !matches!(
                     command,
                     BridgeCommand::Heartbeat(_)
+                        | BridgeCommand::ListCommands(_)
                         | BridgeCommand::Terminal(_)
                         | BridgeCommand::WatchMcpServers(_)
                         | BridgeCommand::RunHostPlugins(_)

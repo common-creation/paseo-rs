@@ -253,7 +253,76 @@ fn read_agent_receipt(
     Ok(Some(record))
 }
 
+/// Upstream `hasInitialCreationPrompt`.
+fn has_initial_prompt(request: &AgentCreateRequest) -> bool {
+    let fields = &request.fields;
+    fields
+        .initial_prompt
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+        || fields.images.as_ref().is_some_and(|list| !list.is_empty())
+        || request
+            .attachments
+            .as_ref()
+            .is_some_and(|list| !list.is_empty())
+}
+
 impl WorkspaceAgentReceipt {
+    /// Upstream `adoptSavedAgent`: an agent saved before its creation finished is the creation's
+    /// outcome when no prompt was requested. Nothing else was attempted, so the retry returns
+    /// that agent instead of a failure. The caller holds the receipt lock.
+    async fn adopt_saved_agent(
+        &self,
+        agents: &AgentService,
+        request: &AgentCreateRequest,
+    ) -> Result<(), String> {
+        if has_initial_prompt(request) {
+            return Ok(());
+        }
+        let fingerprint = digest_json(&creation_intent(request).map_err(|e| e.message)?);
+        let receipt = self.clone();
+        let saved = caller::spawn_blocking(move || {
+            let store = &receipt.inner.creations;
+            let Some(record) = store.read(&receipt.identity)? else {
+                return Ok(None);
+            };
+            let snapshot = &record.snapshot;
+            let stopped_at_agent = record.in_flight.as_deref() == Some("agent")
+                || (snapshot.outcome_unknown == Some(true)
+                    && snapshot.failed_stage == Some(CreationFailedStage::Agent));
+            match snapshot.agent_id.as_option() {
+                Some(id) if stopped_at_agent && record.fingerprint == fingerprint => {
+                    receipt.inner.agents.get(id)
+                }
+                _ => Ok(None),
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error: io::Error| error.to_string())?;
+        let Some(saved) = saved else {
+            return Ok(());
+        };
+        let agent = agents.tool_snapshot(&saved).await;
+        self.clone()
+            .update(move |receipt, record| {
+                record.in_flight = None;
+                publish(
+                    &receipt.inner.creations,
+                    &receipt.identity,
+                    record,
+                    SnapshotUpdate {
+                        phase: Some(CreationPhase::Completed),
+                        agent: Some(agent),
+                        clear_error: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .map(|_| ())
+    }
+
     fn admit_agent(
         &self,
         request: &AgentCreateRequest,
@@ -403,6 +472,9 @@ impl WorkspaceUpdatePublisher {
             inner: self.inner.clone(),
             identity: identity.clone(),
         };
+        if !active {
+            receipt.adopt_saved_agent(&agents, &request).await?;
+        }
         let (receipt, mut request, snapshot) = caller::spawn_blocking(move || {
             let snapshot = receipt.admit_agent(&request, active, live)?;
             Ok::<_, String>((receipt, request, snapshot))

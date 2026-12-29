@@ -52,6 +52,34 @@ pub fn start_session() -> io::Result<()> {
     Ok(())
 }
 
+/// Sends what this process and the ones it starts write to standard error to `file`.
+pub fn redirect_stderr(file: std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        Ok(rustix::stdio::dup2_stderr(file)?)
+    }
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        const STD_ERROR_HANDLE: u32 = -12_i32 as u32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: the call takes over a valid handle, which nothing closes afterwards.
+        if unsafe { SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// How wide the terminal on standard output is, when that is one.
 pub fn terminal_columns() -> Option<u16> {
     #[cfg(unix)]

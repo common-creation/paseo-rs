@@ -1,6 +1,6 @@
 //! Daemon-owned queue. Collection versions and delivery sequence numbers are independent.
 use super::*;
-use crate::state::queue_key;
+use crate::state::{TimelineEntry, queue_key};
 use paseo_protocol::{
     ActiveTurnBehavior, AgentQueueSnapshot, AgentQueueUpdatePayload, QueuedItem, SyncCursor,
 };
@@ -93,6 +93,91 @@ impl Queue {
         self.hidden.remove(id);
         self.refresh();
     }
+}
+
+/// Puts the prompt an agent went back to into its composer, unless something was typed there.
+/// An image that could not be read stays away. Returns whether the composer took the prompt.
+pub(crate) fn put_back_rewound(
+    state: &mut State,
+    server_id: Option<&str>,
+    key: &ComposerDraftKey,
+    text: String,
+    mut attachments: Vec<ComposerAttachment>,
+) -> bool {
+    let count = attachments.len();
+    attachments.retain(|attachment| {
+        let path = attachment.restored_image_path();
+        let image = path.and_then(|path| {
+            let key = message_image_key(server_id, path);
+            state.compose.message_thumbnails.get(&key)
+        });
+        !image.is_some_and(Thumbnail::failed)
+    });
+    if attachments.len() < count {
+        let message = tr(state.settings.lang(), "一部の画像を復元できませんでした。");
+        crate::sidebar_archive::toast(state, message);
+    }
+    let empty = state.composer_is_empty(key);
+    if empty {
+        put_back(state, key, text, attachments, false);
+    }
+    empty
+}
+
+/// What a host has of a message's attachments, for a composer to send again.
+fn restored(
+    state: &mut State,
+    server_id: Option<&str>,
+    attachments: Vec<AgentAttachment>,
+) -> Vec<ComposerAttachment> {
+    let now = Instant::now();
+    let mut list = Vec::new();
+    for value in attachments {
+        let id = state.compose.next_attachment_id();
+        let attachment = ComposerAttachment::from_wire(id, value, None);
+        if let Some(path) = attachment.restored_image_path()
+            && !path.is_empty()
+            && message_thumbnail_needs_fetch(
+                &state.compose.message_thumbnails,
+                &message_image_key(server_id, path),
+                now,
+            )
+        {
+            request_message_image(state, server_id, path.to_owned());
+        }
+        list.push(attachment);
+    }
+    list
+}
+
+/// The attachments of the prompt `row`: its images, then what this app sent with it.
+pub(crate) fn sent_with(
+    state: &mut State,
+    server_id: Option<&str>,
+    row: &TimelineEntry,
+) -> Vec<ComposerAttachment> {
+    let images = row
+        .images
+        .iter()
+        .map(|image| AgentAttachment::UploadedFile {
+            id: image.id.clone(),
+            file_name: image.file_name.clone(),
+            mime_type: match image.mime_type.as_str() {
+                "" => mime_for_path(Path::new(&image.file_name)).to_owned(),
+                mime_type => mime_type.to_owned(),
+            },
+            size: image.size,
+            path: image.path.clone(),
+            role: Some(paseo_protocol::UploadedFileRole::Image),
+        });
+    let mut list = restored(state, server_id, images.collect());
+    let recorded = &state.compose.recorded_attachments;
+    let recorded = row.sent_id().and_then(|id| recorded.get(id)).cloned();
+    for mut attachment in recorded.into_iter().flatten() {
+        attachment.id = state.compose.next_attachment_id();
+        list.push(attachment);
+    }
+    list
 }
 
 impl State {
@@ -398,27 +483,11 @@ impl State {
         let server_id = server_id
             .map(str::to_owned)
             .or_else(|| crate::state::displayed_host(self).map(str::to_owned));
-        let now = Instant::now();
-        let attachments = item
-            .attachments
-            .unwrap_or_default()
-            .into_iter()
-            .map(|value| {
-                let attachment =
-                    ComposerAttachment::from_wire(self.compose.next_attachment_id(), value, None);
-                if let Some(path) = attachment.restored_image_path()
-                    && !path.is_empty()
-                    && message_thumbnail_needs_fetch(
-                        &self.compose.message_thumbnails,
-                        &message_image_key(server_id.as_deref(), path),
-                        now,
-                    )
-                {
-                    request_message_image(self, server_id.as_deref(), path.to_owned());
-                }
-                attachment
-            })
-            .collect();
+        let attachments = restored(
+            self,
+            server_id.as_deref(),
+            item.attachments.unwrap_or_default(),
+        );
         put_back(self, &key, item.text, attachments, true);
         if let Some(switch) = item.provider_switch {
             provider_switch::restage(self, &key, switch);

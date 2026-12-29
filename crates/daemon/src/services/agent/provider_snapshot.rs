@@ -750,6 +750,17 @@ impl AgentService {
         });
     }
 
+    /// What a provider lists once it was asked again.
+    pub(crate) async fn checked_provider(&self, provider: &str) -> Option<ProviderSnapshotEntry> {
+        let host = || CatalogTarget::resolve(None);
+        let filter = Some(vec![provider.to_owned()]);
+        let refresh = self.refresh(Some(host()), filter, Refresh::Manual, REFRESH_INTERVAL);
+        Box::pin(refresh).await;
+        let snapshot = Box::pin(self.snapshot(host())).await;
+        let mut entries = snapshot.records.into_iter().map(|record| record.entry);
+        entries.find(|entry| entry.provider == provider)
+    }
+
     pub(super) async fn refresh_providers_snapshot(
         &self,
         ctx: &SessionContext,
@@ -931,6 +942,7 @@ mod tests {
             "pi",
             "omp",
             "antigravity",
+            "mistral-vibe",
             "muse",
         ] {
             assert!(
@@ -946,6 +958,25 @@ mod tests {
             .find(|r| r.entry.provider == "omp")
             .unwrap();
         assert_eq!(omp.entry.enabled, Some(false));
+
+        // Vibe tells why it cannot run, whatever models the user added.
+        let vibe = home.path().join("vibe-acp");
+        std::fs::write(&vibe, "#!/bin/sh\necho 'vibe-acp 3.2.4'\n").unwrap();
+        std::fs::set_permissions(&vibe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_vibe = serde_json::json!({"agents": {"providers": {"mistral-vibe": {
+            "command": [vibe],
+            "models": [{"id": "own", "label": "Own"}],
+        }}}});
+        std::fs::write(home.path().join("config.json"), old_vibe.to_string()).unwrap();
+        service
+            .refresh(Some(target()), None, Refresh::Manual, REFRESH_INTERVAL)
+            .await;
+        let records = service.snapshot(target()).await.records;
+        let found = records.iter().find(|r| r.entry.provider == "mistral-vibe");
+        let entry = &found.unwrap().entry;
+        assert_eq!(entry.status, ProviderStatus::Error);
+        let error = entry.error.as_deref().unwrap();
+        assert!(error.contains("older than 3.2.5"), "{error}");
 
         let add_cfg = serde_json::json!({
             "agents": {

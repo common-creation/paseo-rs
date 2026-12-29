@@ -1,5 +1,6 @@
 //! The on-disk watch group and its snapshot-to-digest transition.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    ChangeRequestSnapshotData, ChangeRequestStatus, CheckState, RequestState, ResolvedChangeRequest,
+    Activity, ChangeRequestSnapshotData, ChangeRequestStatus, CheckState, KnownActivity,
+    RequestState, ResolvedChangeRequest,
 };
 use crate::router::iso8601_utc_now;
 
@@ -20,6 +22,8 @@ pub(super) struct Group {
     pub url: String,
     pub snapshot: ChangeRequestStatus,
     pub seen_activity: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub activity_updated_at: BTreeMap<String, String>,
     pub watchers: Vec<Watcher>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_digest: Option<Digest>,
@@ -50,12 +54,22 @@ pub(super) struct Recipient {
     pub events: Vec<String>,
 }
 
+fn has_pending_checks(status: &ChangeRequestStatus) -> bool {
+    status.checks_state == CheckState::Pending
+        || status.checks.iter().any(|c| c.state == CheckState::Pending)
+}
+
 impl Group {
     pub fn baseline(cr: &ResolvedChangeRequest, data: ChangeRequestSnapshotData) -> Self {
         Self {
             forge: cr.forge.clone(),
             url: cr.url.clone(),
             snapshot: data.snapshot,
+            activity_updated_at: data
+                .activity
+                .iter()
+                .filter_map(|a| Some((a.id.clone(), a.updated_at.clone()?)))
+                .collect(),
             seen_activity: data.activity.into_iter().map(|a| a.id).collect(),
             watchers: Vec::new(),
             pending_digest: None,
@@ -67,6 +81,13 @@ impl Group {
         ResolvedChangeRequest {
             forge: self.forge.clone(),
             url: self.url.clone(),
+        }
+    }
+
+    pub fn known_activity(&self) -> KnownActivity {
+        KnownActivity {
+            ids: Arc::new(self.seen_activity.iter().cloned().collect()),
+            revisions: self.activity_updated_at.clone(),
         }
     }
 
@@ -145,6 +166,45 @@ impl Group {
         dirty
     }
 
+    /// Report each new post, and each edit of a known one, once.
+    fn describe_activity(&mut self, activities: Vec<Activity>, events: &mut Vec<String>) {
+        let mut seen: HashSet<_> = self.seen_activity.iter().cloned().collect();
+        let mut reconciled = false;
+        for activity in activities {
+            let known = !seen.insert(activity.id.clone());
+            let previous = self.activity_updated_at.get(&activity.id);
+            let revised = activity
+                .updated_at
+                .as_ref()
+                .is_some_and(|at| previous.is_none_or(|previous| at > previous));
+            if known && !revised {
+                continue;
+            }
+            if known && previous.is_none() {
+                // A baseline without edit times cannot tell which edits it already covers.
+                // Reconcile once instead of replaying every earlier post.
+                reconciled = true;
+            } else {
+                events.push(activity.message.unwrap_or_else(|| {
+                    let change = if known { "Updated" } else { "New" };
+                    format!("{change} {}: {}", activity.kind.label(), activity.url)
+                }));
+            }
+            if !known {
+                self.seen_activity.push(activity.id.clone());
+            }
+            if let Some(at) = activity.updated_at {
+                self.activity_updated_at.insert(activity.id, at);
+            }
+        }
+        if reconciled {
+            events.push(format!(
+                "Existing review activity reconciled after watcher upgrade; recheck current status: {}",
+                self.url
+            ));
+        }
+    }
+
     /// Return whether the persisted baseline or digest changed.
     pub fn update(&mut self, data: ChangeRequestSnapshotData, window: Duration) -> bool {
         let previous = &self.snapshot;
@@ -173,25 +233,25 @@ impl Group {
             && (new_head || previous.checks_state != CheckState::Passed)
         {
             events.push(format!("Checks passed on {}.", next.head_sha));
+        } else if events.is_empty()
+            && !new_head
+            && next.checks_state == CheckState::Failed
+            && has_pending_checks(previous)
+            && !has_pending_checks(&next)
+        {
+            events.push(format!(
+                "Checks settled with failures on {}.",
+                next.head_sha
+            ));
         }
-        let mut seen: HashSet<_> = self.seen_activity.iter().cloned().collect();
-        for activity in data.activity {
-            if seen.insert(activity.id.clone()) {
-                self.seen_activity.push(activity.id);
-                events.push(
-                    activity.message.unwrap_or_else(|| {
-                        format!("New {}: {}", activity.kind.label(), activity.url)
-                    }),
-                );
-            }
-        }
+        self.describe_activity(data.activity, &mut events);
         match next.state {
             RequestState::Open => {}
             RequestState::Closed => events.push("Change request closed.".into()),
             RequestState::Merged => events.push("Change request merged.".into()),
         }
         self.stale = false;
-        let changed = *previous != next;
+        let changed = self.snapshot != next;
         self.snapshot = next;
         if events.is_empty() {
             return changed;

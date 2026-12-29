@@ -65,6 +65,8 @@ use uuid::Uuid;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_SOURCE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a closing connection waits for the daemon's close frame before it ends anyway.
+const PEER_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// Upstream `CLIENT_CAPS.ownedSubscriptions` hello capability.
 const OWNED_SUBSCRIPTIONS_CAPABILITY: &str = "owned_subscriptions";
 /// Upstream server_info feature for host-owned subscriptions.
@@ -1041,6 +1043,8 @@ pub struct DaemonClient {
     warning_sink: Option<WarningSink>,
     writer: Option<DaemonWriter>,
     reader: Option<DaemonReader>,
+    /// Whether closing waits for the daemon to answer, as an SSH tunnel needs.
+    drain_on_close: bool,
     plugin_subscriptions: BTreeMap<String, SharedPluginQueue>,
     plugin_sequence: u64,
     pending_events: VecDeque<SessionOutboundMessage>,
@@ -1322,6 +1326,10 @@ impl DaemonClient {
                                 warning_sink: identity.warning_sink.clone(),
                                 writer: Some(writer),
                                 reader: Some(reader),
+                                drain_on_close: matches!(
+                                    endpoint.transport,
+                                    crate::DaemonTransport::Ssh { .. }
+                                ),
                                 server_info: *payload,
                                 request_timeout,
                                 pending_events: VecDeque::new(),
@@ -1613,6 +1621,14 @@ impl DaemonClient {
         server_feature(&self.server_info, WORKSPACE_ARCHIVE_WARNINGS_FEATURE)
     }
 
+    /// Whether the host lists its archived workspaces.
+    pub fn supports_workspace_archive_list(&self) -> bool {
+        server_feature(
+            &self.server_info,
+            paseo_protocol::WORKSPACE_ARCHIVE_LIST_FEATURE,
+        )
+    }
+
     pub fn supports_workspace_archive_undo(&self) -> bool {
         server_feature(&self.server_info, WORKSPACE_ARCHIVE_UNDO_FEATURE)
     }
@@ -1747,6 +1763,11 @@ impl DaemonClient {
 
     pub fn supports_rewind(&self) -> bool {
         server_feature(&self.server_info, paseo_protocol::REWIND_FEATURE)
+    }
+
+    /// Whether an archived agent can come back without a reload.
+    pub fn supports_unarchive_agent(&self) -> bool {
+        server_feature(&self.server_info, paseo_protocol::UNARCHIVE_AGENT_FEATURE)
     }
 
     pub fn supports_timeline_rewind_operations(&self) -> bool {
@@ -1891,10 +1912,15 @@ impl DaemonClient {
     }
 
     /// Search the checkout's forge on hosts advertising `forgeSearch`.
+    /// Searches the issues and change requests of a checkout. A host without the `forgeSearch`
+    /// feature searches GitHub (upstream `buildForgeSearchQueryOptions`).
     pub async fn forge_search(
         &mut self,
         request: paseo_protocol::ForgeSearchRequest,
     ) -> Result<paseo_protocol::ForgeSearchResponse, ClientError> {
+        if !self.supports_forge_search() {
+            return self.github_search(request).await;
+        }
         let id = request.request_id.clone();
         let message = SessionInboundMessage::ForgeSearch(Box::new(request));
         let SessionOutboundMessage::ForgeSearchResponse { payload } =
@@ -1905,6 +1931,51 @@ impl DaemonClient {
             ));
         };
         Ok(*payload)
+    }
+
+    async fn github_search(
+        &mut self,
+        mut request: paseo_protocol::ForgeSearchRequest,
+    ) -> Result<paseo_protocol::ForgeSearchResponse, ClientError> {
+        use paseo_protocol::ForgeSearchKind as Kind;
+        for kind in request.kinds.iter_mut().flatten() {
+            *kind = match kind {
+                Kind::ChangeRequest | Kind::GithubPr | Kind::Pr => Kind::GithubPr,
+                Kind::Issue | Kind::GithubIssue => Kind::GithubIssue,
+            };
+        }
+        let id = request.request_id.clone();
+        let message = SessionInboundMessage::GithubSearch(Box::new(request));
+        let SessionOutboundMessage::GithubSearchResponse { payload } =
+            self.request(message, &id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected github_search_response from daemon",
+            ));
+        };
+        let enabled = payload.features_enabled.or(payload.github_features_enabled);
+        let items = payload.items.into_iter().filter_map(|mut item| {
+            let change_request = item["kind"] == "pr";
+            item["kind"] = if change_request {
+                "change_request"
+            } else {
+                "issue"
+            }
+            .into();
+            serde_json::from_value(item).ok()
+        });
+        Ok(paseo_protocol::ForgeSearchResponse {
+            items: items.collect(),
+            auth_state: payload.auth_state.or_else(|| {
+                let state = match enabled {
+                    Some(false) => "unauthenticated",
+                    _ => "authenticated",
+                };
+                Some(state.into())
+            }),
+            error: payload.error,
+            request_id: payload.request_id,
+        })
     }
 
     pub async fn get_daemon_config(
@@ -2656,15 +2727,26 @@ impl DaemonClient {
         if self.shared.is_some() {
             return ClientError::protocol(reason);
         }
-        self.reader.take();
+        let draining = self.take_draining_reader();
         if let Some(mut writer) = self.writer.take() {
             let close = CloseFrame {
                 code: 4003.into(),
                 reason: reason.into(),
             };
             let _ = timeout(CLOSE_TIMEOUT, writer.send(Message::Close(Some(close)))).await;
+            if let Some(reader) = draining {
+                drop(tokio::spawn(async move {
+                    transport::wait_for_peer_close(reader).await;
+                    drop(writer);
+                }));
+            }
         }
         ClientError::protocol(reason)
+    }
+
+    /// Lets go of the reader, unless closing still has to read the daemon's answer.
+    fn take_draining_reader(&mut self) -> Option<DaemonReader> {
+        self.reader.take().filter(|_| self.drain_on_close)
     }
 
     async fn write_logical(&mut self, message: LogicalMessage) -> Result<(), ClientError> {
@@ -3345,8 +3427,9 @@ impl DaemonClient {
         if self.shared.is_some() {
             return;
         }
+        let draining = self.take_draining_reader();
         if let Some(writer) = self.writer.take() {
-            transport::close(writer, self.route.take()).await;
+            transport::close(writer, self.route.take(), draining).await;
         }
     }
 
@@ -3355,11 +3438,11 @@ impl DaemonClient {
             shared.disconnect();
             return;
         }
-        self.reader.take();
+        let draining = self.take_draining_reader();
         if let Some(writer) = self.writer.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            drop(runtime.spawn(transport::close(writer, self.route.take())));
+            drop(runtime.spawn(transport::close(writer, self.route.take(), draining)));
         }
     }
 }
@@ -3763,6 +3846,9 @@ fn resolve_proof(
     identity: &ClientIdentity,
     home: &Path,
 ) -> Result<Proof, ClientError> {
+    if crate::target::is_owner_endpoint(endpoint, home) {
+        return Ok(Proof::default());
+    }
     let invite = match &identity.entered {
         Some(Entered::Invite(invite)) => Some(invite.clone()),
         Some(Entered::Password(_)) => None,
@@ -3803,6 +3889,10 @@ pub(crate) fn resolve_auth(
     identity: &ClientIdentity,
     home: &Path,
 ) -> Option<HelloAuth> {
+    // The daemon knows its owner by where they connect.
+    if crate::target::is_owner_endpoint(endpoint, home) {
+        return None;
+    }
     match &identity.entered {
         Some(Entered::Password(password)) => {
             return Some(HelloAuth::Password {
@@ -3822,8 +3912,12 @@ pub(crate) fn resolve_auth(
             password: password.clone(),
         });
     }
-    let listen = crate::read_running_lock(home).ok()?.listen?;
-    if !crate::endpoint_matches_published_listen(endpoint, &listen) {
+    // Only a daemon before the owner endpoint takes the token of this machine.
+    let lock = crate::read_running_lock(home).ok()?;
+    let listen = lock.listen.filter(|_| lock.owner_endpoint.is_none())?;
+    if !endpoint.stays_on_this_machine()
+        || !crate::endpoint_matches_published_listen(endpoint, &listen)
+    {
         return None;
     }
     paseo_core::auth::read_local_credential(home).map(|token| HelloAuth::LocalCredential { token })
@@ -4414,6 +4508,85 @@ mod tests {
         client.close().await;
         server.await.expect("fake daemon task");
         result
+    }
+
+    /// An SSH process that holds what the client sent for a moment, and loses it when killed.
+    #[cfg(unix)]
+    fn slow_ssh(home: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = home.join("ssh");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env perl
+use IO::Select; use IO::Socket::INET;
+my ($to) = grep { /^127\.0\.0\.1:\d+$/ } @ARGV;
+my $daemon = IO::Socket::INET->new($to) or die;
+my $open = IO::Select->new(\*STDIN, $daemon);
+while (1) {
+    for my $from ($open->can_read) {
+        my $read = sysread($from, my $bytes, 65536);
+        if ($from == $daemon) { exit unless $read; syswrite(STDOUT, $bytes); next; }
+        if (!$read) { $open->remove($from); next; }
+        select(undef, undef, undef, 0.3);
+        syswrite($daemon, $bytes);
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_over_ssh_waits_until_the_daemon_read_everything() {
+        for ending in ["close", "drop", "shared"] {
+            let home = tempfile::tempdir().expect("client home");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                socket.next().await.unwrap().unwrap();
+                let info = Message::text(SERVER_INFO_FRAME.trim());
+                socket.send(info).await.unwrap();
+                let mut received = Vec::new();
+                while let Some(Ok(message)) = socket.next().await {
+                    received.push(message);
+                }
+                received
+            });
+            let mut identity =
+                ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+            identity.ssh_program = Some(slow_ssh(home.path()));
+            let endpoint = format!("ssh://example.invalid?daemonPort={port}");
+            let mut client = DaemonClient::connect(&endpoint, home.path(), TEST_TIMEOUT, &identity)
+                .await
+                .unwrap();
+            match ending {
+                "shared" => {
+                    let shared = client.into_shared().unwrap();
+                    shared.client().send_ping().await.unwrap();
+                }
+                _ => {
+                    client.send_ping().await.unwrap();
+                    if ending == "close" {
+                        client.close().await;
+                    } else {
+                        drop(client);
+                    }
+                }
+            }
+            let received = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+            assert!(
+                matches!(
+                    received.as_slice(),
+                    [Message::Text(_), .., Message::Close(_)]
+                ),
+                "{ending}: {received:?}"
+            );
+        }
     }
 
     async fn assert_protocol_error(frame: &str, expected: &str) {
@@ -6421,6 +6594,45 @@ mod tests {
             .unwrap();
         assert_eq!(reply.request_id, "search");
         assert_eq!(reply.auth_state.as_deref(), Some("cli_missing"));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forge_search_falls_back_to_github() {
+        let home = tempfile::tempdir().unwrap();
+        const INFO: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"srv_1"}}}"#;
+        let item = |kind: &str| {
+            serde_json::json!({
+                "kind": kind, "number": 7, "title": "T", "url": "https://github.com/o/r/pull/7",
+                "state": "OPEN", "body": null, "labels": [],
+            })
+        };
+        let items = [item("pr"), item("issue"), serde_json::json!({"kind": "pr"})];
+        let (listen, server) = scripted_daemon(INFO, move |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "github_search_request");
+            assert_eq!(request["message"]["kinds"], serde_json::json!(["github-pr"]));
+            vec![session_frame(serde_json::json!({
+                "type": "github_search_response",
+                "payload": {"items": items, "githubFeaturesEnabled": true, "error": null, "requestId": id}
+            }))]
+        }).await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let reply = client
+            .forge_search(paseo_protocol::ForgeSearchRequest {
+                cwd: "/repo".into(),
+                query: "7".into(),
+                kinds: Some(vec![paseo_protocol::ForgeSearchKind::ChangeRequest]),
+                limit: None,
+                request_id: "search".into(),
+            })
+            .await
+            .unwrap();
+        use paseo_protocol::ForgeSearchItemKind::{ChangeRequest, Issue};
+        let kinds: Vec<_> = reply.items.iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [ChangeRequest, Issue]);
+        assert_eq!(reply.auth_state.as_deref(), Some("authenticated"));
         client.close().await;
         server.await.unwrap();
     }

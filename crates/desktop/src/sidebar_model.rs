@@ -10,6 +10,7 @@
 use std::cmp::Ordering;
 
 use crate::i18n::{Lang, tr, trf};
+use crate::locale_time::format_reset_time;
 use crate::preferences::{UsageDisplay, UsagePin, UsagePrefs};
 use crate::state::{AgentSession, AgentStatus, Workspace};
 
@@ -997,6 +998,17 @@ pub fn usage_reset_label(resets_at: &str, now_ms: i64, lang: Lang) -> Option<Str
     Some(trf(lang, "{0}後にリセット", &[&usage_duration(diff, lang)]))
 }
 
+/// [`usage_reset_label`] and the time of the reset, as upstream's usage bars show them.
+pub fn usage_reset_text(resets_at: &str, now_ms: i64, lang: Lang) -> Option<String> {
+    let mut text = usage_reset_label(resets_at, now_ms, lang)?;
+    let at = iso_millis(resets_at).and_then(|at| format_reset_time(at, now_ms, lang));
+    if let Some(at) = at {
+        text.push_str(" · ");
+        text.push_str(&at);
+    }
+    Some(text)
+}
+
 /// Upstream `formatRelativeDuration` ("2日3時間"): the major unit of `diff` milliseconds, plus
 /// the minor one unless it is zero.
 pub(crate) fn usage_duration(diff: i64, lang: Lang) -> String {
@@ -1828,6 +1840,16 @@ mod tests {
         assert_eq!(
             usage_reset_label("2026-12-14T03:00:00Z", now, Lang::En).as_deref(),
             Some("resets in 2d 3h")
+        );
+        let resets_at = "2026-12-14T03:00:00Z";
+        let at = format_reset_time(iso_millis(resets_at).unwrap(), now, Lang::Ja).unwrap();
+        assert_eq!(
+            usage_reset_text(resets_at, now, Lang::Ja),
+            Some(format!("2日3時間後にリセット · {at}"))
+        );
+        assert_eq!(
+            usage_reset_text("2026-12-11T00:00:00Z", now, Lang::Ja).as_deref(),
+            Some("まもなくリセット")
         );
     }
 

@@ -1,6 +1,7 @@
 //! The daemon's model of one terminal screen (upstream's headless xterm): the replies a
 //! terminal owes the program it runs, and the ANSI replay and plain capture of its buffer.
 
+use super::keys::ModifiedEnter;
 use paseo_protocol::TerminalDefaultColors;
 
 /// Upstream `createHeadlessTerminal({ scrollback: 10000 })`.
@@ -140,6 +141,10 @@ pub(super) struct Callbacks {
     /// The latest OSC 0/2 title seen since the last [`Self::take_title`].
     title: Option<String>,
     replies: Vec<u8>,
+    /// The kitty keyboard flags in force, and those that the program pushed aside.
+    kitty_flags: u16,
+    kitty_stack: Vec<u16>,
+    win32_input: bool,
 }
 
 impl Callbacks {
@@ -148,6 +153,42 @@ impl Callbacks {
             palette,
             title: None,
             replies: Vec::new(),
+            kitty_flags: 0,
+            kitty_stack: Vec::new(),
+            win32_input: false,
+        }
+    }
+
+    /// The keyboard modes that a modified Enter depends on (upstream `TerminalInputModeTracker`).
+    pub(super) fn modified_enter(&self) -> ModifiedEnter {
+        if self.win32_input {
+            ModifiedEnter::Win32
+        } else if self.kitty_flags > 0 {
+            ModifiedEnter::Kitty
+        } else {
+            ModifiedEnter::Plain
+        }
+    }
+
+    fn set_kitty_flags(&mut self, prefix: u8, params: &[&[u16]]) {
+        let param = |index: usize| params.get(index).and_then(|param| param.first()).copied();
+        match prefix {
+            b'>' => {
+                self.kitty_stack.push(self.kitty_flags);
+                self.kitty_flags = param(0).unwrap_or(1);
+            }
+            b'=' => {
+                self.kitty_flags = match param(1) {
+                    Some(0) => 0,
+                    _ => param(0).unwrap_or(0),
+                };
+            }
+            b'<' => {
+                for _ in 0..param(0).unwrap_or(1).max(1) {
+                    self.kitty_flags = self.kitty_stack.pop().unwrap_or(0);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -173,6 +214,13 @@ impl vt100::Callbacks for Callbacks {
         params: &[&[u16]],
         c: char,
     ) {
+        match (first, c) {
+            (Some(prefix), 'u') => return self.set_kitty_flags(prefix, params),
+            (Some(b'?'), 'h' | 'l') if params.iter().any(|param| param == &[9001]) => {
+                self.win32_input = c == 'h';
+            }
+            _ => {}
+        }
         let single = match params {
             [] => Some(0),
             [param] if param.len() == 1 => Some(param[0]),
@@ -611,6 +659,24 @@ mod tests {
         );
         target.process(&replay.data);
         target
+    }
+
+    #[test]
+    fn a_modified_enter_follows_the_keyboard_mode() {
+        let mut parser = parser(4, 10);
+        for (output, mode) in [
+            ("", ModifiedEnter::Plain),
+            ("\x1b[>1u", ModifiedEnter::Kitty),
+            ("\x1b[>5u\x1b[<u", ModifiedEnter::Kitty),
+            ("\x1b[<u", ModifiedEnter::Plain),
+            ("\x1b[=1;1u", ModifiedEnter::Kitty),
+            ("\x1b[=0u", ModifiedEnter::Plain),
+            ("\x1b[?9001h", ModifiedEnter::Win32),
+            ("\x1b[?9001l", ModifiedEnter::Plain),
+        ] {
+            parser.process(output.as_bytes());
+            assert_eq!(parser.callbacks().modified_enter(), mode, "{output:?}");
+        }
     }
 
     #[test]

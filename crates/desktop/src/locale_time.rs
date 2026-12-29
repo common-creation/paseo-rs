@@ -47,13 +47,27 @@ pub(crate) fn format_reset_time(millis: i64, now_millis: i64, lang: Lang) -> Opt
         (0, _) => time,
         (..=6, _) => format!("{weekday} {time}"),
         (_, Lang::Ja) => format!("{}月{}日({weekday}) {time}", at.month, at.day),
-        (_, Lang::En) => {
-            const MONTHS: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            let month = MONTHS[(at.month as usize + 11) % 12];
-            format!("{weekday}, {month} {}, {time}", at.day)
-        }
+        (_, Lang::En) => format!("{weekday}, {} {}, {time}", month_name(&at), at.day),
+    })
+}
+
+fn month_name(at: &LocalTime) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    MONTHS[(at.month as usize + 11) % 12]
+}
+
+/// Upstream `formatTimeAgo`: the elapsed time, and the date once a week has passed.
+pub(crate) fn format_time_ago(iso: &str, now_millis: i64, lang: Lang) -> Option<String> {
+    let millis = crate::sidebar_model::iso_millis(iso)?;
+    if now_millis - millis < 7 * 86_400_000 {
+        return crate::agent_usage::ago(iso, now_millis, lang);
+    }
+    let at = LocalTime::at(millis);
+    Some(match lang {
+        Lang::Ja => format!("{}月{}日", at.month, at.day),
+        Lang::En => format!("{} {}", month_name(&at), at.day),
     })
 }
 
@@ -193,6 +207,16 @@ mod tests {
             Some("Fri, Jan 22, 12:00")
         );
         assert_eq!(reset(later, Lang::Ja).as_deref(), Some("1月22日(金) 12:00"));
+    }
+
+    #[test]
+    fn a_week_ago_becomes_a_date() {
+        let noon = 1_800_014_400_000;
+        let ago =
+            |days: i64, lang| format_time_ago("2027-01-15T12:00:00Z", noon + days * DAY, lang);
+        assert_eq!(ago(6, Lang::Ja).as_deref(), Some("6日前"));
+        assert_eq!(ago(7, Lang::Ja).as_deref(), Some("1月15日"));
+        assert_eq!(ago(7, Lang::En).as_deref(), Some("Jan 15"));
     }
 
     #[test]

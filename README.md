@@ -24,8 +24,8 @@ The wire protocol and the files in the home follow upstream Paseo. The CLI and t
 
 ### Agents
 
-- **Built-in providers:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Oh My Pi (off by default), Antigravity and Muse Code
-- **More providers:** fx, goose, Hermes and Hoplite, a catalog of other ACP agents such as Cursor, Gemini CLI and Mistral Vibe, custom commands, and providers from plugins
+- **Built-in providers:** Claude Code, Codex, GitHub Copilot, OpenCode, Pi, Oh My Pi (off by default), Antigravity, Mistral Vibe and Muse Code
+- **More providers:** fx, goose, Hermes and Hoplite, a catalog of other ACP agents such as Cursor and Gemini CLI, custom commands, and providers from plugins
 - Model, effort, permission mode and provider options, also while an agent runs, and switching a running agent to another provider
 - Message queue, steering, interrupting, rewinding, forking, importing existing sessions, and resuming after a restart
 - Permission requests, questions, plans, subagents and usage meters
@@ -106,7 +106,7 @@ Agents need their own CLI, installed and signed in by you, for example [Claude C
 
 Download a build from the [releases page](https://github.com/common-creation/paseo-rs/releases):
 
-- **macOS:** open the `.dmg` and drag `Paseo.rs.app` to Applications. It is signed and notarized. The CLI is at `Paseo.rs.app/Contents/MacOS/paseo-rs`.
+- **macOS:** open the `.dmg` and drag `Paseo.rs.app` to Applications. It is signed and notarized. The CLI is at `Paseo.rs.app/Contents/MacOS/paseo-rs`; Settings > General > Command line links it into `~/.local/bin`.
 - **Linux and Windows:** unpack the archive and run `paseo-desktop` or `paseo-rs`. The builds are not signed. Keep the programs together in one folder.
 
 v0.1.0 is much older than this README and has no Intel build for macOS. Build from source to get the features listed here.

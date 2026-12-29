@@ -6,6 +6,7 @@
 //! daemon changes nothing for the program; the next daemon reads the records, connects, and
 //! starts from a replay of the screen.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -17,13 +18,13 @@ use std::time::{Duration, Instant};
 use paseo_core::private_files::{
     ensure_private_directory, shared_private_directory, write_private_file_atomic,
 };
-use paseo_core::process::process_exists;
+use paseo_core::process::{process_exists, signal_process};
 use paseo_protocol::{TerminalActivity, TerminalDefaultColors};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 
-use super::processes::Programs;
+use super::processes::{CONFIRM, Programs, command_line};
 use super::screen::SCROLLBACK_LINES;
 use super::session::{
     Identity, KILL_WAIT, PtyEvent, STRIPPED_ENV, Start, StreamEvent, TerminalSession,
@@ -291,6 +292,8 @@ pub(super) fn launch(program: &Program, launch: &Launch) -> Result<Connection, S
     command
         .args(["terminal-host", &PROTOCOL.to_string()])
         .arg(&program.directory)
+        // Tells the host from another process that took its pid.
+        .arg(&launch.identity.id)
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -350,6 +353,10 @@ fn is_gone(error: &io::Error) -> bool {
     )
 }
 
+fn write_record(path: &Path, record: &Record) -> io::Result<()> {
+    write_private_file_atomic(path, serde_json::to_vec(record).expect("record serializes"))
+}
+
 fn forget(path: &Path, record: &Record) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(&record.socket);
@@ -357,15 +364,48 @@ fn forget(path: &Path, record: &Record) {
 }
 
 /// Beside the record of a terminal that was asked to end and is not known to have: no daemon
-/// takes it back, and each start and stop tries again (upstream's closing records).
+/// takes it back, and each start and stop tries again (upstream's closing records). It names the
+/// programs of the terminal that did not end, since the host that led to them may be gone.
 fn closing(record: &Path) -> PathBuf {
     record.with_extension("closing")
+}
+
+fn write_closing(record: &Path, left: &Programs) {
+    let left = serde_json::to_vec(left).expect("programs serialize");
+    if let Err(error) = write_private_file_atomic(&closing(record), left) {
+        tracing::warn!(%error, "Cannot record what a terminal left running");
+    }
+}
+
+/// Records programs that outlived their terminals, for the next start or stop to end.
+pub(super) fn keep_programs(home: &Path, left: &Programs) {
+    if left.is_empty() {
+        return;
+    }
+    let path = directory(home).join(format!("{}.json", uuid::Uuid::new_v4()));
+    write_closing(&path, left);
+    // No host leads to them any more.
+    let record = Record {
+        protocol: PROTOCOL,
+        pid: 0,
+        socket: path.with_extension("sock"),
+    };
+    if let Err(error) = write_record(&path, &record) {
+        tracing::warn!(%error, "Cannot record the programs that terminals left running");
+    }
+}
+
+fn left_programs(record: &Path) -> Programs {
+    std::fs::read(closing(record))
+        .ok()
+        .and_then(|left| serde_json::from_slice(&left).ok())
+        .unwrap_or_default()
 }
 
 pub(super) fn mark_closing(home: &Path, id: &str) {
     let record = directory(home).join(format!("{id}.json"));
     if record.exists() {
-        let _ = write_private_file_atomic(&closing(&record), b"");
+        write_closing(&record, &Programs::default());
     }
 }
 
@@ -376,31 +416,169 @@ pub struct UnconfirmedTerminal {
     pub role: &'static str,
     pub reason: &'static str,
     pub detail: String,
+    /// Whether its record is kept, so that the next start or stop tries again.
+    #[serde(skip)]
+    pub kept: bool,
 }
 
 impl UnconfirmedTerminal {
-    fn new(pid: u32, detail: String) -> Self {
+    pub(super) fn new(pid: u32, detail: String) -> Self {
         Self {
             pid,
             role: "terminal",
             reason: "still running",
             detail,
+            kept: true,
         }
     }
 }
 
 /// The terminals of this home whose end nobody could confirm.
 pub(super) fn unconfirmed(home: &Path) -> Vec<UnconfirmedTerminal> {
-    records(&directory(home))
+    let terminals = records(&directory(home))
         .into_iter()
-        .filter(|(path, record)| closing(path).exists() && process_exists(record.pid))
-        .map(|(_, record)| UnconfirmedTerminal::new(record.pid, "it did not end when asked".into()))
-        .collect()
+        .filter(|(path, _)| closing(path).exists())
+        .flat_map(|(path, record)| {
+            let detail = "it did not end when asked".to_owned();
+            let host =
+                process_exists(record.pid).then(|| UnconfirmedTerminal::new(record.pid, detail));
+            host.into_iter()
+                .chain(left_programs(&path).unresolved())
+                .collect::<Vec<_>>()
+        });
+    once(terminals)
+}
+
+/// Several records can name the same program. Hosts come first.
+fn once(terminals: impl Iterator<Item = UnconfirmedTerminal>) -> Vec<UnconfirmedTerminal> {
+    let mut seen = HashSet::new();
+    let mut terminals: Vec<_> = terminals
+        .filter(|terminal| seen.insert(terminal.pid))
+        .collect();
+    terminals.sort_by_key(|terminal| terminal.role != "terminal");
+    terminals
+}
+
+fn wait_gone(pid: u32, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while process_exists(pid) {
+        if Instant::now() > deadline {
+            // One that ended keeps its pid until its parent notices, which nobody may in a
+            // container.
+            return matches!(command_line(pid), Ok(None));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Whose process the pid of a record is once nothing answers on its socket
+/// (upstream `classifyRefusedSocketWorker`).
+#[derive(Debug, PartialEq)]
+enum Holder {
+    Gone,
+    /// Another process took the pid.
+    Unrelated,
+    /// The host runs on, but can no longer be reached.
+    Stranded,
+    Unverified(String),
+}
+
+fn holder(id: &str, command: io::Result<Option<String>>) -> Holder {
+    let command = match command {
+        Ok(Some(command)) => command,
+        Ok(None) => return Holder::Gone,
+        Err(error) => return Holder::Unverified(format!("inspection failed: {error}")),
+    };
+    if command.is_empty() {
+        Holder::Unverified("command line unavailable".to_owned())
+    } else if !command.contains(" terminal-host ") {
+        Holder::Unrelated
+    } else if command.split_whitespace().next_back() == Some(id) {
+        Holder::Stranded
+    } else if command.ends_with("terminal-hosts") {
+        // Earlier versions did not name the terminal.
+        Holder::Unverified("the command line does not name the terminal".to_owned())
+    } else {
+        Holder::Unrelated
+    }
+}
+
+/// Removes the record once nothing of its terminal may run any more, and keeps it for the next
+/// start or stop otherwise. Returns what may still run.
+fn settle(
+    path: &Path,
+    record: &Record,
+    programs: Programs,
+    host: Option<String>,
+) -> Vec<UnconfirmedTerminal> {
+    let mut programs = programs;
+    let (earlier, kept) = left_programs(path).with_descendants();
+    programs.extend(earlier);
+    let mut left = programs.finish();
+    left.extend(kept);
+    if left.is_empty() && host.is_none() {
+        forget(path, record);
+    } else {
+        write_closing(path, &left);
+        // A host that ended took its record along, unless the programs were named in time, and
+        // its pid may come to mean another process.
+        let pid = if host.is_some() { record.pid } else { 0 };
+        if pid == 0 || !path.exists() {
+            let left = Record {
+                protocol: record.protocol,
+                pid,
+                socket: record.socket.clone(),
+            };
+            let _ = write_record(path, &left);
+        }
+    }
+    let host = host.map(|detail| UnconfirmedTerminal::new(record.pid, detail));
+    host.into_iter().chain(left.unconfirmed()).collect()
+}
+
+/// Ends the host of a record whose socket nobody answers on, when its pid is still its own.
+fn end_unreachable(path: &Path, record: &Record) -> Vec<UnconfirmedTerminal> {
+    // Found before, since they lose their parent with the host.
+    let programs = Programs::try_below(record.pid);
+    let id = path.file_stem().unwrap_or_default().to_string_lossy();
+    match holder(&id, command_line(record.pid)) {
+        Holder::Stranded => {}
+        Holder::Gone | Holder::Unrelated => {
+            return settle(path, record, Programs::default(), None);
+        }
+        // Never signaled. A broken inspection must not block every later stop, and a host that
+        // finds its record gone ends by itself.
+        Holder::Unverified(reason) => {
+            let mut running = settle(path, record, Programs::default(), None);
+            running.push(UnconfirmedTerminal {
+                kept: false,
+                ..UnconfirmedTerminal::new(record.pid, format!("cannot verify it: {reason}"))
+            });
+            return running;
+        }
+    }
+    match programs {
+        Ok(programs) => {
+            let _ = signal_process(record.pid, true);
+            let ended = wait_gone(record.pid, CONFIRM);
+            let host = (!ended).then(|| "it did not end when killed".to_owned());
+            settle(path, record, programs, host)
+        }
+        Err(error) => {
+            write_closing(path, &left_programs(path));
+            let detail = format!("not signaled: cannot list its programs: {error}");
+            vec![UnconfirmedTerminal::new(record.pid, detail)]
+        }
+    }
 }
 
 /// Ends the terminal of a record, whichever version of Paseo started it, and the programs in it.
 /// Returns what may still run.
 fn end(path: &Path, record: &Record) -> Vec<UnconfirmedTerminal> {
+    if !process_exists(record.pid) {
+        return settle(path, record, Programs::default(), None);
+    }
     let mut programs = None;
     let ended = UnixStream::connect(&record.socket).and_then(|mut stream| {
         // Only a host that answers proves that the pid is still its own.
@@ -409,32 +587,24 @@ fn end(path: &Path, record: &Record) -> Vec<UnconfirmedTerminal> {
         stream.write_all(&control(&Request::Kill))?;
         // The host closes the connection once its program ended, and exits.
         io::copy(&mut stream, &mut io::sink())?;
-        let deadline = Instant::now() + EXIT_WAIT;
-        while process_exists(record.pid) {
-            if Instant::now() > deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        match wait_gone(record.pid, EXIT_WAIT) {
+            true => Ok(()),
+            false => Err(io::ErrorKind::TimedOut.into()),
         }
-        Ok(())
     });
-    let mut running = programs.map(Programs::finish).unwrap_or_default();
-    let failure = match ended {
-        Err(error) if !is_gone(&error) => error,
-        _ => {
-            forget(path, record);
-            return running;
+    let host = match ended {
+        Ok(()) => None,
+        Err(error) if programs.is_none() && is_gone(&error) => {
+            return end_unreachable(path, record);
         }
+        Err(error) => Some(match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                "it did not end when asked".to_owned()
+            }
+            _ => error.to_string(),
+        }),
     };
-    let _ = write_private_file_atomic(&closing(path), b"");
-    let detail = match failure.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            "it did not end when asked".to_owned()
-        }
-        _ => failure.to_string(),
-    };
-    running.push(UnconfirmedTerminal::new(record.pid, detail));
-    running
+    settle(path, record, programs.unwrap_or_default(), host)
 }
 
 fn end_all(records: Vec<(PathBuf, Record)>) -> Vec<UnconfirmedTerminal> {
@@ -443,11 +613,8 @@ fn end_all(records: Vec<(PathBuf, Record)>) -> Vec<UnconfirmedTerminal> {
             .iter()
             .map(|(path, record)| scope.spawn(move || end(path, record)))
             .collect();
-        ending
-            .into_iter()
-            .filter_map(|ending| ending.join().ok())
-            .flatten()
-            .collect()
+        let left = ending.into_iter().filter_map(|ending| ending.join().ok());
+        once(left.flatten())
     })
 }
 
@@ -471,7 +638,11 @@ pub(super) fn surviving(home: &Path) -> Vec<Connection> {
         }
         match connect(&record.socket) {
             Ok(connection) => connections.push(connection),
-            Err(error) if is_gone(&error) => forget(&path, &record),
+            Err(error) if is_gone(&error) => {
+                for terminal in end(&path, &record) {
+                    tracing::warn!(pid = terminal.pid, detail = %terminal.detail, "Cannot end a terminal");
+                }
+            }
             Err(error) => {
                 tracing::warn!(pid = record.pid, %error, "Cannot reach a running terminal");
             }
@@ -502,9 +673,12 @@ struct Published {
 
 impl Drop for Published {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.record);
         let _ = std::fs::remove_file(&self.socket);
-        let _ = std::fs::remove_file(closing(&self.record));
+        // Programs of the terminal that did not end are still to be found through the record.
+        if left_programs(&self.record).is_empty() {
+            let _ = std::fs::remove_file(&self.record);
+            let _ = std::fs::remove_file(closing(&self.record));
+        }
     }
 }
 
@@ -557,11 +731,7 @@ fn start(protocol: &str, directory: &Path) -> Result<Running, String> {
         pid: std::process::id(),
         socket: published.socket.clone(),
     };
-    write_private_file_atomic(
-        &published.record,
-        serde_json::to_vec(&record).expect("record serializes"),
-    )
-    .map_err(|error| error.to_string())?;
+    write_record(&published.record, &record).map_err(|error| error.to_string())?;
     Ok(Running {
         session,
         events,
@@ -746,6 +916,100 @@ mod tests {
     use std::num::NonZeroU16;
 
     use super::*;
+
+    #[test]
+    fn a_pid_belongs_to_a_host_that_names_its_terminal() {
+        let of = |command: &str| holder("abc", Ok(Some(command.to_owned())));
+        assert_eq!(
+            of("/opt/paseo rs terminal-host 1 /a b/terminal-hosts abc"),
+            Holder::Stranded
+        );
+        for other in [
+            "sleep 30",
+            "/opt/paseo-rs terminal-host 1 /a/terminal-hosts abcd",
+        ] {
+            assert_eq!(of(other), Holder::Unrelated, "{other}");
+        }
+        for unclear in ["", "/opt/paseo-rs terminal-host 1 /a/terminal-hosts"] {
+            assert!(matches!(of(unclear), Holder::Unverified(_)), "{unclear}");
+        }
+        assert_eq!(holder("abc", Ok(None)), Holder::Gone);
+        let failed = holder("abc", Err(io::Error::other("no ps")));
+        assert_eq!(
+            failed,
+            Holder::Unverified("inspection failed: no ps".into())
+        );
+    }
+
+    #[test]
+    fn a_process_nobody_waited_for_is_gone() {
+        let mut ended = Command::new("true").spawn().unwrap();
+        let mut runs = Command::new("sleep").arg("60").spawn().unwrap();
+        let limit = Duration::from_millis(500);
+        let gone = (wait_gone(ended.id(), limit), wait_gone(runs.id(), limit));
+        let _ = runs.kill();
+        let _ = runs.wait();
+        let _ = ended.wait();
+        assert_eq!(gone, (true, false));
+    }
+
+    #[test]
+    fn a_host_leaves_its_record_to_programs_that_did_not_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let published = |name: &str| Published {
+            record: directory.path().join(format!("{name}.json")),
+            socket: directory.path().join(format!("{name}.sock")),
+        };
+        for (name, left) in [
+            ("ended", Programs::default()),
+            ("left", Programs::of(&[std::process::id()])),
+        ] {
+            let host = published(name);
+            std::fs::write(&host.record, b"{}").unwrap();
+            std::fs::write(&host.socket, b"").unwrap();
+            write_closing(&host.record, &left);
+            drop(host);
+        }
+        let mut names: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["left.closing", "left.json"]);
+    }
+
+    #[test]
+    fn programs_that_outlived_their_host_are_ended_later() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = directory(home.path());
+        ensure_private_directory(&directory).unwrap();
+        // The program is recorded before it starts another.
+        let mut program = Command::new("/bin/sh")
+            .args(["-c", "read x; sleep 60 & echo $!; wait"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        keep_programs(home.path(), &Programs::default());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        keep_programs(home.path(), &Programs::of(&[program.id()]));
+        let reported = unconfirmed(home.path());
+        program.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let mut child = String::new();
+        BufReader::new(program.stdout.take().unwrap())
+            .read_line(&mut child)
+            .unwrap();
+        let child = child.trim().parse().unwrap();
+        assert!(process_exists(child));
+        let reaped = std::thread::spawn(move || program.wait());
+        let left = close_leftover_terminals(home.path());
+        assert!(!reaped.join().unwrap().unwrap().success());
+        assert!(wait_gone(child, CONFIRM), "what it started ends too");
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].role, "terminal program");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn a_daemon_that_fell_behind_starts_over_from_the_screen() {
