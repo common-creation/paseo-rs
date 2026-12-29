@@ -42,9 +42,57 @@ struct Saved {
     #[serde(flatten)]
     host: ConnectedHost,
     connection: String,
+    /// Other ways to the same daemon, which pairing links added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    others: Vec<String>,
+}
+
+/// What a saved connection is called. A host has no two with the same name.
+fn route_name(connection: &str) -> Option<String> {
+    Some(target::parse(connection).ok()?.origin)
+}
+
+fn read_offer(connection: &str) -> Option<(paseo_relay::Offer, Option<String>)> {
+    paseo_relay::Offer::parse(connection)?.ok()
 }
 
 impl Saved {
+    fn routes(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.connection).chain(&self.others)
+    }
+
+    /// Adds the way a pairing link leads (upstream `upsertHostConnectionInProfiles`), and `more`
+    /// from registrations of the same daemon.
+    fn pair(&mut self, offer: &paseo_relay::Offer, link: String, more: Vec<String>, replace: bool) {
+        let same_daemon = self
+            .host
+            .server_id
+            .0
+            .as_ref()
+            .is_none_or(|pinned| *pinned == offer.server_id);
+        let mut names = std::collections::HashSet::from([route_name(&link)]);
+        let saved: Vec<_> = self
+            .routes()
+            .filter(|_| same_daemon)
+            .cloned()
+            .chain(more)
+            .collect();
+        self.others = saved
+            .into_iter()
+            .filter_map(|route| match read_offer(&route) {
+                Some((saved, _)) => (saved.key_hash() == offer.key_hash()
+                    && saved.server_id == offer.server_id)
+                    .then_some(route),
+                // The password was for the daemon with the other key.
+                None if replace => Some(target::without_credentials(&route)),
+                None => Some(route),
+            })
+            .filter(|route| names.insert(route_name(route)))
+            .collect();
+        self.connection = link;
+        self.host.server_id.0 = Some(offer.server_id.clone());
+    }
+
     fn reset(&mut self) {
         self.host.status = if self.host.enabled {
             HostStatus::Connecting
@@ -72,7 +120,14 @@ impl State {
     }
     fn summary(&self, row: &Saved) -> ConnectedHost {
         let mut host = row.host.clone();
-        host.relay = relay_identity(&row.connection);
+        let mut relays = row.routes().filter_map(|route| relay_identity(route));
+        host.relay = relays.next().map(|mut relay| {
+            let others: Vec<_> = relays.map(|other| other.connection_hash).collect();
+            relay.other_connections = (!others.is_empty()).then_some(others);
+            relay
+        });
+        host.routes =
+            (!row.others.is_empty()).then(|| row.routes().filter_map(|r| route_name(r)).collect());
         if let Some(link) = self.live.get(&host.registration_id) {
             host.version = link
                 .version
@@ -123,24 +178,26 @@ fn load(path: &Path) -> Result<Vec<Saved>, ()> {
         row.host.permissions = None;
         row.host.connected_at = OptionalNullable::Missing;
         row.host.relay = None;
+        row.host.routes = None;
     }
     Ok(rows)
 }
 
 fn relay_identity(connection: &str) -> Option<HostRelayIdentity> {
-    let (offer, _) = paseo_relay::Offer::parse(connection)?.ok()?;
+    let (offer, _) = read_offer(connection)?;
     Some(HostRelayIdentity {
         key_fingerprint: offer.key_fingerprint(),
         key_hash: offer.key_hash(),
         connection_hash: offer.connection_hash(),
+        other_connections: None,
         server_id: offer.server_id,
     })
 }
 
 /// `next` with what `saved` has to get in, when both lead to a daemon with the same key.
 fn with_credentials_of(saved: &str, next: String) -> String {
-    let read = |connection: &str| paseo_relay::Offer::parse(connection)?.ok();
-    let (Some((old, old_password)), Some((mut offer, password))) = (read(saved), read(&next))
+    let (Some((old, old_password)), Some((mut offer, password))) =
+        (read_offer(saved), read_offer(&next))
     else {
         return next;
     };
@@ -218,7 +275,7 @@ impl ConnectedHostsService {
         let row = &state.rows[index];
         if row.host.enabled {
             let id = row.host.registration_id.clone();
-            let task = tokio::spawn(self.clone().run(id.clone(), row.connection.clone()));
+            let task = tokio::spawn(self.clone().run(id.clone()));
             state.tasks.insert(id, task);
         }
     }
@@ -445,11 +502,13 @@ impl ConnectedHostsService {
             permissions: None,
             connected_at: OptionalNullable::Missing,
             relay: None,
+            routes: None,
         };
         let mut rows = state.rows.clone();
         rows.push(Saved {
             host,
             connection: input.connection,
+            others: Vec::new(),
         });
         self.commit(&mut state, rows).await?;
         self.start(&mut state, index);
@@ -488,36 +547,63 @@ impl ConnectedHostsService {
         mut p: HostsUpdatePatch,
     ) -> Result<ConnectedHost, Error> {
         let replace = p.replace_identity == Some(true);
+        // All ways to a host share its password, and an invitation makes it obsolete.
+        let link = p.connection.as_deref().filter(|_| p.pairing == Some(true));
+        let password = match link.and_then(read_offer) {
+            Some((_, Some(password))) => Some(Some(password)),
+            Some((offer, None)) if offer.invite.is_some() => Some(None),
+            _ => None,
+        };
         let mut state = self.writable().await?;
         let mut index = state.index(id)?;
         if p.pairing == Some(true)
             && let Some(connection) = &mut p.connection
             && self.manages(ctx, &state.rows[index])
         {
-            let before = state.rows[index].connection.clone();
+            let before: Vec<_> = state.rows[index].routes().cloned().collect();
             let pinned = state.rows[index].host.server_id.0.clone();
             let pinned = pinned.filter(|_| !replace);
             if !replace {
-                *connection = with_credentials_of(&before, std::mem::take(connection));
+                for route in &before {
+                    *connection = with_credentials_of(route, std::mem::take(connection));
+                }
             }
             // It takes a while, and the other hosts go on meanwhile.
             drop(state);
-            *connection = self
-                .try_pairing(id, connection, pinned.as_deref())
-                .await?;
+            *connection = self.try_pairing(id, connection, pinned.as_deref()).await?;
             state = self.writable().await?;
             index = state.index(id)?;
-            if state.rows[index].connection != before {
+            if !state.rows[index].routes().eq(&before) {
                 return Err(error(
                     "host_changed",
                     "The host was changed meanwhile. Try again.",
                 ));
             }
         }
+        // The same daemon may be registered twice, for example directly and over a relay.
+        let server = p.connection.as_deref().filter(|_| p.pairing == Some(true));
+        let server = server
+            .and_then(read_offer)
+            .map(|(offer, _)| offer.server_id);
+        let source = &state.rows[index].host.source.id;
+        let duplicates: Vec<_> = state
+            .rows
+            .iter()
+            .filter(|row| {
+                server.is_some()
+                    && row.host.server_id.0 == server
+                    && row.host.source.id == *source
+                    && row.host.registration_id != id
+            })
+            .cloned()
+            .collect();
+        let live = state.live.contains_key(id);
         let mut rows = state.rows.clone();
         let row = &mut rows[index];
-        let restart = p.connection.is_some() || p.enabled.is_some() || replace;
-        if (p.connection.is_some() || p.metadata.is_some() || replace) && !self.manages(ctx, row) {
+        let mut restart = p.connection.is_some() || p.enabled.is_some() || replace;
+        if (p.connection.is_some() || p.metadata.is_some() || p.remove_route.is_some() || replace)
+            && !self.manages(ctx, row)
+        {
             return Err(error(
                 "permission_denied",
                 "Only the source or access manager can replace its connection and metadata",
@@ -531,11 +617,59 @@ impl ConnectedHostsService {
         }
         if let Some(connection) = p.connection {
             let target = connection_target(&connection)?;
+            let used = row.host.target_description.clone();
+            let used = |row: &Saved| {
+                let mut routes = row.routes();
+                routes
+                    .find(|route| route_name(route).as_ref() == Some(&used))
+                    .cloned()
+            };
+            let before = used(row);
             row.host.target_description = target.origin;
-            row.connection = connection;
+            if let Some(offer) = target.relay.filter(|_| p.pairing == Some(true)) {
+                let more = duplicates.iter().flat_map(|row| row.routes().cloned());
+                row.pair(&offer, connection, more.collect(), replace);
+                for route in &mut row.others {
+                    *route = match &password {
+                        Some(Some(password)) => target::with_password(route, password),
+                        Some(None) => target::without_invite(route),
+                        None => continue,
+                    };
+                }
+                if row.host.label.0.is_none() {
+                    row.host.label.0 = duplicates.iter().find_map(|row| row.host.label.0.clone());
+                }
+                // Another way leaves the session alone that goes on over the one in use (upstream
+                // `updateHost`).
+                let stays = live && !replace && p.enabled != Some(false);
+                if stays && before.is_some() && used(row) == before {
+                    restart = false;
+                    row.host.target_description =
+                        before.as_deref().and_then(route_name).unwrap_or_default();
+                }
+            } else {
+                row.connection = connection;
+                row.others.clear();
+                if replace {
+                    row.host.server_id.0 = None;
+                }
+            }
         }
-        if replace {
-            row.host.server_id.0 = None;
+        if let Some(name) = p.remove_route {
+            let mut routes: Vec<_> = row.routes().cloned().collect();
+            routes.retain(|route| route_name(route).as_ref() != Some(&name));
+            if routes.is_empty() {
+                return Err(error(
+                    "invalid_connection",
+                    "This is the only connection of the host. Remove the host instead.",
+                ));
+            }
+            row.connection = routes.remove(0);
+            row.others = routes;
+            if row.host.target_description == name {
+                row.host.target_description = route_name(&row.connection).unwrap_or_default();
+                restart = true;
+            }
         }
         if let Some(enabled) = p.enabled {
             row.host.enabled = enabled;
@@ -553,7 +687,16 @@ impl ConnectedHostsService {
             row.host.error.0 = None;
         }
         let enabled = row.host.enabled;
+        let merged: Vec<_> = duplicates
+            .into_iter()
+            .map(|row| row.host.registration_id)
+            .collect();
+        rows.retain(|row| !merged.contains(&row.host.registration_id));
         self.commit(&mut state, rows).await?;
+        for id in &merged {
+            state.stop(id, "host_offline");
+        }
+        index = state.index(id)?;
         if restart {
             state.stop(
                 id,

@@ -66,6 +66,14 @@ pub struct ConnectedHost {
         deserialize_with = "opt"
     )]
     pub relay: Option<HostRelayIdentity>,
+    /// What each way to the daemon is called, when there are several. `target_description` is the
+    /// one in use. Only Paseo.rs daemons tell.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt"
+    )]
+    pub routes: Option<Vec<String>>,
 }
 
 /// What tells whether a pairing link leads to the same daemon, without what lets one in.
@@ -77,6 +85,13 @@ pub struct HostRelayIdentity {
     pub key_fingerprint: String,
     pub key_hash: String,
     pub connection_hash: String,
+    /// The `connection_hash` of the other relays that the same daemon is saved with.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt"
+    )]
+    pub other_connections: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -152,15 +167,22 @@ pub struct HostsUpdatePatch {
         deserialize_with = "opt"
     )]
     pub replace_identity: Option<bool>,
-    /// The connection is a pairing link's. It has to work before it replaces the saved one, whose
-    /// password and required security it takes over when it leads to a daemon with the same key.
-    /// Only Paseo.rs daemons know it.
+    /// The connection is a pairing link's. Once it has worked it joins the saved ones, and takes
+    /// over the password and required security of a link with the same key. With
+    /// `replace_identity`, links with another key go. Only Paseo.rs daemons know it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "opt"
     )]
     pub pairing: Option<bool>,
+    /// One of `ConnectedHost::routes` to give up. Only Paseo.rs daemons know it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt"
+    )]
+    pub remove_route: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

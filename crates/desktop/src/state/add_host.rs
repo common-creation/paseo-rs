@@ -72,7 +72,13 @@ fn host_question(
                     saved_label,
                     saved_key: saved.key_fingerprint.clone(),
                 },
-                Some(saved) if saved.connection_hash == offer.connection_hash() => return None,
+                Some(saved)
+                    if std::iter::once(&saved.connection_hash)
+                        .chain(saved.other_connections.iter().flatten())
+                        .any(|hash| *hash == offer.connection_hash()) =>
+                {
+                    return None;
+                }
                 _ => HostChange::Connection { saved_label },
             }
         }

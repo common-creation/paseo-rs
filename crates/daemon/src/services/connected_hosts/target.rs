@@ -387,6 +387,15 @@ pub(super) fn without_invite(connection: &str) -> String {
         offer.invite = None;
         return offer.uri(None);
     }
+    without_credentials(connection)
+}
+
+/// A direct or SSH connection without what lets one in.
+pub(super) fn without_credentials(connection: &str) -> String {
+    // The name of a socket can have a question mark.
+    if matches!(parse_socket(connection.trim()), Ok(Some(_))) {
+        return connection.to_owned();
+    }
     let Some((address, query)) = connection.trim().split_once('?') else {
         return connection.to_owned();
     };
@@ -401,9 +410,52 @@ pub(super) fn without_invite(connection: &str) -> String {
     }
 }
 
+/// The connection with another password.
+pub(super) fn with_password(connection: &str, password: &str) -> String {
+    if let Some(Ok((offer, _))) = paseo_relay::Offer::parse(connection) {
+        return offer.uri(Some(password));
+    }
+    let takes_one = |target: Target| target.socket_path.is_none();
+    if !parse(connection).is_ok_and(takes_one) {
+        return connection.to_owned();
+    }
+    let bare = without_credentials(connection.trim());
+    let address = match bare.contains("://") {
+        true => bare,
+        false if bare.bytes().all(|b| b.is_ascii_digit()) => format!("tcp://127.0.0.1:{bare}"),
+        false => format!("tcp://{bare}"),
+    };
+    let mark = if address.contains('?') { '&' } else { '?' };
+    let password: String = url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
+    format!("{address}{mark}password={password}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_is_replaced() {
+        for (raw, url) in [
+            ("6767", "ws://127.0.0.1:6767/ws"),
+            ("host:1234", "ws://host:1234/ws"),
+            (
+                "tcp://host:1?ssl=true&password=old&invite=x",
+                "wss://host:1/ws",
+            ),
+            ("wss://host/custom?x=1", "wss://host/custom?x=1"),
+            ("ssh://me@host?daemonPort=7", "ws://127.0.0.1:7/ws"),
+        ] {
+            let target = parse(&with_password(raw, "a &+ü")).unwrap();
+            assert_eq!(target.password.as_deref(), Some("a &+ü"), "{raw}");
+            assert_eq!(target.url, url, "{raw}");
+            assert_eq!(target.invite, None, "{raw}");
+        }
+        assert_eq!(with_password("unix:///tmp/x?y", "p"), "unix:///tmp/x?y");
+        assert_eq!(without_credentials("unix:///tmp/x?y"), "unix:///tmp/x?y");
+        let relay = with_password("relay://relay.example:443/srv?key=k&password=old", "new");
+        assert_eq!(parse(&relay).unwrap().password.as_deref(), Some("new"));
+    }
 
     #[test]
     fn an_invitation_is_read_and_removed() {

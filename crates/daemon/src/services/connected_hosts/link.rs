@@ -1,6 +1,6 @@
 use super::*;
 use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use paseo_core::device_key::DeviceKey;
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use paseo_relay::Io as Stream;
@@ -583,6 +583,20 @@ impl LiveLink {
     }
 }
 
+/// Whether trying again is of no use.
+fn is_terminal(failure: &Error) -> bool {
+    matches!(
+        failure.code.as_str(),
+        "server_id_mismatch"
+            | "self_host"
+            | "duplicate_host"
+            | "authentication_failed"
+            | "invalid_invite"
+            | "invite_expired"
+            | "invalid_connection"
+    )
+}
+
 impl ConnectedHostsService {
     /// The key that this machine signs in to other daemons with.
     async fn device_key(&self) -> std::io::Result<DeviceKey> {
@@ -949,12 +963,70 @@ impl ConnectedHostsService {
     async fn invite_used(&self, id: &str, connection: &str, next: &str) -> Result<(), Error> {
         let mut state = self.writable().await?;
         let index = state.index(id)?;
-        if state.rows[index].connection == connection {
-            let mut rows = state.rows.clone();
-            rows[index].connection = next.to_owned();
+        let mut rows = state.rows.clone();
+        let row = &mut rows[index];
+        let saved = std::iter::once(&mut row.connection)
+            .chain(&mut row.others)
+            .find(|route| *route == connection);
+        if let Some(saved) = saved {
+            *saved = next.to_owned();
             self.commit(&mut state, rows).await?;
         }
         Ok(())
+    }
+
+    /// Gets in to the host. Of several ways, it is the first that does (upstream
+    /// `maybeActivateFirstAvailable`).
+    async fn sign_in_first(
+        &self,
+        id: &str,
+    ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
+        let (routes, pinned) = {
+            let state = self.state.lock().await;
+            let row = &state.rows[state.index(id)?];
+            let routes: Vec<_> = row.routes().cloned().collect();
+            (routes, row.host.server_id.0.clone())
+        };
+        let pinned = &pinned;
+        let mut tries: FuturesUnordered<_> = routes
+            .iter()
+            .map(|route| async move {
+                let (socket, info, process, next) = self.sign_in(id, route).await?;
+                if pinned
+                    .as_deref()
+                    .is_some_and(|pin| pin != info.server_id.as_str())
+                {
+                    if let Some(process) = process {
+                        process.shutdown().await;
+                    }
+                    return Err(server_changed());
+                }
+                Ok((route, socket, info, process, next))
+            })
+            .collect();
+        let mut failure: Option<Error> = None;
+        while let Some(tried) = tries.next().await {
+            let (route, socket, info, process, next) = match tried {
+                Ok(found) => found,
+                Err(error) => {
+                    // A way that may work later is worth waiting for.
+                    if failure.as_ref().is_none_or(is_terminal) {
+                        failure = Some(error);
+                    }
+                    continue;
+                }
+            };
+            if let Some(next) = &next {
+                self.invite_used(id, route, next).await?;
+            }
+            let mut state = self.writable().await?;
+            let index = state.index(id)?;
+            if let Some(name) = super::route_name(route) {
+                state.rows[index].host.target_description = name;
+            }
+            return Ok((socket, info, process));
+        }
+        Err(failure.unwrap_or_else(offline))
     }
 
     /// Whether the link of a daemon gets in there, before it replaces what is saved (upstream
@@ -999,12 +1071,8 @@ impl ConnectedHostsService {
         Ok(next.unwrap_or_else(|| connection.to_owned()))
     }
 
-    async fn connect(&self, id: &str, connection: &mut String) -> Result<(), Error> {
-        let (socket, info, ssh_process, next) = self.sign_in(id, connection).await?;
-        if let Some(next) = next {
-            self.invite_used(id, connection, &next).await?;
-            *connection = next;
-        }
+    async fn connect(&self, id: &str) -> Result<(), Error> {
+        let (socket, info, ssh_process) = self.sign_in_first(id).await?;
         let (tx, rx) = mpsc::channel(256);
         let link = match self.accept(id, info, tx.clone()).await {
             Ok(link) => link,
@@ -1089,26 +1157,17 @@ impl ConnectedHostsService {
         outcome
     }
 
-    pub(super) async fn run(self: Arc<Self>, id: String, mut connection: String) {
+    pub(super) async fn run(self: Arc<Self>, id: String) {
         let mut backoff = 1500;
         loop {
-            let failure = match self.connect(&id, &mut connection).await {
+            let failure = match self.connect(&id).await {
                 Ok(()) => {
                     backoff = 1500;
                     offline()
                 }
                 Err(e) => e,
             };
-            let terminal = matches!(
-                failure.code.as_str(),
-                "server_id_mismatch"
-                    | "self_host"
-                    | "duplicate_host"
-                    | "authentication_failed"
-                    | "invalid_invite"
-                    | "invite_expired"
-                    | "invalid_connection"
-            );
+            let terminal = is_terminal(&failure);
             {
                 let mut state = self.state.lock().await;
                 let Ok(index) = state.index(&id) else { return };

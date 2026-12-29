@@ -2,7 +2,7 @@ use super::host::{display_label, status_label};
 use super::*;
 use crate::state::{open_add_host, remove_connected_host, toggle_connected_host};
 use crate::view::action_button;
-use paseo_protocol::ConnectedHost;
+use paseo_protocol::{ConnectedHost, HostStatus};
 use rune_kit::{Dialog, Kit};
 
 pub(super) fn host_card(state: &State, t: &Theme) -> El {
@@ -12,7 +12,11 @@ pub(super) fn host_card(state: &State, t: &Theme) -> El {
     let mut rows: Vec<_> = state
         .connected_hosts
         .iter()
-        .map(|host| registration_row(lang, host, active, t))
+        .flat_map(|host| {
+            let routes = host.routes.iter().flatten();
+            std::iter::once(registration_row(lang, host, active, t))
+                .chain(routes.map(move |route| route_row(lang, host, route, active, t)))
+        })
         .collect();
     if form.adding.is_none()
         && form.removing.is_none()
@@ -85,6 +89,7 @@ fn registration_row(lang: Lang, host: &ConnectedHost, active: bool, t: &Theme) -
         move |s, _| {
             s.host_management.error = None;
             s.host_management.removing = Some(id.clone());
+            s.host_management.removing_route = None;
         },
     );
     setting_row(
@@ -94,6 +99,37 @@ fn registration_row(lang: Lang, host: &ConnectedHost, active: bool, t: &Theme) -
         t,
     )
     .key(format!("connected-host-{}", host.registration_id))
+}
+
+/// One of several ways to the host (upstream `ClientHostRouteRow`).
+fn route_row(lang: Lang, host: &ConnectedHost, route: &str, active: bool, t: &Theme) -> El {
+    let in_use = host.status == HostStatus::Online && host.target_description == route;
+    let id = host.registration_id.clone();
+    let name = route.to_owned();
+    let remove = action_button(
+        format!("connected-host-route-remove-{id}-{route}"),
+        tr(lang, "削除"),
+        trf(lang, "{0} を削除", &[route]),
+        active,
+        t.surface3,
+        t.status_danger,
+        move |s, _| {
+            s.host_management.error = None;
+            s.host_management.removing = Some(id.clone());
+            s.host_management.removing_route = Some(name.clone());
+        },
+    );
+    setting_row(
+        route,
+        in_use.then(|| tr(lang, "使用中の経路").to_owned()),
+        Some(remove),
+        t,
+    )
+    .pl(32.0)
+    .key(format!(
+        "connected-host-route-{}-{route}",
+        host.registration_id
+    ))
 }
 
 pub(super) fn cancel(state: &mut State) {
@@ -122,7 +158,25 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     }) else {
         return;
     };
-    let title = tr(lang, "ホストを削除");
+    let route = management.removing_route.as_deref();
+    let (title, message) = match route {
+        Some(route) => (
+            tr(lang, "接続を削除"),
+            trf(
+                lang,
+                "{0}を削除しますか？この操作は元に戻せません。",
+                &[route],
+            ),
+        ),
+        None => (
+            tr(lang, "ホストを削除"),
+            trf(
+                lang,
+                "{0} を接続されているホストから削除しますか？",
+                &[display_label(host)],
+            ),
+        ),
+    };
     let mut body = col()
         .w_full()
         .padding(20.0)
@@ -135,15 +189,11 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 .color(t.foreground),
         )
         .child(
-            text(trf(
-                lang,
-                "{0} を接続されているホストから削除しますか？",
-                &[display_label(host)],
-            ))
-            .w_full()
-            .wrap()
-            .font(type_scale::base())
-            .color(t.foreground_muted),
+            text(message)
+                .w_full()
+                .wrap()
+                .font(type_scale::base())
+                .color(t.foreground_muted),
         );
     if let Some(error) = &management.error {
         body.push_child(message_row(

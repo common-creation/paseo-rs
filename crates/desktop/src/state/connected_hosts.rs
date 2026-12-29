@@ -17,6 +17,8 @@ pub(crate) struct HostManagement {
     /// What the user has to confirm before the pairing link in `adding` is used.
     pub confirming: Option<HostQuestion>,
     pub removing: Option<String>,
+    /// Only this way to the host in `removing` goes, not the host.
+    pub removing_route: Option<String>,
     pub pending: bool,
     pub error: Option<String>,
 }
@@ -26,6 +28,7 @@ impl HostManagement {
         self.adding = None;
         self.confirming = None;
         self.removing = None;
+        self.removing_route = None;
     }
 }
 
@@ -527,9 +530,11 @@ pub(crate) fn toggle_connected_host(state: &mut State, registration_id: String, 
 
 pub(crate) fn remove_connected_host(state: &mut State) {
     if let Some(registration_id) = state.host_management.removing.clone() {
+        let route = state.host_management.removing_route.clone();
         send_change(state, |server_id| BridgeCommand::RemoveConnectedHost {
             server_id,
             registration_id,
+            route,
         });
     }
 }
@@ -573,6 +578,7 @@ pub(crate) fn sample_connected_hosts() -> Vec<ConnectedHost> {
             permissions: None,
             connected_at: OptionalNullable::Missing,
             relay: None,
+            routes: None,
         },
     )
     .collect()

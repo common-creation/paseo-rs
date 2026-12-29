@@ -926,6 +926,8 @@ pub enum BridgeCommand {
     RemoveConnectedHost {
         server_id: String,
         registration_id: String,
+        /// Only this way to the host.
+        route: Option<String>,
     },
     HostProjectRename {
         server_id: String,
@@ -7998,14 +8000,24 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::RemoveConnectedHost {
             server_id,
             registration_id,
+            route,
         } => {
             let result = async {
-                manager_client(connector, &server_id)
-                    .await?
-                    .hosts_remove(&registration_id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| connected_host_error(connector.lang.get(), e))
+                let mut client = manager_client(connector, &server_id).await?;
+                match route {
+                    Some(_) => {
+                        let patch = paseo_protocol::HostsUpdatePatch {
+                            remove_route: route,
+                            ..Default::default()
+                        };
+                        client
+                            .hosts_update(&registration_id, patch)
+                            .await
+                            .map(|_| ())
+                    }
+                    None => client.hosts_remove(&registration_id).await.map(|_| ()),
+                }
+                .map_err(|e| connected_host_error(connector.lang.get(), e))
             }
             .await;
             BridgeEvent::ConnectedHostChange { server_id, result }

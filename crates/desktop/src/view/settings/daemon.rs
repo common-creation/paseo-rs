@@ -1072,11 +1072,14 @@ mod tests {
                 key_fingerprint: offer.key_fingerprint(),
                 key_hash: offer.key_hash(),
                 connection_hash: offer.connection_hash(),
+                other_connections: None,
             }
         };
         let saved = "relay://relay.example:443/srv?key=saved&ssl=true";
+        let second = saved.replace("relay.example", "second.example");
         for (link, asks, replaces) in [
             (saved.to_owned(), false, false),
+            (second.clone(), false, false),
             (format!("{saved}&invite=x"), false, false),
             (saved.replace("&ssl=true", ""), true, false),
             (saved.replace("relay.example", "other.example"), true, false),
@@ -1086,7 +1089,10 @@ mod tests {
             rt.update(|s, _| {
                 let host = &mut s.connected_hosts[1];
                 host.server_id = paseo_protocol::RequiredNullable::value("srv".into());
-                host.relay = Some(identity(saved));
+                host.relay = Some(paseo_protocol::HostRelayIdentity {
+                    other_connections: Some(vec![identity(&second).connection_hash]),
+                    ..identity(saved)
+                });
                 // Another registration of the daemon has no key to compare.
                 s.connected_hosts[0].server_id = host.server_id.clone();
                 s.connected_hosts_known = false;
@@ -1182,7 +1188,52 @@ mod tests {
             rx.try_recv().unwrap(),
             BridgeCommand::RemoveConnectedHost {
                 server_id: "test-host".into(),
-                registration_id: "reg-online".into()
+                registration_id: "reg-online".into(),
+                route: None,
+            }
+        );
+    }
+
+    #[test]
+    fn one_of_several_ways_to_a_host_can_be_removed() {
+        let (mut rt, rx) = connected_hosts_settings();
+        let ways = ["relay://relay.example:443/srv", "build.local:6767"];
+        assert!(
+            rt.find("connected-host-route-reg-online-build.local:6767")
+                .is_none()
+        );
+        rt.update(|s, _| s.connected_hosts[0].routes = Some(ways.map(String::from).to_vec()));
+        rt.frame(0.0);
+        let texts = |rt: &rune::Runtime<State>| -> Vec<String> {
+            let elements = rt.elements();
+            elements
+                .iter()
+                .filter_map(|el| el.text.as_deref().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(
+            texts(&rt)
+                .iter()
+                .filter(|text| *text == "使用中の経路")
+                .count(),
+            1
+        );
+        rt.click("connected-host-route-remove-reg-online-build.local:6767");
+        rt.click("connected-host-cancel");
+        assert!(rt.state.host_management.removing_route.is_none());
+        rt.click("connected-host-route-remove-reg-online-build.local:6767");
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.starts_with("build.local:6767を削除"))
+        );
+        rt.click("connected-host-remove-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RemoveConnectedHost {
+                server_id: "test-host".into(),
+                registration_id: "reg-online".into(),
+                route: Some("build.local:6767".into()),
             }
         );
     }
