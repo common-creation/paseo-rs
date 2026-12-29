@@ -2,10 +2,12 @@
 use std::path::Path;
 
 use paseo_core::workspace_provisioning::expand_tilde;
+use paseo_protocol::forge::{CheckoutPrGithubStatus, PullRequestMergeable, gitlab_pipeline_active};
 use paseo_protocol::{
     CheckoutError, CheckoutPrCreateRequestPayload, CheckoutPrCreateResponsePayload,
     CheckoutPrMergeMethod as Method, CheckoutPrMergeRequestPayload, CheckoutPrStatus,
-    OptionalNullable, RequiredNullable, SessionOutboundMessage,
+    CheckoutSetAutoMergeRequestPayload, CheckoutSetAutoMergeResponsePayload, OptionalNullable,
+    RequiredNullable, SessionOutboundMessage,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,7 +25,14 @@ use super::{blocking, response};
 use crate::router::SessionContext;
 
 const AUTO_MERGE: &str = "Direct merge is not available because auto-merge is already enabled";
-const NO_NUMBER: &str = "Unable to determine current change request number for merge";
+
+/// The change request of a checkout, read again just before writing to it.
+struct CurrentPr {
+    target: ForgeTarget,
+    number: String,
+    url: String,
+    status: CheckoutPrStatus,
+}
 
 impl GitRuntimeService {
     // Both Gitea and Forgejo use tea for create and direct merge.
@@ -176,27 +185,149 @@ impl GitRuntimeService {
         .await;
     }
 
-    async fn merge_pr(&self, cwd: &str, method: Method) -> Result<(), CheckoutError> {
+    pub(crate) async fn handle_set_auto_merge(
+        &self,
+        request: Box<CheckoutSetAutoMergeRequestPayload>,
+    ) -> Box<CheckoutSetAutoMergeResponsePayload> {
+        let CheckoutSetAutoMergeRequestPayload {
+            cwd,
+            enabled,
+            merge_method,
+            request_id,
+        } = *request;
+        let resolved = expand_tilde(&cwd);
+        let result = self.set_auto_merge(&resolved, enabled, merge_method).await;
+        if result.is_ok() {
+            self.after_mutation(&resolved, true).await;
+        }
+        Box::new(CheckoutSetAutoMergeResponsePayload {
+            cwd,
+            enabled,
+            success: result.is_ok(),
+            error: RequiredNullable(result.err()),
+            request_id,
+        })
+    }
+
+    async fn current_pr(&self, cwd: &str, operation: &str) -> Result<CurrentPr, CheckoutError> {
+        let missing = || {
+            unknown(format!(
+                "Unable to determine current change request number for {operation}"
+            ))
+        };
         let claim =
             ForgePollClaim::new(self, cwd, self.states().entry(cwd.to_owned()).or_default());
         let fresh = self
             .run_poll(claim, PollMode::Force)
             .await
-            .ok_or_else(|| unknown(NO_NUMBER))?;
+            .ok_or_else(missing)?;
         let pr = fresh
             .forge
             .as_ref()
             .and_then(|f| f.pull_request.as_ref())
-            .ok_or_else(|| unknown(NO_NUMBER))?;
-        let number = pr.number.ok_or_else(|| unknown(NO_NUMBER))?.to_string();
-        let url = pr.url.clone();
-        let status = normalize_pr_status(pr, fresh.forge_id().as_deref());
+            .ok_or_else(missing)?;
+        Ok(CurrentPr {
+            number: pr.number.ok_or_else(missing)?.to_string(),
+            url: pr.url.clone(),
+            status: normalize_pr_status(pr, fresh.forge_id().as_deref()),
+            target: fresh.target.clone(),
+        })
+    }
+
+    async fn set_auto_merge(
+        &self,
+        cwd: &str,
+        enabled: bool,
+        method: Option<Method>,
+    ) -> Result<(), CheckoutError> {
+        let CurrentPr {
+            target,
+            number,
+            url,
+            status,
+        } = self.current_pr(cwd, "auto-merge").await?;
+        let method = match (enabled, method) {
+            (true, None) => {
+                return Err(unknown("mergeMethod is required when enabling auto-merge"));
+            }
+            (false, Some(_)) => {
+                return Err(unknown(
+                    "mergeMethod is not allowed when disabling auto-merge",
+                ));
+            }
+            (_, method) => method,
+        };
+        let inner = self.inner.clone();
+        let path = cwd.to_owned();
+        blocking(move || {
+            let cwd = Path::new(&path);
+            let flag = method.map(|method| format!("--{}", method.as_str()));
+            match &target {
+                ForgeTarget::GitHub { web_host } => {
+                    validate_github_auto_merge(&status, method)?;
+                    let gh = GhCli {
+                        host: web_host,
+                        program: &inner.gh_program,
+                        cwd,
+                    };
+                    let mut args = vec!["pr", "merge", &url];
+                    match &flag {
+                        Some(flag) => args.extend(["--auto", flag]),
+                        None => args.push("--disable-auto"),
+                    }
+                    gh.run(&args).map_err(|e| unknown(e.message()))?;
+                }
+                ForgeTarget::GitLab { web_host } => {
+                    // `glab mr merge --auto-merge=false` merges at once, so cancelling a scheduled
+                    // merge goes through the API.
+                    let cancel = format!(
+                        "projects/:fullpath/merge_requests/{number}/cancel_merge_when_pipeline_succeeds"
+                    );
+                    let mut args = match method {
+                        Some(_) => {
+                            validate_gitlab_auto_merge(&status)?;
+                            vec!["mr", "merge", &number, "--auto-merge", "--yes"]
+                        }
+                        None => vec!["api", "--method", "POST", &cancel],
+                    };
+                    if let Some(flag) = &flag
+                        && !matches!(method, Some(Method::Merge))
+                    {
+                        args.push(flag);
+                    }
+                    gitlab::mr_write(&inner.glab_program, cwd, web_host, &args).map_err(unknown)?;
+                }
+                ForgeTarget::Gitea { .. } => {
+                    return Err(unknown(if enabled {
+                        "enablePullRequestAutoMerge is not supported on Gitea yet"
+                    } else {
+                        "disablePullRequestAutoMerge is not supported on Gitea yet"
+                    }));
+                }
+                _ => {
+                    return Err(unknown(format!(
+                        "No supported forge remote is configured for {path}"
+                    )));
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn merge_pr(&self, cwd: &str, method: Method) -> Result<(), CheckoutError> {
+        let CurrentPr {
+            target,
+            number,
+            url,
+            status,
+        } = self.current_pr(cwd, "merge").await?;
         let inner = self.inner.clone();
         let path = cwd.to_owned();
         blocking(move || {
             let cwd = Path::new(&path);
             let flag = format!("--{}", method.as_str());
-            match &fresh.target {
+            match &target {
                 ForgeTarget::GitHub { web_host } => {
                     validate_github(&status, method)?;
                     let gh = GhCli {
@@ -355,16 +486,101 @@ fn validate_github(status: &CheckoutPrStatus, method: Method) -> Result<(), Chec
     if facts.auto_merge_request.is_some() {
         return Err(unknown(AUTO_MERGE));
     }
-    let allowed = match method {
-        Method::Merge => facts.repository.merge_commit_allowed,
-        Method::Squash => facts.repository.squash_merge_allowed,
-        Method::Rebase => facts.repository.rebase_merge_allowed,
-    };
-    if !allowed {
+    if !github_allows(facts, method) {
         return Err(unknown(format!(
             "Direct merge is not available because {} is disabled",
             method.as_str()
         )));
+    }
+    Ok(())
+}
+
+fn github_allows(facts: &CheckoutPrGithubStatus, method: Method) -> bool {
+    match method {
+        Method::Merge => facts.repository.merge_commit_allowed,
+        Method::Squash => facts.repository.squash_merge_allowed,
+        Method::Rebase => facts.repository.rebase_merge_allowed,
+    }
+}
+
+/// Upstream `assertPullRequestAutoMergeEnableReady` with a method, `…DisableReady` without one.
+fn validate_github_auto_merge(
+    status: &CheckoutPrStatus,
+    method: Option<Method>,
+) -> Result<(), CheckoutError> {
+    const QUEUE: &str = "Auto-merge is not available because this repository uses a merge queue";
+    let facts = status
+        .github
+        .as_ref()
+        .ok_or_else(|| unknown("GitHub auto-merge facts are unavailable for this pull request"))?;
+    let queued = facts.is_merge_queue_enabled || facts.is_in_merge_queue;
+    let enabled = facts.auto_merge_request.is_some();
+    let Some(method) = method else {
+        return match () {
+            () if !enabled => Err(unknown("Auto-merge is not enabled for this pull request")),
+            () if !facts.viewer_can_disable_auto_merge => Err(unknown(
+                "GitHub does not allow this viewer to disable auto-merge",
+            )),
+            () if queued => Err(unknown(QUEUE)),
+            () => Ok(()),
+        };
+    };
+    if facts.merge_state_status.as_deref() != Some("BLOCKED") {
+        return Err(unknown(
+            "GitHub does not report this pull request as blocked for auto-merge",
+        ));
+    }
+    if !facts.viewer_can_enable_auto_merge {
+        return Err(unknown(
+            "GitHub does not allow this viewer to enable auto-merge",
+        ));
+    }
+    if !facts.repository.auto_merge_allowed {
+        return Err(unknown("Auto-merge is disabled for this repository"));
+    }
+    if !github_allows(facts, method) {
+        return Err(unknown(format!(
+            "Auto-merge is not available because {} is disabled",
+            method.as_str()
+        )));
+    }
+    if enabled {
+        return Err(unknown(
+            "Auto-merge is already enabled for this pull request",
+        ));
+    }
+    if queued {
+        return Err(unknown(QUEUE));
+    }
+    if status.mergeable == PullRequestMergeable::Conflicting {
+        return Err(unknown(
+            "Auto-merge is not available because this pull request has conflicts",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_gitlab_auto_merge(status: &CheckoutPrStatus) -> Result<(), CheckoutError> {
+    let facts = match &status.forge_specific {
+        OptionalNullable::Value(facts) if facts["forge"] == "gitlab" => facts,
+        _ => {
+            return Err(unknown(
+                "GitLab auto-merge facts are unavailable for this merge request",
+            ));
+        }
+    };
+    if facts["mergeWhenPipelineSucceeds"] == true {
+        return Err(unknown(
+            "Auto-merge is already enabled for this merge request",
+        ));
+    }
+    if !facts["pipelineStatus"]
+        .as_str()
+        .is_some_and(gitlab_pipeline_active)
+    {
+        return Err(unknown(
+            "GitLab auto-merge requires an in-progress pipeline; without one the merge would run immediately",
+        ));
     }
     Ok(())
 }

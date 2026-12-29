@@ -1006,8 +1006,14 @@ fn can_merge_pr(git: &GitSummary) -> bool {
                 && (git.base_ref.is_none() || git.behind_of_base == 0)))
 }
 
+/// The host can turn auto-merge on and off.
+pub(crate) fn supports_auto_merge(state: &State) -> bool {
+    state.host_supports("checkoutForgeSetAutoMerge")
+        || state.host_supports("checkoutGithubSetAutoMerge")
+}
+
 /// Upstream primary priority for the actions supported by this desktop.
-pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
+pub(crate) fn primary_git_action(workspace: &Workspace, auto_merge: bool) -> Option<GitAction> {
     let git = workspace.git.as_ref()?;
     if git.is_dirty {
         Some(GitAction::Commit)
@@ -1022,7 +1028,15 @@ pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
                 .filter(|m| git.pr.methods.contains(m))
                 .unwrap_or(git.pr.methods[0]),
         ))
-    } else if !git.on_base && git.pr.enabled && git.pr.url.is_some() {
+    } else if let Some(first) = git.pr.auto_merge_methods.first().filter(|_| auto_merge) {
+        Some(GitAction::EnableAutoMerge(
+            git.pr
+                .preferred
+                .filter(|m| git.pr.auto_merge_methods.contains(m))
+                .unwrap_or(*first),
+        ))
+    } else if (!git.on_base || git.pr.auto_merge_enabled) && git.pr.enabled && git.pr.url.is_some()
+    {
         Some(GitAction::ViewPr)
     } else if !git.on_base
         && git.pr.url.is_none()
@@ -1045,6 +1059,7 @@ pub(crate) fn secondary_git_actions(
     git: &GitSummary,
 ) -> impl Iterator<Item = GitAction> {
     use GitAction::*;
+    let auto_merge = supports_auto_merge(state) && !git.on_base;
     [
         Some(Pull),
         Some(Push),
@@ -1070,6 +1085,15 @@ pub(crate) fn secondary_git_actions(
             .map(MergePr),
     )
     .chain(
+        git.pr
+            .auto_merge_methods
+            .iter()
+            .copied()
+            .map(EnableAutoMerge)
+            .chain(git.pr.auto_merge_enabled.then_some(DisableAutoMerge))
+            .filter(move |_| auto_merge),
+    )
+    .chain(
         [
             git.is_dirty.then_some(Commit),
             state.host_supports("checkoutRefresh").then_some(Refresh),
@@ -1091,7 +1115,13 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
         GitAction::ViewPr => git.pr.url.is_none().then_some("PR機能が無効です"),
         GitAction::MergePr(method) => (!can_merge_pr(git) || !git.pr.methods.contains(&method))
             .then_some("PRをマージできません"),
-        GitAction::Branch(_) | GitAction::Commit | GitAction::SetBase | GitAction::Refresh => None,
+        GitAction::DisableAutoMerge => (!git.pr.can_disable_auto_merge)
+            .then_some("自動マージは有効になっていますが、このアカウントでは無効にできません"),
+        GitAction::Branch(_)
+        | GitAction::EnableAutoMerge(_)
+        | GitAction::Commit
+        | GitAction::SetBase
+        | GitAction::Refresh => None,
         GitAction::MergeLocally | GitAction::UpdateFromBase => {
             if git.base_ref.is_none() {
                 Some("ベースブランチを取得できません")
@@ -1204,6 +1234,13 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
             return;
         }
         GitAction::MergePr(method) => GitRequest::MergePr(method),
+        GitAction::EnableAutoMerge(_) | GitAction::DisableAutoMerge => GitRequest::SetAutoMerge {
+            method: match action {
+                GitAction::EnableAutoMerge(method) => Some(method),
+                _ => None,
+            },
+            legacy: !state.host_supports("checkoutForgeSetAutoMerge"),
+        },
         GitAction::Commit => GitRequest::Commit,
         GitAction::Pull => GitRequest::Pull,
         GitAction::Push => GitRequest::Push,
@@ -1458,14 +1495,20 @@ pub(crate) fn finish_git_action(
         }
         return;
     }
-    if matches!(action, GitAction::CreatePr | GitAction::MergePr(_)) {
+    if matches!(
+        action,
+        GitAction::CreatePr
+            | GitAction::MergePr(_)
+            | GitAction::EnableAutoMerge(_)
+            | GitAction::DisableAutoMerge
+    ) {
         let lang = state.settings.lang();
         if let Some(message) = error {
             state.git_actions.remove(workspace_id);
-            let fallback = if action == GitAction::CreatePr {
-                "PRの作成に失敗しました。"
-            } else {
-                "PRのマージに失敗しました。"
+            let fallback = match action {
+                GitAction::CreatePr => "PRの作成に失敗しました。",
+                GitAction::MergePr(_) => "PRのマージに失敗しました。",
+                _ => action.failure_title(),
             };
             let message = if message.is_empty() {
                 tr(lang, fallback)
@@ -1475,10 +1518,10 @@ pub(crate) fn finish_git_action(
             crate::sidebar_archive::toast(state, message);
             return;
         }
-        if action == GitAction::CreatePr {
-            crate::sidebar_archive::toast(state, tr(lang, action.success_label()));
-        } else {
+        if matches!(action, GitAction::MergePr(_)) {
             state.merge_toast = Some((workspace_id.to_owned(), None));
+        } else {
+            crate::sidebar_archive::toast(state, tr(lang, action.success_label()));
         }
     }
     if action == GitAction::Commit {

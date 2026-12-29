@@ -1953,6 +1953,10 @@ pub enum SessionInboundMessage {
     CheckoutPrCreate(Box<CheckoutPrCreateRequestPayload>),
     #[serde(rename = "checkout_pr_merge_request")]
     CheckoutPrMerge(Box<CheckoutPrMergeRequestPayload>),
+    #[serde(rename = "checkout.forge.set_auto_merge.request")]
+    CheckoutForgeSetAutoMerge(Box<CheckoutSetAutoMergeRequestPayload>),
+    #[serde(rename = "checkout.github.set_auto_merge.request")]
+    CheckoutGithubSetAutoMerge(Box<CheckoutSetAutoMergeRequestPayload>),
     #[serde(rename = "checkout_commit_request")]
     CheckoutCommit(Box<CheckoutCommitRequestPayload>),
     #[serde(rename = "checkout.refresh.request")]
@@ -2889,6 +2893,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout_pr_merge_response")]
     CheckoutPrMergeResponse {
         payload: Box<CheckoutMutationResponsePayload>,
+    },
+    #[serde(rename = "checkout.forge.set_auto_merge.response")]
+    CheckoutForgeSetAutoMergeResponse {
+        payload: Box<CheckoutSetAutoMergeResponsePayload>,
+    },
+    #[serde(rename = "checkout.github.set_auto_merge.response")]
+    CheckoutGithubSetAutoMergeResponse {
+        payload: Box<CheckoutSetAutoMergeResponsePayload>,
     },
     #[serde(rename = "checkout_commit_response")]
     CheckoutCommitResponse {
@@ -5884,6 +5896,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_pr_status_request"
                         | "checkout_pr_create_request"
                         | "checkout_pr_merge_request"
+                        | "checkout.forge.set_auto_merge.request"
+                        | "checkout.github.set_auto_merge.request"
                         | "checkout_commit_request"
                         | "checkout.refresh.request"
                         | "checkout.discard_changes.request"
@@ -6209,6 +6223,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_pr_status_response"
                     | "checkout_pr_create_response"
                     | "checkout_pr_merge_response"
+                    | "checkout.forge.set_auto_merge.response"
+                    | "checkout.github.set_auto_merge.response"
                     | "checkout_commit_response"
                     | "checkout.refresh.response"
                     | "checkout.discard_changes.response"
@@ -6582,6 +6598,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::DiffUnsubscribe(_) => None,
         SessionInboundMessage::CheckoutPrCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutPrMerge(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutForgeSetAutoMerge(payload)
+        | SessionInboundMessage::CheckoutGithubSetAutoMerge(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),

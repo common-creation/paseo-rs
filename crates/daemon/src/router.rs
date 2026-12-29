@@ -1794,6 +1794,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::KillTerminal(_)
         | SessionInboundMessage::CheckoutPrCreate(_)
         | SessionInboundMessage::CheckoutPrMerge(_)
+        | SessionInboundMessage::CheckoutForgeSetAutoMerge(_)
+        | SessionInboundMessage::CheckoutGithubSetAutoMerge(_)
         | SessionInboundMessage::CheckoutCommit(_)
         | SessionInboundMessage::CheckoutSwitchBranch(_)
         | SessionInboundMessage::StashSave(_)
@@ -2010,6 +2012,12 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::GithubSearch(_) => "github_search_request",
         SessionInboundMessage::CheckoutPrCreate(_) => "checkout_pr_create_request",
         SessionInboundMessage::CheckoutPrMerge(_) => "checkout_pr_merge_request",
+        SessionInboundMessage::CheckoutForgeSetAutoMerge(_) => {
+            "checkout.forge.set_auto_merge.request"
+        }
+        SessionInboundMessage::CheckoutGithubSetAutoMerge(_) => {
+            "checkout.github.set_auto_merge.request"
+        }
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
         SessionInboundMessage::CheckoutRefresh { .. } => "checkout.refresh.request",
         SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
@@ -3413,6 +3421,18 @@ fn request_handler(
                 .workspace
                 .git()
                 .handle_pr_merge(&ctx, payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutForgeSetAutoMerge(payload) => {
+            let git = services.workspace.git();
+            let payload = git.handle_set_auto_merge(payload).await;
+            ctx.send_session(SessionOutboundMessage::CheckoutForgeSetAutoMergeResponse { payload })
+                .await;
+        }
+        SessionInboundMessage::CheckoutGithubSetAutoMerge(payload) => {
+            let git = services.workspace.git();
+            let payload = git.handle_set_auto_merge(payload).await;
+            ctx.send_session(SessionOutboundMessage::CheckoutGithubSetAutoMergeResponse { payload })
                 .await;
         }
         SessionInboundMessage::CheckoutCommit(payload) => {

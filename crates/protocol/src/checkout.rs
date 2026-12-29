@@ -347,6 +347,32 @@ pub struct CheckoutPrMergeRequestPayload {
     pub request_id: String,
 }
 
+/// `checkout.forge.set_auto_merge.request` and its legacy GitHub spelling. The daemon requires a
+/// method to enable auto-merge and rejects one when disabling it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutSetAutoMergeRequestPayload {
+    pub cwd: String,
+    pub enabled: bool,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub merge_method: Option<CheckoutPrMergeMethod>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutSetAutoMergeResponsePayload {
+    pub cwd: String,
+    pub enabled: bool,
+    pub success: bool,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
 /// Shared response for checkout mutations, refresh and stash save/pop.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -863,6 +889,26 @@ mod checkout_pr_actions {
             let message: SessionInboundMessage = serde_json::from_value(wire.clone()).unwrap();
             assert!(matches!(message, SessionInboundMessage::CheckoutPrMerge(_)));
             assert_eq!(request_id(&message), Some("m"));
+            assert_eq!(serde_json::to_value(message).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn auto_merge_messages_round_trip() {
+        for name in ["forge", "github"] {
+            for method in [Some("squash"), None] {
+                let mut wire = json!({"type":format!("checkout.{name}.set_auto_merge.request"),
+                    "cwd":"/repo","enabled":method.is_some(),"requestId":"a"});
+                if let Some(method) = method {
+                    wire["mergeMethod"] = json!(method);
+                }
+                let message: SessionInboundMessage = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(request_id(&message), Some("a"));
+                assert_eq!(serde_json::to_value(message).unwrap(), wire);
+            }
+            let wire = json!({"type":format!("checkout.{name}.set_auto_merge.response"),
+                "payload":{"cwd":"/repo","enabled":true,"success":true,"error":null,"requestId":"a"}});
+            let message: SessionOutboundMessage = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(serde_json::to_value(message).unwrap(), wire);
         }
     }

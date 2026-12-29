@@ -290,6 +290,20 @@ pub struct CheckoutPrAutoMergeRequest {
     pub enabled_by: Option<String>,
 }
 
+/// Whether a GitLab pipeline in `status` still runs (upstream `GITLAB_ACTIVE_PIPELINE_STATUSES`).
+pub fn gitlab_pipeline_active(status: &str) -> bool {
+    matches!(
+        status,
+        "created"
+            | "waiting_for_resource"
+            | "preparing"
+            | "pending"
+            | "running"
+            | "canceling"
+            | "scheduled"
+    )
+}
+
 /// `github.repository` merge policy; absent decodes as all-false.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

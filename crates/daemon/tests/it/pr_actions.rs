@@ -65,9 +65,10 @@ case "$1 $2" in
   "api projects/acme%2Fwidgets") echo '{"default_branch":"main"}'; exit 0 ;;
   "mr list") echo '[{"iid":42,"state":"opened","source_branch":"feature"}]'; exit 0 ;;
   "mr view")
+    if test -f "$dir/mr"; then cat "$dir/mr"; exit 0; fi
     echo '{"iid":42,"title":"Widgets","state":"opened","web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42","source_branch":"feature","target_branch":"main","detailed_merge_status":"mergeable"}'
     exit 0 ;;
-  "mr merge") printf '%s\n' "$@" >> "$dir/argv"; exit 0 ;;
+  "mr merge" | "api --method") printf '%s\n' "$@" >> "$dir/argv"; exit 0 ;;
   "mr create") ;;
   *) exit 1 ;;
 esac
@@ -306,5 +307,117 @@ async fn gitea_create_and_merge() {
     assert_eq!(
         fs::read_to_string(dir.path().join("argv")).unwrap(),
         "pr\nmerge\n42\n--style\nsquash\n--login\ngitea.com\n--repo\nacme/widgets\n"
+    );
+}
+
+async fn set_auto_merge(dir: &Path, host: &str, rpc: &str, method: Option<&str>) -> Value {
+    let mut message = json!({"type":format!("checkout.{rpc}.set_auto_merge.request"),
+        "enabled":method.is_some()});
+    if let Some(method) = method {
+        message["mergeMethod"] = json!(method);
+    }
+    let reply = request(
+        dir,
+        host,
+        message,
+        &format!("checkout.{rpc}.set_auto_merge.response"),
+    )
+    .await;
+    assert_eq!(reply["enabled"], method.is_some(), "{reply}");
+    reply
+}
+
+#[tokio::test]
+async fn github_auto_merge_is_enabled_and_disabled() {
+    for (rpc, method, enabled_at, flags) in [
+        ("forge", Some("squash"), Value::Null, "--auto\n--squash\n"),
+        ("github", Some("squash"), Value::Null, "--auto\n--squash\n"),
+        (
+            "forge",
+            None,
+            json!({"enabledAt":"2026-01-01T00:00:00Z"}),
+            "--disable-auto\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = json!({"data":{"repository":{
+            "autoMergeAllowed":true,"squashMergeAllowed":true,
+            "pullRequest":{"mergeStateStatus":"BLOCKED","autoMergeRequest":enabled_at,
+                "viewerCanEnableAutoMerge":true,"viewerCanDisableAutoMerge":true}
+        }}});
+        fs::write(dir.path().join("facts"), facts.to_string()).unwrap();
+        let reply = set_auto_merge(dir.path(), "github.com", rpc, method).await;
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply.get("error"), Some(&Value::Null));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("argv")).unwrap(),
+            format!("pr\nmerge\nhttps://github.com/acme/widgets/pull/7\n{flags}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn github_auto_merge_is_refused_when_the_pr_is_not_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let facts = json!({"data":{"repository":{
+        "autoMergeAllowed":true,"squashMergeAllowed":true,
+        "pullRequest":{"mergeStateStatus":"CLEAN","viewerCanEnableAutoMerge":true}
+    }}});
+    fs::write(dir.path().join("facts"), facts.to_string()).unwrap();
+    let reply = set_auto_merge(dir.path(), "github.com", "forge", Some("squash")).await;
+    assert_eq!(reply["success"], false, "{reply}");
+    assert_eq!(
+        reply["error"]["message"],
+        "GitHub does not report this pull request as blocked for auto-merge"
+    );
+    assert!(!dir.path().join("argv").exists());
+}
+
+#[tokio::test]
+async fn gitlab_auto_merge_waits_for_the_pipeline() {
+    let mr = |status: &str, scheduled: bool| {
+        json!({"iid":42,"title":"Widgets","state":"opened",
+            "web_url":"https://gitlab.com/acme/widgets/-/merge_requests/42",
+            "source_branch":"feature","target_branch":"main",
+            "detailed_merge_status":"ci_still_running",
+            "merge_when_pipeline_succeeds":scheduled,
+            "head_pipeline":{"id":1,"status":status,"web_url":"https://gitlab.com/p/1"}})
+        .to_string()
+    };
+    for (status, scheduled, method, argv) in [
+        (
+            "running",
+            false,
+            Some("rebase"),
+            Some("mr\nmerge\n42\n--auto-merge\n--yes\n--rebase\n"),
+        ),
+        (
+            "running",
+            true,
+            None,
+            Some(
+                "api\n--method\nPOST\nprojects/:fullpath/merge_requests/42/cancel_merge_when_pipeline_succeeds\n",
+            ),
+        ),
+        ("success", false, Some("merge"), None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("mr"), mr(status, scheduled)).unwrap();
+        let reply = set_auto_merge(dir.path(), "gitlab.com", "forge", method).await;
+        assert_eq!(reply["success"], argv.is_some(), "{reply}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("argv")).ok().as_deref(),
+            argv
+        );
+    }
+}
+
+#[tokio::test]
+async fn gitea_auto_merge_is_not_supported() {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = set_auto_merge(dir.path(), "gitea.com", "forge", Some("merge")).await;
+    assert_eq!(
+        reply["error"]["message"],
+        "enablePullRequestAutoMerge is not supported on Gitea yet"
     );
 }

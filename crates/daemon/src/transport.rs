@@ -1503,6 +1503,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("githubCheckDetails".to_owned(), Value::Bool(true)),
                 ("forgeCheckDetails".to_owned(), Value::Bool(true)),
                 ("forgeSearch".to_owned(), Value::Bool(true)),
+                ("checkoutForgeSetAutoMerge".to_owned(), Value::Bool(true)),
+                ("checkoutGithubSetAutoMerge".to_owned(), Value::Bool(true)),
                 ("daemonDiagnostics".to_owned(), Value::Bool(true)),
                 ("agentDetach".to_owned(), Value::Bool(true)),
                 ("providerSubagents".to_owned(), Value::Bool(true)),

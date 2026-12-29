@@ -13,7 +13,7 @@ use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::sidebar_actions::{
     choose_editor, git_action_unavailable, open_in_editor, open_targets, preferred_target,
-    primary_git_action, run_git_action, secondary_git_actions,
+    primary_git_action, run_git_action, secondary_git_actions, supports_auto_merge,
 };
 use crate::state::{
     EditorTarget, GitAction, GitActionStatus, ShellMenu, State, Workspace, set_open_menu,
@@ -166,7 +166,10 @@ fn git_icon(action: GitAction) -> &'static Icon {
         GitAction::Push => &icons::UPLOAD,
         GitAction::PullAndPush => &icons::ARROW_DOWN_UP,
         GitAction::CreatePr | GitAction::ViewPr => &icons::GIT_BRANCH,
-        GitAction::MergeLocally | GitAction::MergePr(_) => &icons::GIT_MERGE,
+        GitAction::MergeLocally
+        | GitAction::MergePr(_)
+        | GitAction::EnableAutoMerge(_)
+        | GitAction::DisableAutoMerge => &icons::GIT_MERGE,
         GitAction::UpdateFromBase => &icons::GIT_BRANCH,
         GitAction::SetBase | GitAction::Refresh => &icons::ROTATE_CW,
     }
@@ -335,7 +338,7 @@ fn git_split(
 ) -> Option<El> {
     let lang = state.settings.lang();
     let git = workspace.git.as_ref()?;
-    let primary = primary_git_action(workspace);
+    let primary = primary_git_action(workspace, supports_auto_merge(state));
     let progress = state.git_actions.get(&workspace.id);
     let pending = progress.is_some_and(|entry| entry.status == GitActionStatus::Pending);
     let caption = |action: GitAction| match progress {
@@ -516,7 +519,13 @@ fn git_split(
             .separator();
     }
     for action in secondary_git_actions(state, git) {
-        if matches!(action, GitAction::UpdateFromBase | GitAction::Refresh) {
+        if matches!(
+            action,
+            GitAction::UpdateFromBase
+                | GitAction::Refresh
+                | GitAction::EnableAutoMerge(crate::state::PrMethod::Squash)
+                | GitAction::DisableAutoMerge
+        ) {
             menu = menu.separator();
         }
         let item = MenuItem::new(caption(action)).key(format!("changes-menu-{}", action.key()));

@@ -9272,6 +9272,8 @@ async fn run_connected(
                                     match &message {
                                         SessionOutboundMessage::CheckoutPrCreateResponse { payload } => directory.prs.refresh(&payload.cwd),
                                         SessionOutboundMessage::CheckoutPrMergeResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                        SessionOutboundMessage::CheckoutForgeSetAutoMergeResponse { payload }
+                                        | SessionOutboundMessage::CheckoutGithubSetAutoMergeResponse { payload } => directory.prs.refresh(&payload.cwd),
                                         _ => {}
                                     }
                                     if let Some(follow_up) = observed.follow_up
@@ -19838,7 +19840,7 @@ mod sidebar_projection_tests {
             Some("refs/remotes/origin/main")
         );
         assert_eq!(
-            crate::sidebar_actions::primary_git_action(&directory_snapshot(&directory)[0]),
+            crate::sidebar_actions::primary_git_action(&directory_snapshot(&directory)[0], true),
             Some(GitAction::Push)
         );
 
