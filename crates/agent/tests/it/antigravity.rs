@@ -10,6 +10,7 @@ use paseo_agent::providers::{
     ResolvedProviderConfig, discover_provider_catalog, read_importable_session,
     resolve_provider_registry,
 };
+use paseo_agent::{ClaudeError, ClaudeProcessState};
 use paseo_protocol::AgentStreamEvent;
 use serde_json::{Value, json};
 
@@ -47,9 +48,23 @@ def options():
         found.append(select("effort", "thought_level", level, LEVELS[model]))
     return found
 
+def finish(status="completed"):
+    send(update("tool_call_update", toolCallId="job", status=status), say("done"), update("usage_update", used=1, size=2))
+
+def ask(id):
+    send({"id": id, "method": "elicitation/create", "params": {
+        "sessionId": "a", "mode": "form", "message": "Which one?", "requestedSchema": {
+            "type": "object", "properties": {"answer": {"type": "string", "title": "Answer", "description": "Which one?"}}, "required": ["answer"]}}})
+
 for line in sys.stdin:
     message = json.loads(line)
     id, method, params = message.get("id"), message.get("method"), message.get("params")
+    if method is None:
+        if id == 900:
+            send(say(message["result"]["content"]["answer"]))
+            finish()
+            ask(901)
+        continue
     if method == "initialize":
         send({"id": id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
               "agentInfo": {"name": "Antigravity ACP Server", "version": version}}})
@@ -85,6 +100,22 @@ for line in sys.stdin:
         else:
             level = params["value"]
         send({"id": id, "result": {"configOptions": options()}})
+    elif method == "session/prompt" and "FAKE_BACKGROUND" in os.environ:
+        text = params["prompt"][0]["text"]
+        answer = {"id": id, "result": {"stopReason": "end_turn"}}
+        if text == "daemon":
+            job = update("tool_call", toolCallId="job", name="run_command", title="Serve", status="in_progress",
+                         rawInput={"CommandLine": "serve", "IsDaemon": True})
+            send(job, answer)
+        elif text == "go":
+            job = update("tool_call", toolCallId="job", name="run_command", title="Run", status="in_progress",
+                         rawInput={"CommandLine": "sleep 10"})
+            send(job, answer)
+        elif text == "refuse":
+            send({"id": id, "error": {"code": -32000, "message": "Not now"}})
+        elif text == "ask":
+            send(answer)
+            ask(900)
     elif method == "session/prompt":
         steps = {"steps": [{"title": "Build", "status": "done"}]}
         send(
@@ -317,4 +348,98 @@ async fn a_new_model_brings_its_own_level() {
         assert!(!config.controls.is_empty());
     }
     session.close().await.unwrap();
+}
+
+/// A session with a turn that waits for a job after the agent answered.
+async fn waiting(dir: &Path) -> AcpAgentSession {
+    let mut background = spec(dir, "1.5.15");
+    background.env.insert("FAKE_BACKGROUND".into(), "1".into());
+    let start = AcpAgentSession::start(background, AcpFlavor::Antigravity);
+    let mut session = start.await.unwrap();
+    let steered = session.steer("early".into()).await;
+    assert!(matches!(steered, Err(ClaudeError::CannotSteer { .. })));
+    session.send_prompt("go".into()).await.unwrap();
+    // The answer comes right after the job, and nothing tells of it.
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if session.steer("refuse".into()).await.is_ok() {
+            return session;
+        }
+    }
+    panic!("the turn does not wait");
+}
+
+#[tokio::test]
+async fn a_turn_goes_on_while_a_job_runs_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = waiting(dir.path()).await;
+    let mut asked = 0;
+    let mut rows = Vec::new();
+    loop {
+        match next(&mut session).await {
+            AgentStreamEvent::Timeline { item, .. } => {
+                let row = json!(item);
+                if row["type"] == "notification" {
+                    session.steer("ask".into()).await.unwrap();
+                }
+                let said = [&row["message"], &row["text"], &row["status"]];
+                rows.push(said.into_iter().find_map(Value::as_str).unwrap().to_owned());
+            }
+            AgentStreamEvent::PermissionRequested { request, .. } => {
+                // The second question comes after the job, and keeps the turn open by itself.
+                asked += 1;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let answer = serde_json::from_value(json!({
+                    "behavior": "allow",
+                    "updatedInput": {"answers": {"Answer": "this"}},
+                }));
+                session
+                    .respond_permission(&request.id, answer.unwrap())
+                    .await
+                    .unwrap();
+            }
+            AgentStreamEvent::TurnCompleted { .. } => break,
+            AgentStreamEvent::TurnFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(asked, 2);
+    let refused = "Follow-up prompt failed\nNot now";
+    assert_eq!(rows, ["running", refused, "this", "completed", "done"]);
+    let steered = session.steer("late".into()).await;
+    assert!(matches!(steered, Err(ClaudeError::CannotSteer { .. })));
+
+    // Nobody waits for a daemon. Its row ends with the turn.
+    session.send_prompt("daemon".into()).await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        match next(&mut session).await {
+            AgentStreamEvent::Timeline { item, .. } => seen.push(json!(item)["status"].clone()),
+            AgentStreamEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(seen, ["running", "completed"]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_a_turn_that_waits_ends_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = waiting(dir.path()).await;
+    session.interrupt().await.unwrap();
+    let mut seen = Vec::new();
+    while let Some(event) = session.next_event().await {
+        match event {
+            AgentStreamEvent::Timeline { item, .. } => seen.push(json!(item)["status"].clone()),
+            AgentStreamEvent::TurnCanceled { turn_id, .. } => seen.push(json!(turn_id.is_some())),
+            _ => {}
+        }
+    }
+    seen.retain(|row| !row.is_null());
+    assert_eq!(seen, [json!("running"), json!("canceled"), json!(true)]);
+    assert!(matches!(
+        session.process_state(),
+        ClaudeProcessState::Exited { code: Some(0), .. }
+    ));
 }

@@ -9520,7 +9520,12 @@ async fn relaunch_after_interrupt(
     session: &mut ProviderSession,
 ) -> Result<(), String> {
     approvals::drop_unanswered(&inner, agent_id, session).await;
-    if !config::restart_needed(&inner, agent_id).await {
+    // A provider can only stop some turns by ending its session.
+    let ended = matches!(
+        session.process_state(),
+        ClaudeProcessState::Exited { code: Some(0), .. }
+    );
+    if !ended && !config::restart_needed(&inner, agent_id).await {
         return Ok(());
     }
     on_heap(|| settle_and_relaunch(inner, agent_id, session)).await

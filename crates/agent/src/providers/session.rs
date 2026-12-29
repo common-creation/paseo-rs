@@ -470,7 +470,7 @@ impl ProviderSession {
     /// Whether the provider can take a prompt into a running turn. It can still refuse one.
     pub fn can_steer(&self) -> bool {
         match self {
-            Self::Acp(_) => false,
+            Self::Acp(s) => s.can_steer(),
             Self::Plugin(s) => s.can_steer(),
             _ => true,
         }
@@ -492,12 +492,7 @@ impl ProviderSession {
             Self::Plugin(s) => s.steer(input).await,
             Self::OpenCode2(s) => s.steer(input).await,
             Self::OpenCode(s) => s.steer(&input).await,
-            Self::Acp(_) => Err(ClaudeError::CannotSteer {
-                reason: format!(
-                    "Provider '{}' does not support steering",
-                    self.provider_id()
-                ),
-            }),
+            Self::Acp(s) => s.steer(input).await,
         }
     }
 

@@ -9,8 +9,8 @@ use std::time::Duration;
 use paseo_protocol::{
     AgentCapabilityFlags, AgentMode, AgentModelDefinition, AgentOptionControl,
     AgentPermissionResponse, AgentSelectOption, AgentSlashCommand, AgentStreamEvent,
-    AgentTimelineItem, McpToolIdentity, PermissionRequestKind, ProviderSessionConfig,
-    SlashCommandKind, ToolCallStatus,
+    AgentTimelineItem, McpToolIdentity, NotificationLevel, PermissionRequestKind,
+    ProviderSessionConfig, SlashCommandKind, ToolCallStatus,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -35,7 +35,9 @@ use super::session::{ProviderCatalogData, ProviderLaunchSpec, wrapped_command};
 use super::stdio_rpc::{JsonRpcError, JsonRpcIncoming, JsonRpcProcess};
 use super::stream::{assistant_chunk, merge_update};
 use super::{antigravity, vibe};
+use deferral::Outcome;
 
+mod deferral;
 mod elicitation;
 pub(super) mod import;
 mod probe;
@@ -47,6 +49,7 @@ pub use probe::probe_acp;
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a new Vibe session gets to name its commands, which are listed only once.
 const INITIAL_COMMANDS_TIMEOUT: Duration = Duration::from_secs(1);
 /// The silence that ends a replay which goes on after the answer.
@@ -79,6 +82,7 @@ struct AcpTurn {
     cancelling: bool,
     /// Told when everything that came before the end of the turn was handled.
     handled: Option<oneshot::Sender<()>>,
+    deferral: deferral::Deferral,
 }
 
 enum Asked {
@@ -114,6 +118,8 @@ struct AcpSharedState {
     /// Names the current message of an agent that does not.
     message_id: Option<String>,
     tool_calls: HashMap<String, Value>,
+    /// The calls with a row that still runs.
+    open_tools: HashSet<String>,
     /// The MCP tools behind those calls. Later updates often leave out the name that told.
     mcp_calls: HashMap<String, McpToolIdentity>,
     mcp_servers: Vec<String>,
@@ -134,6 +140,8 @@ pub struct AcpAgentSession {
     capabilities: AgentCapabilityFlags,
     /// Whether the agent can open its sessions again.
     resumable: bool,
+    /// Whether an interrupt ended the session with its turn.
+    retired: bool,
 }
 
 impl AcpAgentSession {
@@ -284,6 +292,7 @@ impl AcpAgentSession {
             assistant_text: String::new(),
             message_id: None,
             tool_calls: HashMap::new(),
+            open_tools: HashSet::new(),
             mcp_calls: HashMap::new(),
             mcp_servers: spec.mcp_servers.keys().cloned().collect(),
             // Vibe has a mode for it, and agents from before that may still have the option.
@@ -361,6 +370,7 @@ impl AcpAgentSession {
                     }
                     JsonRpcIncoming::Answered => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        deferral::answered(&mut st);
                         let handled = st.turn.as_mut().and_then(|turn| turn.handled.take());
                         if let Some(handled) = handled {
                             let _ = handled.send(());
@@ -368,6 +378,11 @@ impl AcpAgentSession {
                     }
                     JsonRpcIncoming::Exited { exit_code, stderr } => {
                         let mut st = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut message = format!("{provider_bg} process exited");
+                        if !stderr.is_empty() {
+                            message = format!("{message}: {stderr}");
+                        }
+                        deferral::failed(&st, message);
                         if !matches!(st.process_state, ClaudeProcessState::Closing) {
                             st.process_state = if exit_code.unwrap_or(0) == 0 && stderr.is_empty() {
                                 ClaudeProcessState::Exited {
@@ -399,6 +414,7 @@ impl AcpAgentSession {
             turn_task: None,
             capabilities: default_provider_capabilities(),
             resumable: supports_load || supports_resume,
+            retired: false,
         };
 
         if flavor == AcpFlavor::MistralVibe {
@@ -504,6 +520,9 @@ impl AcpAgentSession {
     }
 
     pub async fn next_event(&mut self) -> Option<AgentStreamEvent> {
+        if self.retired {
+            return self.try_next_event();
+        }
         if let Some(ev) = self.event_buf.pop_front() {
             return Some(ev);
         }
@@ -516,18 +535,7 @@ impl AcpAgentSession {
             actual: "missing session_id".to_owned(),
         })?;
         let turn_id = new_id();
-        let (text, images) = extract_prompt_parts(&input);
-        let mut content = Vec::new();
-        if !text.is_empty() {
-            content.push(json!({ "type": "text", "text": text }));
-        }
-        for (mime_type, data) in images {
-            content.push(json!({
-                "type": "image",
-                "mimeType": mime_type,
-                "data": data,
-            }));
-        }
+        let content = prompt_content(&input);
         let (handled_tx, handled_rx) = oneshot::channel();
         {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -541,6 +549,7 @@ impl AcpAgentSession {
                 id: turn_id.clone(),
                 cancelling: false,
                 handled: Some(handled_tx),
+                deferral: deferral::Deferral::default(),
             });
         }
         let _ = self
@@ -558,7 +567,7 @@ impl AcpAgentSession {
                 .request_unbounded_in_order(
                     "session/prompt",
                     json!({
-                        "sessionId": session_id,
+                        "sessionId": &session_id,
                         "prompt": content,
                     }),
                 )
@@ -568,58 +577,139 @@ impl AcpAgentSession {
                 let _ = handled_rx.await;
             }
 
-            let (last_assistant, sid) = {
+            let failure = || {
+                let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                executor_failure(flavor, &st.assistant_text).map(|message| Outcome::Failed {
+                    message,
+                    code: Some("executor_error".to_owned()),
+                })
+            };
+            let outcome = match result {
+                Ok(res) => match res["stopReason"].as_str().unwrap_or("end_turn") {
+                    "cancelled" => Outcome::Canceled,
+                    "end_turn" => {
+                        let mut failed = failure();
+                        let mut outcome = Outcome::Completed;
+                        let waits = if failed.is_none() {
+                            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            deferral::begin(&mut st, flavor)
+                        } else {
+                            None
+                        };
+                        if let Some(signals) = waits {
+                            let notice = |message: String| {
+                                let level = NotificationLevel::Error;
+                                let message = format!("Follow-up prompt failed\n{message}");
+                                let item = AgentTimelineItem::Notification { level, message };
+                                let _ = tx.send(timeline_event(&provider, item));
+                            };
+                            let wait =
+                                deferral::wait(signals, &rpc, &shared, flavor, &session_id, notice);
+                            outcome = wait.await;
+                            if matches!(outcome, Outcome::Completed) {
+                                failed = failure();
+                            }
+                        }
+                        failed.unwrap_or(outcome)
+                    }
+                    _ => Outcome::Completed,
+                },
+                Err(err) => Outcome::Failed {
+                    code: err.code.map(|c| c.to_string()),
+                    message: error_text(flavor, err),
+                },
+            };
+
+            {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let last = st.assistant_text.clone();
-                let sid = st.session_id.clone();
                 if matches!(st.process_state, ClaudeProcessState::InTurn { .. }) {
                     st.process_state = ClaudeProcessState::Ready {
-                        session_id: sid.clone(),
+                        session_id: st.session_id.clone(),
                     };
                 }
                 st.turn.take_if(|turn| turn.id == turn_id_bg);
-                (last, sid)
-            };
-            let _ = sid;
-            withdraw_permissions(&provider, &rpc, &shared, &tx, Some(&turn_id_bg)).await;
-
-            match result {
-                Ok(res) => {
-                    let stop_reason = res
-                        .get("stopReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("end_turn");
-                    if stop_reason == "cancelled" {
-                        let _ = tx.send(turn_canceled(&provider, Some(turn_id_bg), "interrupted"));
-                    } else if flavor == AcpFlavor::Antigravity
-                        && stop_reason == "end_turn"
-                        && let Some(err_msg) = detect_antigravity_executor_error(&last_assistant)
-                    {
-                        let _ = tx.send(turn_failed(
-                            &provider,
-                            Some(turn_id_bg),
-                            err_msg,
-                            Some("executor_error".to_owned()),
-                        ));
-                    } else {
-                        let _ = tx.send(turn_completed(&provider, Some(turn_id_bg)));
-                    }
-                }
-                Err(err) => {
-                    let code = err.code.map(|c| c.to_string());
-                    let message = error_text(flavor, err);
-                    let _ = tx.send(turn_failed(&provider, Some(turn_id_bg), message, code));
+                for item in end_tools(&mut st, flavor, &outcome) {
+                    let _ = tx.send(timeline_event(&provider, item));
                 }
             }
+            withdraw_permissions(&provider, &rpc, &shared, &tx, Some(&turn_id_bg)).await;
+
+            let turn = Some(turn_id_bg);
+            let _ = tx.send(match outcome {
+                Outcome::Completed => turn_completed(&provider, turn),
+                Outcome::Canceled => turn_canceled(&provider, turn, "interrupted"),
+                Outcome::Failed { message, code } => turn_failed(&provider, turn, message, code),
+            });
         }));
 
         Ok(turn_id)
+    }
+
+    /// Whether the agent can take a prompt into a turn, which it does only while the turn waits
+    /// for its tools.
+    pub fn can_steer(&self) -> bool {
+        self.flavor == AcpFlavor::Antigravity
+    }
+
+    pub async fn steer(&mut self, input: ClaudePromptInput) -> Result<String, ClaudeError> {
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if deferral::steer(&mut st, prompt_content(&input)) {
+            return Ok(new_id());
+        }
+        Err(ClaudeError::CannotSteer {
+            reason: format!(
+                "Provider '{}' can only steer while it waits for background tools",
+                self.provider_id
+            ),
+        })
+    }
+
+    /// Ends the session together with a turn that waits. ACP does not tell when an agent stopped
+    /// what goes on after its answer.
+    async fn retire(&mut self, session_id: &str) {
+        for task in [self.turn_task.take(), self.bg_task.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+        let cancel = json!({ "sessionId": session_id });
+        let cancel = self.rpc.notify("session/cancel", cancel);
+        let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel).await;
+        self.withdraw_permissions(None).await;
+        self.rpc.close().await;
+
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.process_state = ClaudeProcessState::Exited {
+            code: Some(0),
+            signal: None,
+        };
+        let turn = st.turn.take().map(|turn| turn.id);
+        for item in end_tools(&mut st, self.flavor, &Outcome::Canceled) {
+            let _ = self.events_tx.send(timeline_event(&self.provider_id, item));
+        }
+        let ended = turn_canceled(&self.provider_id, turn, "interrupted");
+        let _ = self.events_tx.send(ended);
+        drop(st);
+        self.retired = true;
     }
 
     pub async fn interrupt(&mut self) -> Result<ClaudeInterruptReceipt, ClaudeError> {
         let Some(session_id) = self.session_id() else {
             return Ok(ClaudeInterruptReceipt::default());
         };
+        let waits = {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let waits = deferral::is_waiting(&st);
+            if waits && let Some(turn) = &mut st.turn {
+                turn.cancelling = true;
+            }
+            waits
+        };
+        if waits {
+            Box::pin(self.retire(&session_id)).await;
+            return Ok(ClaudeInterruptReceipt::default());
+        }
         let turn_id = {
             let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             st.turn.as_mut().map(|turn| {
@@ -656,6 +746,7 @@ impl AcpAgentSession {
             .ok_or_else(|| ClaudeError::UnknownPermission {
                 id: request_id.to_owned(),
             })?;
+        deferral::changed(&self.shared.lock().unwrap_or_else(|e| e.into_inner()));
         let answer = match &pending.asked {
             Asked::Form(form) => form.answer(&response),
             Asked::Tool(options) => {
@@ -1350,6 +1441,19 @@ fn initialize_params(rpc: &JsonRpcProcess) -> Value {
     })
 }
 
+fn prompt_content(input: &ClaudePromptInput) -> Vec<Value> {
+    let (text, images) = extract_prompt_parts(input);
+    let text = (!text.is_empty()).then(|| json!({ "type": "text", "text": text }));
+    let images = images.into_iter().map(|(mime_type, data)| {
+        json!({
+            "type": "image",
+            "mimeType": mime_type,
+            "data": data,
+        })
+    });
+    text.into_iter().chain(images).collect()
+}
+
 fn error_text(flavor: AcpFlavor, error: JsonRpcError) -> String {
     match vibe::sign_in_message(&error) {
         Some(message) if flavor == AcpFlavor::MistralVibe => message.to_owned(),
@@ -1591,6 +1695,7 @@ fn handle_session_update(
             let message_id = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                 st.assistant_text.push_str(chunk);
+                deferral::spoke(&mut st, true);
                 match update["messageId"].as_str().filter(|id| !id.is_empty()) {
                     Some(id) => {
                         st.message_id = None;
@@ -1611,13 +1716,16 @@ fn handle_session_update(
                 return;
             }
             let _ = tx.send(timeline_event(provider, reasoning_item(chunk.to_owned())));
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            deferral::spoke(&mut st, false);
         }
         "tool_call" | "tool_call_update" => {
             let id = update["toolCallId"].as_str().unwrap_or("tool");
             // Updates carry only the fields that changed.
-            let (call, mcp) = {
+            let item = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let st = &mut *st;
+                let before = st.tool_calls.get(id).cloned().unwrap_or(Value::Null);
                 let call = st
                     .tool_calls
                     .entry(id.to_owned())
@@ -1630,11 +1738,24 @@ fn handle_session_update(
                 if let Some(mcp) = mcp_tool(flavor, update, call, &st.mcp_servers) {
                     st.mcp_calls.insert(id.to_owned(), mcp);
                 }
-                (call.clone(), st.mcp_calls.get(id).cloned())
+                let item = tool_item(flavor, call, st.mcp_calls.get(id).cloned());
+                let open = matches!(
+                    &item,
+                    Some(AgentTimelineItem::ToolCall {
+                        status: ToolCallStatus::Running,
+                        ..
+                    })
+                );
+                deferral::tool_changed(st, flavor, id, &before, open);
+                item
             };
-            if let Some(item) = tool_item(flavor, &call, mcp) {
+            if let Some(item) = item {
                 let _ = tx.send(timeline_event(provider, item));
             }
+        }
+        "usage_update" => {
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            deferral::reported_usage(&mut st, flavor);
         }
         "plan" => {
             let _ = tx.send(timeline_event(provider, plan_item(update)));
@@ -1759,6 +1880,30 @@ fn ask_form(
     st.pending_permissions.insert(request_id, pending);
     let _ = tx.send(event);
     None
+}
+
+/// Ends the rows of the tools that still run at the end of a turn.
+fn end_tools(
+    state: &mut AcpSharedState,
+    flavor: AcpFlavor,
+    outcome: &Outcome,
+) -> Vec<AgentTimelineItem> {
+    let (ended, reason) = match outcome {
+        Outcome::Completed => (ToolCallStatus::Completed, Value::Null),
+        Outcome::Canceled => (ToolCallStatus::Canceled, Value::Null),
+        Outcome::Failed { .. } => (ToolCallStatus::Failed, json!({"message": "Turn failed"})),
+    };
+    let open = std::mem::take(&mut state.open_tools);
+    let rows = open.iter().filter_map(|id| {
+        let mcp = state.mcp_calls.get(id).cloned();
+        let mut item = tool_item(flavor, state.tool_calls.get(id)?, mcp)?;
+        if let AgentTimelineItem::ToolCall { status, error, .. } = &mut item {
+            *status = ended;
+            error.clone_from(&reason);
+        }
+        Some(item)
+    });
+    rows.collect()
 }
 
 fn is_cancelling(state: &AcpSharedState) -> bool {
@@ -1908,6 +2053,13 @@ fn select_permission_option(options: &[Value], allow: bool) -> Option<String> {
     } else {
         None
     }
+}
+
+/// An error that the agent tells as the end of its reply.
+fn executor_failure(flavor: AcpFlavor, text: &str) -> Option<String> {
+    (flavor == AcpFlavor::Antigravity)
+        .then(|| detect_antigravity_executor_error(text))
+        .flatten()
 }
 
 fn is_relayed_subagent_tool_call(id: &str) -> bool {
