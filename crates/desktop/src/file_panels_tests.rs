@@ -12,6 +12,7 @@ const PANEL: &str = "plugin:local-notes/notes";
 fn panel(id: &str, extensions: &[&str], filenames: &[&str]) -> PluginFilePanel {
     let owned = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
     PluginFilePanel {
+        min_width: None,
         id: id.into(),
         title: "Notes".into(),
         icon: None,
@@ -93,6 +94,26 @@ fn shows(rt: &Runtime<State>, expected: &str) -> bool {
 fn shown_panel(rt: &Runtime<State>, path: &str) -> String {
     let resolution = rt.state.file_resolution(path).unwrap();
     resolution.panel.unwrap().id()
+}
+
+#[test]
+fn a_files_panel_widens_the_explorer() {
+    use crate::explorer::ExplorerTab;
+
+    let (mut rt, _rx) = runtime();
+    open(&mut rt, "a.memo", FileKind::Text);
+    let state = &mut rt.state;
+    state.plugin_runtime_snapshots[0].file_panels.panels[0].min_width = Some(400);
+    assert_eq!(state.explorer_width(1000.), 320.);
+    let tab = ExplorerTab::Slot(state.active_slot().unwrap());
+    let workspace = state.selected_workspace.clone();
+    let pane = state.focused_pane_id().unwrap();
+    state.explorer_open = true;
+    state.move_tab(&workspace, pane, &tab, crate::state::EXPLORER_PANE, None);
+    assert_eq!(state.explorer_tab(), tab);
+    assert_eq!(state.explorer_width(1000.), 400.);
+    state.file_panel_mut("a.memo").unwrap().choice = Choice::Builtin;
+    assert_eq!(state.explorer_width(1000.), 320.);
 }
 
 #[test]

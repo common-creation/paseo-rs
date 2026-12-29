@@ -635,6 +635,55 @@ fn resize_is_only_saved_on_release() {
 }
 
 #[test]
+fn the_explorer_is_resized_for_its_workspace() {
+    let mut state = State::default();
+    state.explorer_open = true;
+    let mut rt = runtime(state);
+    let width = |rt: &rune::Runtime<State>| rt.presented("explorer").unwrap().0[2];
+    let drag = |rt: &mut rune::Runtime<State>, by: f32| {
+        let ([x, y, w, h], _) = rt.presented("explorer-resize").unwrap();
+        let (x, y) = (x + w / 2., y + h / 2.);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + by, y);
+        rt.frame(0.016);
+        let shown = width(rt);
+        assert!(rt.state.explorer_drag_width.is_some());
+        rt.pointer_up(x + by, y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.explorer_drag_width, None);
+        assert_eq!(width(rt), shown);
+        shown
+    };
+    assert_eq!(width(&rt), 320.);
+    assert_eq!(drag(&mut rt, -65.), 385.);
+    // The workspace keeps 360 of the 960 beside the sidebar, and the Explorer 240.
+    assert_eq!(drag(&mut rt, -400.), 600.);
+    assert_eq!(drag(&mut rt, 700.), 240.);
+    assert_eq!(rt.state.explorer_widths["ws-paseo"], 240.);
+    rt.update(|state, _| state.selected_workspace = "ws-plugins".into());
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.016);
+    assert_eq!(width(&rt), 320.);
+}
+
+#[test]
+fn the_sidebar_gives_way_to_the_explorer_in_a_narrow_window() {
+    let mut state = State::default();
+    assert_eq!(state.sidebar_layout.width, 320.);
+    for (window, open, shown) in [(900., false, true), (900., true, false), (920., true, true)] {
+        state.explorer_open = open;
+        assert_eq!(state.sidebar_visible_at(window), shown, "{window}");
+    }
+    // Not while it is dragged, and not where the Explorer does not show.
+    state.sidebar_drag_width = Some(320.);
+    assert!(state.sidebar_visible_at(900.));
+    state.sidebar_drag_width = None;
+    state.page = Page::Schedules;
+    assert!(state.sidebar_visible_at(900.));
+}
+
+#[test]
 fn closed_sidebar_retains_connection_on_both_pages() {
     for page in [Page::Workspace, Page::Schedules] {
         let mut state = State::default();

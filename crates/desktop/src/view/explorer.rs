@@ -536,7 +536,7 @@ pub(super) fn panel(
         .h_full();
     let panel = if let Some(available) = available {
         panel
-            .w(docked_width(s, available))
+            .w(s.explorer_width(available))
             .child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
     } else {
         panel.absolute(0., 0.).w_full().fill(t.surface0)
@@ -546,52 +546,43 @@ pub(super) fn panel(
     } else {
         body
     };
-    panel.child(
-        col()
-            .grow(1.)
-            .min_w(0.)
-            .h_full()
-            .child(tab_rail(s, &current, t, kit, layer))
-            .child(pane_drop_target(s, body, EXPLORER_PANE, t)),
-    )
+    panel
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .h_full()
+                .child(tab_rail(s, &current, t, kit, layer))
+                .child(pane_drop_target(s, body, EXPLORER_PANE, t)),
+        )
+        .children(available.map(|available| resize_handle(s, available, t)))
 }
 
-/// How wide the Explorer is beside the workspace.
-pub(super) fn docked_width(s: &State, available: f32) -> f32 {
-    let min_width = match s.explorer_tab() {
-        ExplorerTab::Plugin {
-            plugin_id,
-            panel_id,
-            agent_id,
-            instance,
-        } => s
-            .plugin_panel(
-                &plugin_id,
-                &panel_id,
-                agent_id.as_deref(),
-                &instance,
-                "explorer",
-            )
-            .and_then(|panel| panel.min_width),
-        _ => None,
-    };
-    width(min_width, available)
-}
-
-/// Upstream `resolveExplorerSidebarWidth`: a panel may ask for more than the usual width, which
-/// leaves the workspace at least 360px of the `available` ones.
-fn width(min_width: Option<u32>, available: f32) -> f32 {
-    let wanted = min_width.map_or(320., |width| (width as f32).max(320.));
-    wanted.min((available - 360.).max(320.))
-}
-
-#[test]
-fn a_panel_widens_the_explorer_without_crowding_the_workspace() {
-    assert_eq!(width(None, 1000.), 320.);
-    assert_eq!(width(Some(100), 1000.), 320.);
-    assert_eq!(width(Some(500), 1000.), 500.);
-    assert_eq!(width(Some(900), 1000.), 640.);
-    assert_eq!(width(Some(900), 500.), 320.);
+/// Drags the Explorer's left edge (upstream `useEdgeResize`).
+fn resize_handle(s: &State, available: f32, t: &Theme) -> El {
+    let width = s.explorer_width(available);
+    let minimum = s.explorer_minimum();
+    let clamp = move |width: f32| crate::state::explorer_width(width, minimum, available);
+    el().key("explorer-resize")
+        .role("separator")
+        .label(tr(s.settings.lang(), "エクスプローラーの幅を変更"))
+        .pin(Some(0.), Some(0.), None, Some(0.))
+        .w(10.)
+        .hit()
+        .cursor(rune::Cursor::ResizeEw)
+        .hover_fill(t.interaction_highlight)
+        .claims_drag_axis(true)
+        .on_drag(move |s: &mut State, drag, _| match drag.phase {
+            rune::Phase::Down => drag.data = width,
+            rune::Phase::Move => s.explorer_drag_width = Some(clamp(drag.data - drag.dx)),
+            rune::Phase::Up => {
+                s.explorer_drag_width = None;
+                let next = clamp(drag.data - drag.dx);
+                if !drag.cancelled() && next != drag.data {
+                    s.resize_explorer(next);
+                }
+            }
+        })
 }
 
 /// Why the last file operation failed.

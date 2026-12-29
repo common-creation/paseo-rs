@@ -1128,7 +1128,7 @@ fn explorer_overlay_and_dock_at_compact_breakpoint() {
         } else {
             assert_eq!(
                 (x, panel, content),
-                (left + available - 320., 320., available - 320.)
+                (left + available - 240., 240., available - 240.)
             );
         }
         rt.click("explorer-toggle");

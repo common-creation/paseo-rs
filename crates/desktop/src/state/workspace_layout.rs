@@ -52,6 +52,9 @@ struct Document<T = WorkspaceLayout<Tabs>> {
     /// The Explorer's tabs of the workspaces where they were changed.
     #[serde(default)]
     explorers: BTreeMap<String, ExplorerStrip>,
+    /// The Explorer's width in the workspaces where it was changed.
+    #[serde(default)]
+    explorer_widths: BTreeMap<String, f32>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -359,6 +362,7 @@ impl Document {
                             pull_requests: old.pull_requests,
                             visits: old.visits,
                             explorers: old.explorers,
+                            explorer_widths: old.explorer_widths,
                         };
                     }
                     match result {
@@ -378,6 +382,7 @@ impl Document {
             pull_requests: BTreeSet::new(),
             visits: BTreeMap::new(),
             explorers: BTreeMap::new(),
+            explorer_widths: BTreeMap::new(),
         }
     }
 
@@ -547,6 +552,12 @@ impl State {
                 Some(layout) => layout.explorer.clone(),
                 None => Pane::explorer(),
             };
+            if let Some(width) = store.saved.explorer_widths.get(&key)
+                && width.is_finite()
+                && *width > 0.0
+            {
+                self.explorer_widths.entry(ws.id.clone()).or_insert(*width);
+            }
             // One that was changed since the app opened is more recent.
             if let Some(saved) = store.saved.explorers.get(&key)
                 && !self.explorer_strips.contains_key(&ws.id)
@@ -845,12 +856,18 @@ impl State {
                     .is_none_or(|id| self.workspaces.iter().any(|ws| ws.id == id))
             });
             doc.explorers.retain(|key, _| !key.starts_with(&prefix));
+            doc.explorer_widths
+                .retain(|key, _| !key.starts_with(&prefix));
             for ws in &self.workspaces {
                 let shown = Shown {
                     workspace: &ws.id,
                     browsers: &self.browsers,
                     panels: &self.panel_openings,
                 };
+                if let Some(width) = self.explorer_widths.get(&ws.id) {
+                    let key = format!("{prefix}{}", ws.id);
+                    doc.explorer_widths.insert(key, *width);
+                }
                 let from_tab = |tab: &ExplorerTab| ExplorerTabId::from_tab(tab, &shown);
                 if self.explorer_strips.contains_key(&ws.id) {
                     let saved = ExplorerStrip {
@@ -1386,6 +1403,7 @@ mod tests {
             s.select_explorer_tab(tab);
         }
         s.request_explorer_tabs_close(vec![ExplorerTab::Files], None);
+        s.resize_explorer(410.);
         let wanted = s.explorer_strips[&s.selected_workspace].clone();
         assert_eq!(wanted.tabs.len(), 3);
         s.flush_layout();
@@ -1393,6 +1411,7 @@ mod tests {
         let kept = &s.explorer_strips[&s.selected_workspace];
         assert_eq!(kept.tabs, wanted.tabs);
         assert_eq!(kept.selected, wanted.selected);
+        assert_eq!(s.explorer_width(1000.), 410.);
         // The one of an agent that is gone is not kept.
         let s = restart("agent-review");
         assert_eq!(

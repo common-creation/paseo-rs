@@ -2714,6 +2714,10 @@ pub struct State {
     pub sidebar_open: bool,
     /// Preview only. A cancelled drag leaves the saved preference untouched.
     pub(crate) sidebar_drag_width: Option<f32>,
+    /// The Explorer's width in each workspace where it was changed.
+    pub(crate) explorer_widths: BTreeMap<String, f32>,
+    /// Preview only, as the sidebar's.
+    pub(crate) explorer_drag_width: Option<f32>,
     pub(crate) sidebar_host_search: TextEdit,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
@@ -3259,6 +3263,8 @@ impl Default for State {
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             sidebar_drag_width: None,
+            explorer_widths: BTreeMap::new(),
+            explorer_drag_width: None,
             sidebar_host_search: TextEdit::new(""),
             open_menu: None,
             switcher: None,
@@ -3487,6 +3493,7 @@ impl State {
         self.files.clear();
         self.publish_unsaved();
         self.explorer_strips.clear();
+        self.explorer_widths.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
         };
@@ -5070,6 +5077,7 @@ impl State {
             false
         });
         self.explorer_strips.retain(|id, _| retained(id));
+        self.explorer_widths.retain(|id, _| retained(id));
         self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -8651,8 +8659,85 @@ impl State {
 
     fn sidebar_width_at(&self, width: f32) -> f32 {
         let preferred = self.sidebar_drag_width.unwrap_or(self.sidebar_layout.width);
-        crate::sidebar_layout::visible_width(preferred, width)
+        let sidebar = crate::sidebar_layout::visible_width(preferred, width);
+        // The Explorer and the workspace come before it, once it is let go.
+        let beside = self.page == Page::Workspace
+            && self.explorer_open
+            && self.sidebar_drag_width.is_none()
+            && !crate::view::is_compact(width);
+        if beside && width - sidebar < self.explorer_minimum() + MIN_WORKSPACE_BODY {
+            return 0.0;
+        }
+        sidebar
     }
+
+    /// The least width of the Explorer, which a plugin's panel may raise.
+    pub(crate) fn explorer_minimum(&self) -> f32 {
+        use crate::explorer::ExplorerTab;
+        let asked = match self.explorer_tab() {
+            ExplorerTab::Plugin {
+                plugin_id,
+                panel_id,
+                agent_id,
+                instance,
+            } => self
+                .plugin_panel(
+                    &plugin_id,
+                    &panel_id,
+                    agent_id.as_deref(),
+                    &instance,
+                    "explorer",
+                )
+                .and_then(|panel| panel.min_width),
+            ExplorerTab::Slot(WorkspaceTabSlot::Other(WorkspaceTab::File { path })) => {
+                self.file_panel_min_width(&path)
+            }
+            _ => None,
+        };
+        asked.map_or(MIN_EXPLORER, |width| (width as f32).max(MIN_EXPLORER))
+    }
+
+    /// How wide the Explorer is beside the workspace, which share the `available` width.
+    pub(crate) fn explorer_width(&self, available: f32) -> f32 {
+        let kept = self.explorer_widths.get(&self.selected_workspace).copied();
+        let wanted = self.explorer_drag_width.or(kept);
+        explorer_width(
+            wanted.unwrap_or(EXPLORER_WIDTH),
+            self.explorer_minimum(),
+            available,
+        )
+    }
+
+    pub(crate) fn resize_explorer(&mut self, width: f32) {
+        if self.selected_workspace.is_empty() || !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let workspace = self.selected_workspace.clone();
+        self.explorer_widths.insert(workspace, width);
+        self.mark_layout_dirty();
+    }
+}
+
+/// The Explorer's width where none was chosen.
+pub(crate) const EXPLORER_WIDTH: f32 = 320.0;
+const MIN_EXPLORER: f32 = 240.0;
+/// What the Explorer leaves of the workspace.
+const MIN_WORKSPACE_BODY: f32 = 360.0;
+
+/// Upstream `resolveExplorerSidebarWidth`.
+pub(crate) fn explorer_width(wanted: f32, minimum: f32, available: f32) -> f32 {
+    let maximum = (available - MIN_WORKSPACE_BODY).max(MIN_EXPLORER);
+    wanted.min(maximum).max(minimum.min(maximum))
+}
+
+#[test]
+fn a_panel_widens_the_explorer_without_crowding_the_workspace() {
+    assert_eq!(explorer_width(320., 240., 1000.), 320.);
+    assert_eq!(explorer_width(100., 240., 1000.), 240.);
+    assert_eq!(explorer_width(900., 240., 1000.), 640.);
+    assert_eq!(explorer_width(320., 500., 1000.), 500.);
+    assert_eq!(explorer_width(320., 900., 1000.), 640.);
+    assert_eq!(explorer_width(320., 900., 500.), 240.);
 }
 
 /// Shows or hides the left sidebar.

@@ -151,7 +151,7 @@ pub(crate) fn add_file_panel(
         let nothing = NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()));
         return Ok(nothing.to_js_function(context.realm()).into());
     }
-    crate::host::panel_min_width(&source, &format!("File panel {id}"), context)?;
+    let min_width = crate::host::panel_min_width(&source, &format!("File panel {id}"), context)?;
     let component = source.get(js_string!("Component"), context)?;
     if component_function(&component, context)?.is_none() {
         return Err(kind.not_a_component(&id));
@@ -172,6 +172,7 @@ pub(crate) fn add_file_panel(
                     icon,
                     extensions,
                     filenames,
+                    min_width,
                 },
                 component,
             },

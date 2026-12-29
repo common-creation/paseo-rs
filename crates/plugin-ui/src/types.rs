@@ -246,6 +246,8 @@ pub struct PluginFilePanel {
     /// Without the dot, as registered; matching ignores case.
     pub extensions: Vec<String>,
     pub filenames: Vec<String>,
+    #[serde(default)]
+    pub min_width: Option<u32>,
 }
 
 /// How the daemon addresses a file: `path` as seen from `cwd`.

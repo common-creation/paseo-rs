@@ -538,6 +538,7 @@ mod tests {
         state.page = crate::state::Page::Workspace;
         // Associations of files name the plugin of whichever host.
         let panel = paseo_plugin_ui::PluginFilePanel {
+            min_width: None,
             id: "md".into(),
             title: "Markdown".into(),
             icon: None,

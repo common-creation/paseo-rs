@@ -403,6 +403,14 @@ impl State {
         ))
     }
 
+    /// The least width that the plugin's panel of a file asks for.
+    pub(crate) fn file_panel_min_width(&self, path: &str) -> Option<u32> {
+        match self.file_resolution(path)?.panel? {
+            FilePanel::Plugin(_, panel) => panel.min_width,
+            _ => None,
+        }
+    }
+
     pub(crate) fn file_resolution(&self, path: &str) -> Option<Resolution<'_>> {
         self.resolve_file(path, self.file_tab(path)?)
     }
@@ -1008,6 +1016,7 @@ pub(crate) fn scene(state: &mut State) {
         shortcuts: Default::default(),
     };
     let panel = PluginFilePanel {
+        min_width: None,
         id: "notes".into(),
         title: "リッチ Markdown".into(),
         icon: Some(PluginIcon::Named("FileText".into())),

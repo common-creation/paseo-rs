@@ -1987,7 +1987,7 @@ fn compact_header(state: &State, chrome: Chrome) -> bool {
         center -= state.visible_sidebar_width();
     }
     if state.explorer_open {
-        center -= super::explorer::docked_width(state, center);
+        center -= state.explorer_width(center);
     }
     center < COMPACT_CONTENT_WIDTH
 }

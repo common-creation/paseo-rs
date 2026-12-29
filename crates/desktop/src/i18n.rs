@@ -693,6 +693,7 @@ static EN: &[(&str, &str)] = &[
     ("インポート中...", "Importing..."),
     ("インポート対象の一覧を取得できませんでした: {0}", "import listing task failed: {0}"),
     ("ウィンドウ外の古い履歴", "older history beyond window"),
+    ("エクスプローラーの幅を変更", "Resize Explorer"),
     ("エクスプローラーサイドバー", "Explorer sidebar"),
     ("エクスプローラーサイドバーのファイルをクリックしたとき", "Clicking a file in the Explorer sidebar"),
     ("エクスプローラーサイドバーのプルリクエストをクリックしたとき", "Clicking a pull request in the Explorer sidebar"),
