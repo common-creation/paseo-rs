@@ -215,6 +215,7 @@ impl Fixture {
                 reconnect_max: Duration::from_millis(200),
                 daemon_shutdown_timeout: Duration::from_secs(1),
                 usage_reports: false,
+                ..Default::default()
             },
             Arc::new(|| {}),
         )

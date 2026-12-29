@@ -157,6 +157,7 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

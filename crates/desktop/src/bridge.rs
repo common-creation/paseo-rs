@@ -3852,6 +3852,9 @@ pub enum BridgeEvent {
 }
 
 /// Desktop bridge configuration. Tests pass an explicit temporary home; production uses
+/// How long blocking work may hold up the end of the bridge once the daemon has stopped.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// `PASEO_HOME` with the CLI's raw path semantics.
 #[derive(Clone, Debug)]
 pub struct BridgeOptions {
@@ -3865,8 +3868,14 @@ pub struct BridgeOptions {
     /// them. Tests against a daemon they did not start turn this off, so the host never
     /// fetches the user's real Claude usage.
     pub usage_reports: bool,
-    /// Starts the in-app daemon with the host's integrations.
+    /// Starts the daemon with the host's integrations.
     pub daemon_launcher: Arc<dyn DaemonLauncher>,
+    /// Whether the daemon that this bridge started goes on when the bridge stops. The app sets
+    /// it when it quits.
+    pub keep_daemon: Arc<AtomicBool>,
+    /// The version of the daemon that the launcher starts. One of another version that an earlier
+    /// start of the app left running is replaced. `None` leaves every daemon alone.
+    pub daemon_version: Option<String>,
 }
 
 impl BridgeOptions {
@@ -3887,9 +3896,13 @@ impl Default for BridgeOptions {
             connect_timeout: Duration::from_secs(5),
             reconnect_initial: Duration::from_millis(250),
             reconnect_max: Duration::from_secs(5),
-            daemon_shutdown_timeout: Duration::from_secs(2),
+            daemon_shutdown_timeout: Duration::from_secs(15),
             usage_reports: true,
             daemon_launcher: daemon_host::default_launcher(),
+            keep_daemon: Arc::default(),
+            // Unlike upstream's, a development build shares the home of the installed app and must
+            // not take its daemon.
+            daemon_version: (!cfg!(debug_assertions)).then(|| env!("CARGO_PKG_VERSION").into()),
         }
     }
 }
@@ -3982,7 +3995,9 @@ pub(crate) fn spawn_for_window(
                 .build();
             match runtime {
                 Ok(runtime) => {
-                    let runtime_shutdown_timeout = options.daemon_shutdown_timeout;
+                    let runtime_shutdown_timeout = options
+                        .daemon_shutdown_timeout
+                        .min(RUNTIME_SHUTDOWN_TIMEOUT);
                     runtime.block_on(run_bridge(
                         options,
                         waker,
@@ -5927,6 +5942,9 @@ impl ConnectFailure {
             ConnectFailureKind::Startup => {
                 trf(lang, "デーモンの起動に失敗しました: {0}", &[&self.message])
             }
+            ConnectFailureKind::Stopped if self.message.is_empty() => {
+                tr(lang, "デーモンが停止しました").to_owned()
+            }
             ConnectFailureKind::Stopped => {
                 trf(lang, "デーモンが停止しました: {0}", &[&self.message])
             }
@@ -6091,8 +6109,11 @@ struct DaemonLifecycle {
     owned: Option<Box<dyn OwnedDaemon>>,
     restart_listen: Option<String>,
     suppress_start_until: Option<time::Instant>,
-    /// Why the owned daemon stopped itself. Like upstream's supervisor, it is not started again.
+    /// Why the owned daemon stopped, or empty when someone asked it to. Like upstream's
+    /// supervisor, it is not started again.
     stopped: Option<String>,
+    /// The version of the daemon that already ran was looked at.
+    version_checked: bool,
 }
 
 /// What the owned daemon asks of this process.
@@ -6106,7 +6127,9 @@ impl DaemonLifecycle {
         match &self.owned {
             Some(handle) => tokio::select! {
                 biased;
-                reason = handle.wait_fatal() => OwnedDaemonRequest::Stopped(reason),
+                reason = handle.wait_stopped() => {
+                    OwnedDaemonRequest::Stopped(reason.unwrap_or_default())
+                }
                 () = handle.wait_restart_request() => OwnedDaemonRequest::Restart,
             },
             None => std::future::pending().await,
@@ -6120,6 +6143,7 @@ impl DaemonLifecycle {
                 if let Some(handle) = self.owned.take() {
                     let _ = handle.shutdown().await;
                 }
+                crate::app_log::note(&format!("the daemon stopped: {reason}"));
                 self.stopped = Some(reason);
             }
         }
@@ -6386,10 +6410,23 @@ async fn run_bridge(
     }
 
     if let Some(handle) = cache.daemon.owned.take() {
-        if crate::updates::flow::is_replaced() {
+        let replaced = crate::updates::flow::is_replaced();
+        if replaced {
             handle.keep_terminals();
         }
-        let _ = time::timeout(options.daemon_shutdown_timeout, handle.shutdown()).await;
+        let keep = options.keep_daemon.load(Ordering::SeqCst) && !replaced;
+        let end = if keep {
+            handle.leave_running()
+        } else {
+            handle.shutdown()
+        };
+        let ended = time::timeout(options.daemon_shutdown_timeout, end).await;
+        crate::app_log::note(&match ended {
+            Ok(Ok(())) if keep => "left the daemon running".to_owned(),
+            Ok(Ok(())) => "stopped the daemon".to_owned(),
+            Ok(Err(error)) => format!("could not stop the daemon: {error}"),
+            Err(_) => "the daemon did not stop in time".to_owned(),
+        });
     }
 }
 
@@ -7348,6 +7385,8 @@ struct LocalDaemon {
     /// Where this app connects: as the owner where the daemon offers that.
     connect: String,
     listen: String,
+    /// The process and start of one that the desktop app left running.
+    left_running: Option<(u64, String)>,
 }
 
 impl LocalDaemon {
@@ -7356,8 +7395,59 @@ impl LocalDaemon {
         Self {
             connect: daemon.owner_endpoint().unwrap_or_else(|| listen.clone()),
             listen,
+            left_running: None,
         }
     }
+}
+
+/// Stops the daemon that the desktop app left running when its version is not the one of this app,
+/// as upstream does, and tells whether it is gone. Terminals go on where they can. A daemon that
+/// refuses, such as one inside an older app that still runs, stays.
+async fn stop_other_version(options: &BridgeOptions, running: &LocalDaemon) -> bool {
+    let (Some(instance), Some(bundled)) = (&running.left_running, &options.daemon_version) else {
+        return false;
+    };
+    let identity = desktop_identity();
+    let connected = DaemonClient::connect(
+        &running.connect,
+        &options.home,
+        options.connect_timeout,
+        &identity,
+    );
+    let Ok(client) = connected.await else {
+        return false;
+    };
+    let info = client.server_info();
+    let version = info.version.as_deref().unwrap_or_default().trim();
+    let version = version.trim_start_matches(['v', 'V']).to_owned();
+    if version.is_empty() || version == *bundled {
+        client.close().await;
+        return false;
+    }
+    crate::app_log::note(&format!(
+        "replacing the daemon v{version} (PID {}) with v{bundled}",
+        instance.0
+    ));
+    let keep_terminals = cfg!(unix) && paseo_client::supports_terminal_keep(info);
+    if let Err(error) = daemon_host::stop(client, keep_terminals).await {
+        crate::app_log::note(&format!("the daemon goes on: {error}"));
+        return false;
+    }
+    let gone = async {
+        loop {
+            let home = options.home.clone();
+            let lock = tokio::task::spawn_blocking(move || read_running_lock(&home).ok()).await;
+            let same =
+                |lock: paseo_core::pid_lock::PidLockInfo| (lock.pid, lock.started_at) == *instance;
+            if !lock.ok().flatten().is_some_and(same) {
+                break;
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    time::timeout(options.daemon_shutdown_timeout, gone)
+        .await
+        .is_ok()
 }
 
 async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<LocalDaemon>, String> {
@@ -7365,9 +7455,11 @@ async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<Loc
         Ok(info) => match info.listen {
             Some(listen) => normalize_host_target(&listen)
                 .map(|listen| {
+                    let managed = info.desktop_managed == Some(true);
                     Some(LocalDaemon {
                         connect: info.owner_endpoint.unwrap_or_else(|| listen.clone()),
                         listen,
+                        left_running: managed.then_some((info.pid, info.started_at)),
                     })
                 })
                 .map_err(|error| error.message),
@@ -7432,7 +7524,11 @@ async fn resolve_endpoint(
         // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
         Ok(Some(running)) => {
             daemon.stopped = None;
-            return Ok(running);
+            let check =
+                options.auto_start_daemon && !std::mem::replace(&mut daemon.version_checked, true);
+            if !(check && stop_other_version(options, &running).await) {
+                return Ok(running);
+            }
         }
         Ok(None) => {}
         Err(message) => return Err(ConnectFailure::unreachable(message)),
@@ -7470,6 +7566,7 @@ async fn resolve_endpoint(
     {
         Ok(handle) => {
             let started = LocalDaemon::owned(handle.as_ref());
+            crate::app_log::note(&format!("started the daemon on {}", started.listen));
             daemon.owned = Some(handle);
             daemon.restart_listen = None;
             // Started by this desktop process, so it runs on this Mac.
@@ -7505,6 +7602,7 @@ async fn establish_session(
     let LocalDaemon {
         connect: endpoint,
         listen,
+        ..
     } = resolve_endpoint(lang, options, daemon).await?;
     // Keep query credentials out of connection events and server identity.
     let display_endpoint = paseo_client::describe_target(&listen);

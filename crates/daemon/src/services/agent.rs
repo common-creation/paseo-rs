@@ -7602,6 +7602,11 @@ impl crate::DaemonIntegrations {
         paseo_agent::login_shell::print_env_dump(marker);
     }
 
+    /// The environment that `load_shell_env` loaded, for a daemon in another process.
+    pub fn shell_env() -> impl Iterator<Item = (&'static str, &'static str)> {
+        paseo_agent::login_shell::child_env()
+    }
+
     pub async fn load_shell_env(
         dump_command: Vec<String>,
     ) -> Result<(), paseo_agent::login_shell::LoginShellError> {

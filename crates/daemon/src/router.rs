@@ -3645,14 +3645,6 @@ fn request_handler(
             .await;
         }
         SessionInboundMessage::ShutdownServer(payload) => {
-            if services.server_info().desktop_managed == Some(true) {
-                ctx.send_handler_error(
-                    payload.request_id,
-                    "shutdown_server_request",
-                    "this daemon runs inside the Paseo.rs desktop app; quit the app to stop it",
-                ).await;
-                return;
-            }
             let Some(client_id) = ctx.client_id.get() else {
                 return;
             };

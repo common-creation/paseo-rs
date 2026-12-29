@@ -47,6 +47,7 @@ fn spawn_bridge(home: &Path) -> BridgeHandle {
             // the user's real Claude login (the Keychain item is per user, not per HOME) and
             // reach Anthropic's usage endpoint: never ask it for usage reports.
             usage_reports: false,
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

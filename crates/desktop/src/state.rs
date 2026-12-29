@@ -2652,6 +2652,8 @@ pub struct State {
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
     pub(crate) bridge_lang: crate::i18n::LangHandle,
+    /// Tells the bridge at the end whether its daemon goes on without the app.
+    pub(crate) keep_daemon: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) appearance_drafts: AppearanceDrafts,
     /// The language Han text is drawn in (`i18n::text_language`); None outside the live app.
     pub(crate) text_language: Option<String>,
@@ -3198,6 +3200,7 @@ impl Default for State {
             projects_loaded: false,
             settings: AppSettings::default(),
             bridge_lang: Default::default(),
+            keep_daemon: Default::default(),
             appearance_drafts: AppearanceDrafts::from(&AppSettings::default()),
             text_language: None,
             applied_fonts: None,

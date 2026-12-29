@@ -656,6 +656,7 @@ fn spawn_bridge(home: &Path, request_timeout: Duration) -> BridgeHandle {
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: true,
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

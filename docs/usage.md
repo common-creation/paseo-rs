@@ -35,7 +35,7 @@ To run in the background, use `target/debug/paseo-rs daemon start`. It appends o
 
 Use `target/debug/paseo-rs daemon status` to compare `configuredListen` with the published `listen`, inspect `tailscale` and `extraListeners`, and check provider availability. Local process state (`stopped`, `not_ready` or `running`) is separate from connectivity. A stopped daemon is a successful observation. If the status RPC fails after the handshake, status keeps the handshake details and adds a `note`.
 
-`target/debug/paseo-rs daemon stop` waits up to 15 seconds after SIGTERM. With `--force`, it then sends SIGKILL and waits another 3 seconds by default. Stopping an already stopped home succeeds. With `--host`, stop waits only for the shutdown acknowledgement. For an in-process desktop daemon, local stop returns `DESKTOP_MANAGED_DAEMON` and the daemon rejects `shutdown_server_request`. Quit the app to stop it.
+`target/debug/paseo-rs daemon stop` waits up to 15 seconds after SIGTERM. With `--force`, it then sends SIGKILL and waits another 3 seconds by default. Stopping an already stopped home succeeds. With `--host`, stop waits only for the shutdown acknowledgement. A daemon that the desktop started is asked to stop instead of signalled, and the desktop does not start it again until it is reopened. Versions of the desktop that ran the daemon inside the app refuse; quit the app to stop that one.
 
 ### Daemon configuration
 
@@ -103,7 +103,7 @@ Write a relative directory with a leading `./` or `../`; the daemon loads the pl
 PASEO_HOME=/tmp/paseo-rs-demo target/debug/paseo-desktop
 ```
 
-The desktop uses `--home <path>` or `--home=<path>` first, then `PASEO_HOME`, then `~/.paseo`. Both forms use the same `~` expansion as `PASEO_HOME` and resolve relative paths from the working directory. If a daemon is already running for that home, the desktop connects to it. Otherwise it starts an in-process daemon for that home, which stops when the desktop quits; like upstream's managed launch, that daemon ignores `PASEO_LISTEN` and `PORT` and listens on `config.json` `daemon.listen`, or `127.0.0.1:6767`. When the connection fails, the reason appears in the tooltip of the server icon in the sidebar footer and under Settings → ホスト → デーモン, for example `Disconnected · daemon unreachable: ...`; frames from the daemon that the client cannot use show as `Disconnected · daemon protocol error: ...`.
+The desktop uses `--home <path>` or `--home=<path>` first, then `PASEO_HOME`, then `~/.paseo`. Both forms use the same `~` expansion as `PASEO_HOME` and resolve relative paths from the working directory. If a daemon is already running for that home, the desktop connects to it. Otherwise it starts a daemon for that home in a process of its own, which writes to `<home>/daemon.log`. That daemon stops when the desktop quits, unless Settings → ホスト → デーモン → 終了後もデーモンを実行し続ける (Keep daemon running after quit) is on. A later start of the desktop joins a daemon that was left running and does not stop it, but replaces it when its version is another one; terminals go on where the platform allows it. The desktop never replaces or stops a daemon that you started yourself. Like upstream's managed launch, that daemon ignores `PASEO_LISTEN` and `PORT` and listens on `config.json` `daemon.listen`, or `127.0.0.1:6767`. When the connection fails, the reason appears in the tooltip of the server icon in the sidebar footer and under Settings → ホスト → デーモン, for example `Disconnected · daemon unreachable: ...`; frames from the daemon that the client cannot use show as `Disconnected · daemon protocol error: ...`.
 
 Choose プロジェクトを追加 to pick a folder or enter a path. Depending on the daemon, you can also select a recent project, create a folder, or search GitHub and clone a repository. The new project appears in the sidebar, and the new workspace form opens for it. Older daemons create a directory workspace when you add a project.
 
@@ -137,7 +137,7 @@ Choose メッセージをフォーク to start a draft in a new tab or workspace
 
 ## External tools and accounts
 
-The daemon, including the in-process daemon the desktop starts, uses tools and logins already on your machine:
+The daemon, including the one the desktop starts, uses tools and logins already on your machine:
 
 - The daemon watches checkouts for changes and polls as a fallback. It uses `git` to read status and diffs and to run checkout actions. With a blank commit message, it sends file names and diff context to Claude Code and falls back to `Update files` if generation fails. Enter a message to skip generation.
 - The daemon uses `ssh -G` to resolve SSH aliases and your host’s `gh` or `glab` login to show GitHub pull requests and checks or GitLab merge requests and pipelines. This includes GitHub Enterprise and self-managed GitLab.
@@ -247,7 +247,7 @@ Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object
 - `ALREADY_RUNNING` means another daemon owns the home when `daemon run` starts. `daemon start` reports an existing daemon as a success.
 - `DAEMON_NOT_RUNNING` means a command such as `daemon reload` needs a running local daemon.
 - `DAEMON_START_FAILED` means the child could not start or exited early. `DAEMON_NOT_READY` means it was still running without a published address at the deadline. Check `<home>/daemon.log`.
-- `INVALID_PID` rejects an invalid supervisor PID. `DESKTOP_MANAGED_DAEMON` means you must quit the desktop app to stop its in-process daemon locally.
+- `INVALID_PID` rejects an invalid supervisor PID.
 - `DAEMON_STATE_READ_FAILED` means the PID lock could not be read. `DAEMON_REPLACED` means the observed daemon exited or changed during status, or the lock changed owners during stop. `STOP_NOT_CONFIRMED` means signalling failed or the process did not exit in time.
 - `UNKNOWN_ERROR` includes local config path, validation and write failures and unexpected shutdown replies. `CONFIG_SAVED_RELOAD_FAILED` means the edit was saved but the reload request failed. Fix the reported error and retry `daemon reload`. An invalid file on explicit reload returns the daemon's `handler_error`.
 - `CONFIG_INVALID` (`daemon run` or local `daemon status`): `config.json` could not be read or parsed.

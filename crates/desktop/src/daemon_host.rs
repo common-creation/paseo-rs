@@ -1,12 +1,16 @@
 //! Boundary between the desktop shell and the process that hosts it: the executable supplies
-//! the in-app daemon and the login-shell environment import, so this crate does not link the daemon.
+//! the daemon and the login-shell environment import, so this crate does not link the daemon.
 use std::{
     fmt,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
+
+use paseo_client::DaemonClient;
+use paseo_protocol::SessionOutboundMessage;
 
 /// A sendable future returned through the host interface.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -27,7 +31,7 @@ pub enum DaemonStartError {
     Failed(String),
 }
 
-/// Starts a desktop-managed daemon in this process.
+/// Starts a desktop-managed daemon.
 pub trait DaemonLauncher: fmt::Debug + Send + Sync {
     fn start(
         &self,
@@ -35,7 +39,7 @@ pub trait DaemonLauncher: fmt::Debug + Send + Sync {
     ) -> BoxFuture<'_, Result<Box<dyn OwnedDaemon>, DaemonStartError>>;
 }
 
-/// A daemon this process started and must shut down.
+/// A daemon this process started. It stops when the app quits unless the user keeps it.
 pub trait OwnedDaemon: Send + Sync {
     fn listen_address(&self) -> String;
     /// Where the programs of this user connect as the owner of the daemon.
@@ -44,11 +48,46 @@ pub trait OwnedDaemon: Send + Sync {
     fn restart_listen(&self) -> String;
     /// Resolves when the daemon asks to be restarted.
     fn wait_restart_request(&self) -> BoxFuture<'_, ()>;
-    /// Resolves with the reason when the daemon stops itself because it cannot go on.
-    fn wait_fatal(&self) -> BoxFuture<'_, String>;
+    /// Resolves when the daemon has stopped: with the reason when it could not go on, and with
+    /// nothing when someone else asked it to.
+    fn wait_stopped(&self) -> BoxFuture<'_, Option<String>>;
     /// Makes the shutdown that follows leave the terminals to the next daemon.
     fn keep_terminals(&self);
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, Result<(), String>>;
+    /// Lets the daemon go on without the app, where it can.
+    fn leave_running(self: Box<Self>) -> BoxFuture<'static, Result<(), String>> {
+        self.shutdown()
+    }
+}
+
+/// Asks the daemon at `endpoint` to stop. One that runs inside an older app refuses.
+pub async fn request_stop(
+    endpoint: &str,
+    home: &Path,
+    keep_terminals: bool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let identity = crate::bridge::desktop_identity();
+    let client = DaemonClient::connect(endpoint, home, timeout, &identity)
+        .await
+        .map_err(|error| error.to_string())?;
+    stop(client, keep_terminals).await
+}
+
+/// Asks the daemon that `client` is connected to to stop.
+pub(crate) async fn stop(mut client: DaemonClient, keep_terminals: bool) -> Result<(), String> {
+    let id = paseo_client::new_request_id();
+    let request = paseo_client::shutdown_server_request(&id, keep_terminals);
+    let answer = client.request(request, &id).await;
+    client.close().await;
+    match answer.map_err(|error| error.to_string())? {
+        SessionOutboundMessage::OtherStatus { payload }
+            if matches!(payload.shutdown_requested(), Some(Ok(_))) =>
+        {
+            Ok(())
+        }
+        _ => Err("unexpected answer to the request to stop".into()),
+    }
 }
 
 /// Login-shell environment import supplied by the executable.
@@ -95,7 +134,7 @@ impl DaemonLauncher for Unavailable {
     ) -> BoxFuture<'_, Result<Box<dyn OwnedDaemon>, DaemonStartError>> {
         Box::pin(async {
             Err(DaemonStartError::Failed(
-                "this build cannot start an in-app daemon".into(),
+                "this build cannot start a daemon".into(),
             ))
         })
     }

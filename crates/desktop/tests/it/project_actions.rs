@@ -72,6 +72,7 @@ pub(super) fn spawn_bridge(home: &std::path::Path) -> BridgeHandle {
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

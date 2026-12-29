@@ -123,7 +123,7 @@ pub struct DaemonLaunchOptions {
     pub request_policy_env: paseo_core::config::RequestPolicyEnv,
     /// Listen came from --listen or PASEO_LISTEN.
     pub listen_override: bool,
-    /// The daemon runs inside the desktop process.
+    /// The desktop app started the daemon.
     pub desktop_managed: bool,
     /// The user's agent configuration files, which `enableTerminalAgentHooks` edits. Without
     /// them the setting is only stored, so tests never touch the real ones.

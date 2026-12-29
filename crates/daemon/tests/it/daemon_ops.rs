@@ -12,7 +12,7 @@ async fn standalone_status_and_shutdown_ack_before_teardown() {
 }
 
 #[tokio::test]
-async fn desktop_managed_rejects_shutdown() {
+async fn desktop_managed_status_and_shutdown_ack_before_teardown() {
     check_daemon_ops(true).await;
 }
 
@@ -114,39 +114,17 @@ async fn check_daemon_ops(desktop_managed: bool) {
             assert!(!providers[0]["error"].as_str().unwrap().is_empty());
         }
         send(json!({"type":"shutdown_server_request","requestId":"stop"})).await;
-        if desktop_managed {
-            let error = receive().await;
-            assert_eq!(error["type"], "rpc_error");
-            assert_eq!(error["payload"]["requestId"], "stop");
-            assert_eq!(error["payload"]["requestType"], "shutdown_server_request");
-            assert_eq!(error["payload"]["code"], "handler_error");
-            assert_eq!(
-                error["payload"]["error"],
-                "Request failed: this daemon runs inside the Paseo.rs desktop app; quit the app to stop it"
-            );
-            send(json!({"type":"daemon.get_status.request","requestId":"alive","includeProviders":false})).await;
-            assert_eq!(receive().await["payload"]["requestId"], "alive");
-            return;
-        }
         assert_eq!(
             receive().await,
             json!({"type":"status","payload":{"status":"shutdown_requested","clientId":"ops-test","requestId":"stop"}})
         );
     };
     timeout(Duration::from_secs(10), async {
-        if desktop_managed {
-            tokio::select! {
-                () = handle.wait_shutdown_request() => panic!("unexpected shutdown"),
-                () = session => {}
-            }
+        let owner = async move {
+            handle.wait_shutdown_request().await;
             handle.shutdown().await.unwrap();
-        } else {
-            let owner = async move {
-                handle.wait_shutdown_request().await;
-                handle.shutdown().await.unwrap();
-            };
-            tokio::join!(owner, session);
-        }
+        };
+        tokio::join!(owner, session);
     })
     .await
     .expect("daemon ops timed out");

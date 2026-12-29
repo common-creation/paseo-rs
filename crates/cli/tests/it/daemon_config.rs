@@ -253,8 +253,8 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
     std::fs::write(pid, record.to_string()).unwrap();
     check_hint(
         cli_command(home),
-        "message",
-        "Quit and reopen the Paseo.rs app to restart the daemon.",
+        "restartCommand",
+        &format!("paseo-rs daemon restart --home {}", json!(home)),
     );
 
     std::fs::write(file, "{").unwrap();

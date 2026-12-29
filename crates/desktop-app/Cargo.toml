@@ -21,6 +21,8 @@ name = "it"
 path = "../desktop/tests/it/main.rs"
 
 [dependencies]
+paseo-client = { version = "0.1.0", path = "../client" }
+paseo-core = { version = "0.1.0", path = "../core" }
 paseo-daemon = { version = "0.1.0", path = "../daemon" }
 paseo-desktop = { version = "0.1.0", path = "../desktop" }
 tokio = { workspace = true }
@@ -30,8 +32,6 @@ workspace = true
 
 [dev-dependencies]
 base64 = "0.23"
-paseo-client = { version = "0.1.0", path = "../client" }
-paseo-core = { version = "0.1.0", path = "../core" }
 paseo-plugin-ui = { version = "0.1.0", path = "../plugin-ui" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
 rune = { workspace = true, features = ["tooling"] }

@@ -120,6 +120,39 @@ fn managed_lifecycle_ignores_environment_listen() {
 }
 
 #[test]
+fn a_daemon_of_the_desktop_is_asked_to_stop_and_not_signalled() {
+    let home = Home::new();
+    let mut daemon = home
+        .command()
+        .env("PASEO_DESKTOP_MANAGED", "1")
+        .args(["daemon", "run", "--managed"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        let status = home.json(&["status"]);
+        if status["connectedDaemon"] == "reachable" {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = daemon.kill();
+            panic!("{status}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status["desktopManaged"], true);
+    // Nobody but this process can reap the daemon, and until then it counts as running.
+    let reaper = thread::spawn(move || daemon.wait().unwrap());
+    let stopped = home.json(&["stop"]);
+    assert_eq!(stopped["action"], "stopped");
+    assert_eq!(stopped["usedLifecycleRpc"], true);
+    assert!(reaper.join().unwrap().success());
+}
+
+#[test]
 fn pairing_needs_the_relay() {
     for running in [false, true] {
         let home = Home::new();

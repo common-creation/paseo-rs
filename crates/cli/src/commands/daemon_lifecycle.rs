@@ -734,13 +734,9 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             .ok_or_else(|| {
                 CliError::new("INVALID_PID", "Refusing to stop invalid supervisor PID")
             })?;
-        if record.desktop_managed == Some(true) {
-            return Err(CliError::new(
-                "DESKTOP_MANAGED_DAEMON",
-                "The daemon runs inside the Paseo.rs desktop app. Quit the app to stop it. The daemon shares the app's process, so signalling it would terminate the app.",
-            ));
-        }
-        if keep_terminals {
+        // An older app runs the daemon inside its own process, which a signal would end. Asked, such
+        // a daemon refuses.
+        if keep_terminals || record.desktop_managed == Some(true) {
             let listen = paseo_client::connect_address(record)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
@@ -757,7 +753,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 &crate::home::normalize_host_target(listen)?,
                 &home,
                 &format!("home {}", home.display()),
-                true,
+                keep_terminals,
                 deadline,
                 Some((home.as_path(), record)),
             )

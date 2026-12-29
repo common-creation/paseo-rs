@@ -16,7 +16,8 @@ use crate::state::{
 };
 use crate::{composer, editors, sidebar_actions};
 
-const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// Longer than the bridge waits for its daemon.
+const QUIT_WAIT: Duration = Duration::from_secs(18);
 /// The outer limit on quitting, long enough to install an update. Everything else in
 /// `quit_cleanup` has its own, shorter limit.
 pub(crate) const QUIT_DEADLINE: Duration = Duration::from_secs(60);
@@ -73,11 +74,16 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.cli_install = crate::cli_install::CliInstall::find();
     if registers_click_waker(role) {
         crate::notifications::set_click_waker(waker.clone());
+        #[cfg(unix)]
+        crate::quit_on_signals(waker.clone());
     }
     state.compose.set_waker(waker.clone());
     state.editors.clear();
     state.preferred_editor = None;
-    let options = BridgeOptions::default();
+    let options = BridgeOptions {
+        keep_daemon: state.keep_daemon.clone(),
+        ..Default::default()
+    };
     state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
@@ -916,6 +922,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::ConnectionChanged(status) => {
+                state.support.log_connection(&status);
                 state.pending_timeline_link = None;
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 if let Some(refusal) = &mut state.refusal
@@ -1634,6 +1641,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.update_host_plugins(&server_id, update)
             }
             BridgeEvent::Error { title, message } => {
+                crate::app_log::note(&format!("{title}: {message}"));
                 state.visible_error = Some(VisibleError { title, message });
             }
             BridgeEvent::Refused(refusal) => {
@@ -2017,9 +2025,14 @@ pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx)
     state.flush_layout();
     crate::window_size::flush(state);
     state.flush_saved_timelines();
+    let update = crate::updates::flow::unfinished(state);
+    state.keep_daemon.store(
+        state.settings.keep_daemon_running,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    crate::app_log::note("quitting");
     disconnect_bridge(state, tx);
     let bridge = state.bridge_done.take();
-    let update = crate::updates::flow::unfinished(state);
     if bridge.is_none() && update.is_none() {
         cleanup.finish();
         return;

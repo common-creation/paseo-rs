@@ -922,7 +922,7 @@ fn system_time_from_unix_ms(milliseconds: i64) -> SystemTime {
     }
 }
 
-fn format_unix_ms_iso8601(milliseconds: i64) -> String {
+pub fn format_unix_ms_iso8601(milliseconds: i64) -> String {
     let nanos = i128::from(milliseconds) * 1_000_000;
     let datetime =
         OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);

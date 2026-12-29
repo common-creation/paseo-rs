@@ -121,6 +121,7 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                 .then(|| connected_hosts::host_card(state, t)),
         )
         .child(host_controls(state, t, kit))
+        .children((remote.is_none() && state.managed_host.is_none()).then(|| app_daemon(state, t)))
         .children(host_appearance::host_appearance_section(
             state, t, kit, layer,
         ));
@@ -178,6 +179,34 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
             t,
         )),
     )
+}
+
+/// The daemon that the app starts on this computer.
+fn app_daemon(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let title = tr(lang, "終了後もデーモンを実行し続ける");
+    let keep = state.settings.keep_daemon_running;
+    section("settings-app-daemon", tr(lang, "このアプリのデーモン"), t).child(card(
+        "settings-app-daemon-card",
+        vec![setting_row(
+            title,
+            Some(tr(lang, "Paseo を終了してもデーモンは実行し続けます").into()),
+            Some(switch(
+                "settings-keep-daemon-running",
+                title,
+                keep,
+                false,
+                t,
+                move |s| {
+                    crate::state::update_settings(s, |settings| {
+                        settings.keep_daemon_running = !keep;
+                    });
+                },
+            )),
+            t,
+        )],
+        t,
+    ))
 }
 
 fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
@@ -1260,5 +1289,18 @@ mod tests {
             node.author_id() == Some("settings-daemon-update") && node.is_disabled()
         }));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_daemon_of_the_app_can_go_on_after_the_app() {
+        let (mut rt, _commands) = daemon_settings(false);
+        assert!(!rt.state.settings.keep_daemon_running);
+        rt.click("settings-keep-daemon-running");
+        assert!(rt.state.settings.keep_daemon_running);
+        let saved = rt.state.prefs.get(crate::preferences::APP_SETTINGS_KEY);
+        assert_eq!(saved.unwrap()["daemon"]["keepRunningAfterQuit"], true);
+        rt.frame(0.1);
+        rt.click("settings-keep-daemon-running");
+        assert!(!rt.state.settings.keep_daemon_running);
     }
 }

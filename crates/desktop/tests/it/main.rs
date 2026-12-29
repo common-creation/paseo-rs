@@ -18,6 +18,7 @@ mod bridge_daemon;
 mod browser_host;
 mod browser_proxy;
 mod composer_bridge;
+mod daemon_process;
 mod desktop_import_session;
 mod desktop_setup;
 mod directory_bootstrap_retry;

@@ -34,6 +34,7 @@ mod closed_tabs;
 mod command_center;
 mod completion;
 pub mod composer;
+mod app_log;
 pub mod daemon_host;
 mod diagnostics;
 mod diff_highlight;
@@ -633,6 +634,7 @@ pub fn start_with(
         if launch.is_some() {
             rune_args.pop();
         }
+        app_log::start(&bridge::default_home());
         #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
         load_shell_env(&rune_args);
         app_icon::install();
@@ -684,10 +686,46 @@ fn instance_id(home: Option<&str>) -> String {
     id
 }
 
+/// A signal asked this process to end.
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Quits the app in the ordinary way, which also stops its daemon, when the system or a terminal
+/// ends it with a signal.
+#[cfg(unix)]
+pub(crate) fn quit_on_signals(waker: rune::Waker) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let wait = async || -> std::io::Result<()> {
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = hangup.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    };
+    let _ = std::thread::Builder::new()
+        .name("quit-signals".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if runtime.is_ok_and(|runtime| runtime.block_on(wait()).is_ok()) {
+                QUIT_REQUESTED.store(true, Ordering::Relaxed);
+                waker();
+            }
+        });
+}
+
 fn live_app() -> App<State> {
     let mut spec = spec_with_size(window_size::restore_size());
     spec.setup = Some(live::setup);
     spec.poll = Some(|state, seconds, tx| {
+        if QUIT_REQUESTED.swap(false, Ordering::Relaxed) {
+            tx.quit();
+        }
         let loaded = state.projects_loaded;
         let changed = live::poll(state, seconds, tx);
         if changed {

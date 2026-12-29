@@ -32,6 +32,7 @@ fn bridge_options(home: &TempDir) -> BridgeOptions {
         reconnect_max: Duration::from_millis(200),
         daemon_shutdown_timeout: Duration::from_secs(1),
         usage_reports: true,
+        ..Default::default()
     }
 }
 

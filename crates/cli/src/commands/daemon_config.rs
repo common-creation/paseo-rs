@@ -199,14 +199,8 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
                 data["restartCommand"] = json!(format!("paseo-rs daemon restart --host {host}"));
             }
             DaemonTarget::Instance { home } => {
-                if read_running_lock(&home)?.desktop_managed == Some(true) {
-                    data["message"] =
-                        json!("Quit and reopen the Paseo.rs app to restart the daemon.");
-                } else {
-                    let home = json!(home.to_string_lossy());
-                    data["restartCommand"] =
-                        json!(format!("paseo-rs daemon restart --home {home}"));
-                }
+                let home = json!(home.to_string_lossy());
+                data["restartCommand"] = json!(format!("paseo-rs daemon restart --home {home}"));
             }
         }
     }

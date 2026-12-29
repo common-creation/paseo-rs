@@ -607,6 +607,7 @@ fn run_scenario(backend: &Backend) -> String {
             // Never ask a daemon for usage reports: upstream's would read the user's Claude login.
             usage_reports: false,
             daemon_launcher: offline_daemon::launcher(),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )

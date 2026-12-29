@@ -104,6 +104,7 @@ fn plugin_click_rpc_reload_and_click_again() {
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: false,
             daemon_launcher: offline_daemon::launcher(),
+            ..Default::default()
         },
         Arc::new(|| {}),
     )
