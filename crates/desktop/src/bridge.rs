@@ -353,6 +353,10 @@ pub enum BranchQuery {
         name: String,
         reply: BranchReply<()>,
     },
+    Worktrees {
+        cwd: String,
+        reply: BranchReply<Vec<paseo_protocol::CheckoutWorktree>>,
+    },
 }
 
 impl BranchQuery {
@@ -368,6 +372,9 @@ impl BranchQuery {
                 let _ = reply.set(Err(message.into()));
             }
             Self::Validate { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
+            Self::Worktrees { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
         }

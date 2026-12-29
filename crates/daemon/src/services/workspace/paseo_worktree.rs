@@ -3,13 +3,15 @@ use std::path::Path;
 use super::{CreateError, SessionContext, WorkspaceService, broadcast_created, runtime, worktree};
 use crate::router::iso8601_utc_from_unix_ms;
 use crate::services::plugin::caller;
+use paseo_core::managed_workspace;
 use paseo_core::paths::{get_realpath_aware_relative_path, normalize_path_for_identity};
 use paseo_core::workspace_provisioning::{
     GitClient, SystemProcessRunner, expand_tilde, has_paseo_worktree_metadata,
     resolve_paseo_worktrees_base_root,
 };
 use paseo_protocol::{
-    CheckoutError, CheckoutErrorCode, CreatePaseoWorktreeRequestPayload,
+    CheckoutError, CheckoutErrorCode, CheckoutWorktree, CheckoutWorktreesListRequestPayload,
+    CheckoutWorktreesListResponsePayload, CreatePaseoWorktreeRequestPayload,
     CreatePaseoWorktreeResponsePayload, OptionalNullable, PaseoWorktree,
     PaseoWorktreeArchiveRequestPayload, PaseoWorktreeArchiveResponsePayload,
     PaseoWorktreeListRequestPayload, PaseoWorktreeListResponsePayload, SessionOutboundMessage,
@@ -103,7 +105,106 @@ pub(super) fn list_worktrees(home: &Path, cwd: &str) -> Result<Vec<PaseoWorktree
     Ok(entries)
 }
 
+/// Upstream `listGitWorktrees`: every usable worktree of the repository that `cwd` is in, whoever
+/// created it, the main one first.
+fn list_git_worktrees(home: &Path, cwd: &str) -> Result<Vec<CheckoutWorktree>, CheckoutError> {
+    let expanded = expand_tilde(cwd);
+    let cwd = Path::new(&expanded);
+    if worktree::git_stdout(cwd, &["rev-parse", "--git-dir"]).is_err() {
+        // The directory that Paseo made for a workspace without a project has no repository.
+        if managed_workspace::scope(home, &expanded).is_some() {
+            return Ok(Vec::new());
+        }
+        return Err(CheckoutError {
+            code: CheckoutErrorCode::NotGitRepo,
+            message: format!("Not a git repository: {expanded}"),
+        });
+    }
+    let exact =
+        worktree::run_git(cwd, &["worktree", "list", "--porcelain", "-z"]).map_err(unknown)?;
+    // Git before 2.36 has no `-z` here, and says so with its usage error.
+    let (listing, end) = if exact.status.code() == Some(129) {
+        let lines = worktree::git_stdout(cwd, &["worktree", "list", "--porcelain"]);
+        (lines.map_err(unknown)?.replace("\r\n", "\n"), '\n')
+    } else if exact.status.success() {
+        (String::from_utf8_lossy(&exact.stdout).into_owned(), '\0')
+    } else {
+        return Err(unknown(String::from_utf8_lossy(&exact.stderr).trim()));
+    };
+    let toplevel = worktree::git_stdout(cwd, &["rev-parse", "--show-toplevel"]).map_err(unknown)?;
+    let current = normalize_path_for_identity(toplevel.trim_end_matches(['\r', '\n']));
+    Ok(usable_worktrees(&listing, end)
+        .into_iter()
+        // A locked worktree whose directory was deleted is not prunable.
+        .filter(|(path, ..)| Path::new(path).exists())
+        .map(|(path, branch, head)| {
+            let path = normalize_path_for_identity(path);
+            CheckoutWorktree {
+                branch_name: branch.map(str::to_owned).into(),
+                head: head.map(str::to_owned).into(),
+                created_at: created_at(Path::new(&path)),
+                contains_cwd: path == current,
+                path,
+            }
+        })
+        .collect())
+}
+
+/// The path, branch and commit of each entry with files to work on, in a listing whose fields end
+/// with `end`.
+fn usable_worktrees(listing: &str, end: char) -> Vec<(&str, Option<&str>, Option<&str>)> {
+    let mut found = Vec::new();
+    for record in listing.split(&format!("{end}{end}")) {
+        let mut fields = record.split(end);
+        let Some(path) = fields
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        let (mut branch, mut head, mut usable) = (None, None, true);
+        for field in fields {
+            if let Some(name) = field.strip_prefix("branch ") {
+                branch = Some(name.strip_prefix("refs/heads/").unwrap_or(name));
+            } else if let Some(commit) = field.strip_prefix("HEAD ") {
+                head = Some(commit);
+            } else if field == "bare" || field.starts_with("prunable") {
+                usable = false;
+            }
+        }
+        if usable {
+            found.push((path, branch, head));
+        }
+    }
+    found
+}
+
 impl WorkspaceService {
+    pub(crate) async fn handle_git_worktree_list(
+        &self,
+        ctx: &SessionContext,
+        request: CheckoutWorktreesListRequestPayload,
+    ) {
+        let CheckoutWorktreesListRequestPayload { cwd, request_id } = request;
+        let (home, asked) = (self.inner.paseo_home.clone(), cwd.clone());
+        let result = caller::spawn_blocking(move || list_git_worktrees(&home, &asked))
+            .await
+            .unwrap_or_else(|error| Err(unknown(error)));
+        let (worktrees, error) = match result {
+            Ok(worktrees) => (worktrees, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        ctx.send_session(SessionOutboundMessage::CheckoutWorktreesListResponse {
+            payload: Box::new(CheckoutWorktreesListResponsePayload {
+                cwd,
+                worktrees,
+                error: error.into(),
+                request_id,
+            }),
+        })
+        .await;
+    }
+
     pub(crate) async fn handle_paseo_worktree_list(
         &self,
         ctx: &SessionContext,

@@ -1981,6 +1981,8 @@ pub enum SessionInboundMessage {
     CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
     #[serde(rename = "checkout.commits.list.request")]
     CheckoutCommitsList(Box<CheckoutCommitsListRequestPayload>),
+    #[serde(rename = "checkout.worktrees.list.request")]
+    CheckoutWorktreesList(Box<CheckoutWorktreesListRequestPayload>),
     #[serde(rename = "checkout.commits.file_diff.request")]
     CheckoutCommitFileDiff(Box<CheckoutCommitFileDiffRequestPayload>),
     #[serde(rename = "subscribe_checkout_diff_request")]
@@ -2949,6 +2951,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout.commits.list.response")]
     CheckoutCommitsListResponse {
         payload: Box<CheckoutCommitsListResponsePayload>,
+    },
+    #[serde(rename = "checkout.worktrees.list.response")]
+    CheckoutWorktreesListResponse {
+        payload: Box<CheckoutWorktreesListResponsePayload>,
     },
     #[serde(rename = "checkout.commits.file_diff.response")]
     CheckoutCommitFileDiffResponse {
@@ -5910,6 +5916,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "workspace.base_branch.set.request"
                         | "checkout.diff.get.request"
                         | "checkout.commits.list.request"
+                        | "checkout.worktrees.list.request"
                         | "checkout.commits.file_diff.request"
                         | "subscribe_checkout_diff_request"
                         | "unsubscribe_checkout_diff_request"
@@ -6237,6 +6244,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "workspace.base_branch.set.response"
                     | "checkout.diff.get.response"
                     | "checkout.commits.list.response"
+                    | "checkout.worktrees.list.response"
                     | "checkout.commits.file_diff.response"
                     | "subscribe_checkout_diff_response"
                     | "checkout_diff_update"
@@ -6591,6 +6599,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommitsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutWorktreesList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommitFileDiff(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::DiffSubscribe(payload) => Some(&payload.request_id),

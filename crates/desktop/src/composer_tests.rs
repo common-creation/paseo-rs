@@ -566,6 +566,120 @@ fn workspace_picker_pr_source_and_attachment_follow_selection() {
 }
 
 #[test]
+fn an_existing_worktree_is_worked_in_as_a_directory() {
+    let worktree = |path: &str, branch: Option<&str>, day: u32, contains_cwd: bool| {
+        paseo_protocol::CheckoutWorktree {
+            path: path.into(),
+            branch_name: branch.map(str::to_owned).into(),
+            head: None.into(),
+            created_at: format!("2026-01-{day:02}T00:00:00.000Z"),
+            contains_cwd,
+        }
+    };
+    let (mut state, received) = live_state();
+    crate::sidebar_actions::new_workspace(&mut state);
+    let asked = |cwd: &str| {
+        let mut commands = received.try_iter();
+        commands.find_map(|command| match command {
+            BridgeCommand::Branch(BranchQuery::Worktrees { cwd: at, reply }) => {
+                assert_eq!(at, cwd);
+                Some(reply)
+            }
+            _ => None,
+        })
+    };
+    // A host that cannot list them is not asked, and the choice is not offered.
+    assert!(asked("").is_none());
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["checkoutWorktreeList".to_owned()].into(),
+        ..Default::default()
+    });
+    crate::sidebar_actions::new_workspace(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let project = workspace_form_mut(&mut state, &key)
+        .unwrap()
+        .project
+        .clone();
+    let reply = asked(&project.checkout).expect("the worktrees are asked for");
+    let mut listed = vec![
+        worktree(&project.checkout, Some("main"), 9, true),
+        worktree("/w/old", Some("topic"), 1, false),
+        worktree("/w/detached", None, 3, false),
+    ];
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("new-workspace-existing").is_none());
+    assert!(reply.set(Ok(listed.clone())).is_ok());
+    let source = |state: &mut State| {
+        let form = workspace_form_mut(state, &key).unwrap().clone();
+        serde_json::to_value(form.into_source()).unwrap()
+    };
+    let directory = |path: &str| {
+        let mut source = serde_json::json!({"kind": "directory", "path": path});
+        source["projectId"] = project.id.clone().into();
+        source
+    };
+    rt.update(|state, _| assert!(drain_picked_files(state)));
+    rt.frame(0.016);
+
+    // The newest one comes first, and the agent starts there.
+    rt.click("new-workspace-existing");
+    rt.frame(0.016);
+    assert_eq!(source(&mut rt.state), directory("/w/detached"));
+    let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
+    assert_eq!(setup.working_directory(), "/w/detached");
+    rt.click("new-workspace-worktree-picker");
+    rt.frame(0.016);
+    let reload = asked(&project.checkout).expect("opening the list reloads it");
+    assert!(
+        rt.find(&format!("new-workspace-worktree-{}", project.checkout))
+            .is_none()
+    );
+    rt.click("new-workspace-worktree-/w/old");
+    rt.frame(0.016);
+    assert_eq!(source(&mut rt.state), directory("/w/old"));
+
+    // One that is gone is no choice.
+    listed.remove(1);
+    assert!(reload.set(Ok(listed.clone())).is_ok());
+    rt.update(|state, _| assert!(drain_picked_files(state)));
+    rt.frame(0.016);
+    assert_eq!(source(&mut rt.state), directory(&project.checkout));
+    assert!(rt.find("new-workspace-worktree-picker").is_none());
+
+    // Checking out a branch goes to where it already is.
+    let state = &mut rt.state;
+    state.compose.branches.get_mut(&key).unwrap().worktrees = vec![
+        worktree(&project.checkout, Some("main"), 9, true),
+        worktree("/w/old", Some("topic"), 1, false),
+    ];
+    choose_workspace_isolation(state, &key, WorkspaceIsolation::Worktree);
+    choose_checkout_branch(state, &key, "free");
+    assert_eq!(source(state)["action"], "checkout");
+    assert_eq!(source(state)["refName"], "free");
+    choose_checkout_branch(state, &key, "topic");
+    assert_eq!(source(state), directory("/w/old"));
+    choose_workspace_isolation(state, &key, WorkspaceIsolation::Worktree);
+    assert_eq!(source(state)["kind"], "worktree");
+    choose_checkout_branch(state, &key, "main");
+    assert_eq!(source(state), directory(&project.checkout));
+
+    // Another project has none of these.
+    choose_existing_worktree(state, &key, "/w/old");
+    state.projects.push(crate::sidebar_model::ProjectInfo {
+        id: "empty".into(),
+        name: "Empty".into(),
+        root_path: "/empty".into(),
+        view_key: String::new(),
+        non_git: false,
+    });
+    choose_project(state, &key, "empty");
+    assert_eq!(source(state)["path"], "/empty");
+    assert!(asked("/empty").is_some());
+    assert!(state.compose.branches[&key].worktrees.is_empty());
+}
+
+#[test]
 fn workspace_picker_search_and_checkout_use_the_new_project() {
     let (mut state, received) = live_state();
     state.projects.push(crate::sidebar_model::ProjectInfo {

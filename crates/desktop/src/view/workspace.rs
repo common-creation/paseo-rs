@@ -1417,23 +1417,45 @@ fn workspace_source(
     let mut choices = row()
         .role("radiogroup")
         .label(tr(lang, "分離方法"))
+        .flex_wrap()
         .gap(8.0);
-    for (choice, id, label, glyph) in [
+    let worktrees = state
+        .compose
+        .branches
+        .get(key)
+        .map(composer::BranchInputs::existing_worktrees)
+        .unwrap_or_default();
+    let existing = form.worktree.existing.as_deref();
+    let newest = worktrees.first().map(|worktree| worktree.path.as_str());
+    let mut options = vec![
         (
-            WorkspaceIsolation::Directory,
+            Some(WorkspaceIsolation::Directory),
             "new-workspace-local",
             tr(lang, "プロジェクトディレクトリ"),
             &icons::FOLDER,
         ),
         (
-            WorkspaceIsolation::Worktree,
+            Some(WorkspaceIsolation::Worktree),
             "new-workspace-worktree",
             tr(lang, "新しいワークツリー"),
             &icons::GIT_BRANCH,
         ),
-    ] {
-        let selected = form.isolation == choice;
+    ];
+    if newest.is_some() {
+        options.push((
+            None,
+            "new-workspace-existing",
+            tr(lang, "既存のワークツリー"),
+            &icons::FOLDER_GIT_2,
+        ));
+    }
+    for (choice, id, label, glyph) in options {
+        let selected = match choice {
+            Some(isolation) => existing.is_none() && form.isolation == isolation,
+            None => existing.is_some(),
+        };
         let key = key.clone();
+        let path = existing.or(newest).unwrap_or_default().to_owned();
         choices.push_child(
             row()
                 .key(id)
@@ -1456,7 +1478,10 @@ fn workspace_source(
                 .hover_fill(t.surface_hover)
                 .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted))
                 .child(text(label).font(type_scale::base()).color(t.foreground))
-                .on_press(move |state: &mut State| choose_workspace_isolation(state, &key, choice)),
+                .on_press(move |state: &mut State| match choice {
+                    Some(isolation) => choose_workspace_isolation(state, &key, isolation),
+                    None => composer::choose_existing_worktree(state, &key, &path),
+                }),
         );
     }
     fields.push_child(
@@ -1465,6 +1490,11 @@ fn workspace_source(
             .color(t.foreground_muted),
     );
     fields.push_child(choices);
+    if let Some(path) = existing {
+        fields.push_child(worktree_picker(
+            state, &worktrees, path, key, locked, t, layer,
+        ));
+    }
     if form.isolation == WorkspaceIsolation::Worktree
         && let Some(inputs) = state.compose.branches.get(key)
     {
@@ -1710,6 +1740,93 @@ fn host_picker(
     picker
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(&crate::theme::kit(t.dark), layer)
+}
+
+/// Picks which existing worktree the workspace works in.
+fn worktree_picker(
+    state: &State,
+    worktrees: &[&paseo_protocol::CheckoutWorktree],
+    chosen: &str,
+    key: &ComposerDraftKey,
+    locked: bool,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> El {
+    let lang = state.settings.lang();
+    let kit = crate::theme::kit(t.dark);
+    let open = state.open_menu == Some(ShellMenu::WorkspaceWorktree);
+    let selected = worktrees.iter().find(|worktree| worktree.path == chosen);
+    let draft = key.clone();
+    let trigger = picker_trigger(
+        "new-workspace-worktree-picker",
+        selected
+            .map_or(chosen, |worktree| composer::worktree_name(worktree))
+            .to_owned(),
+        icon(&icons::FOLDER_GIT_2, metrics::ICON_SM).color(t.foreground_muted),
+        Some(open),
+        locked,
+        t,
+    )
+    .help(tr(lang, "作業するワークツリーを選択"))
+    .on_press(move |s: &mut State| {
+        toggle_menu(s, ShellMenu::WorkspaceWorktree);
+        if s.open_menu == Some(ShellMenu::WorkspaceWorktree) {
+            let inputs = s.compose.branches.entry(draft.clone()).or_default();
+            inputs.worktree_search = Default::default();
+            composer::request_worktrees(s, &draft);
+        }
+    });
+    let search = &state.compose.branches[key].worktree_search;
+    let edit = key.clone();
+    let placeholder = tr(lang, "ワークツリーを検索");
+    let field = TextInput::new(search)
+        .label(placeholder)
+        .placeholder(placeholder)
+        .leading_icon(&icons::SEARCH)
+        .width(None)
+        .on_edit(move |s: &mut State| {
+            let inputs = s.compose.branches.entry(edit.clone()).or_default();
+            &mut inputs.worktree_search
+        })
+        .build(&kit)
+        .key("new-workspace-worktree-search");
+    let mut menu = Menu::new("new-workspace-worktree-menu")
+        .label(tr(lang, "ワークツリー"))
+        .placement(Placement::TopStart)
+        .trigger(trigger)
+        .open(open)
+        .min_width(360.0)
+        .custom(col().w_full().px(8.0).py(8.0).child(field));
+    let wanted = search.text.trim().to_lowercase();
+    let now = crate::pull_request::now_millis();
+    let mut found = false;
+    for worktree in worktrees {
+        let name = composer::worktree_name(worktree);
+        if !name.to_lowercase().contains(&wanted) && !worktree.path.to_lowercase().contains(&wanted)
+        {
+            continue;
+        }
+        found = true;
+        let (draft, path) = (key.clone(), worktree.path.clone());
+        let mut item = MenuItem::new(name.to_owned())
+            .key(format!("new-workspace-worktree-{path}"))
+            .icon(&icons::GIT_BRANCH)
+            .checked(path == chosen)
+            .on_select(move |s: &mut State| {
+                composer::choose_existing_worktree(s, &draft, &path);
+                set_open_menu(s, None);
+            });
+        if let Some(age) = crate::locale_time::format_time_ago(&worktree.created_at, now, lang) {
+            item = item.badge(age);
+        }
+        menu = menu.item(item);
+    }
+    if !found {
+        let message = tr(lang, "一致するワークツリーがありません。");
+        menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
+    }
+    menu.on_close(|s: &mut State| set_open_menu(s, None))
+        .build(&kit, layer)
 }
 
 fn ref_picker(
@@ -1970,23 +2087,33 @@ fn ref_picker(
                 } else {
                     label.to_owned()
                 };
-                menu = menu.item(
-                    MenuItem::new(if duplicate {
-                        trf(lang, "{0}（ローカル）", &[label])
+                let holder = checkout.then(|| inputs.worktree_holding(&name)).flatten();
+                let mut item = MenuItem::new(if duplicate {
+                    trf(lang, "{0}（ローカル）", &[label])
+                } else {
+                    label.to_owned()
+                })
+                .key(format!("new-workspace-ref-{id}"))
+                .checked(form.ref_checked(&name))
+                .on_select(move |s: &mut State| {
+                    if checkout {
+                        composer::choose_checkout_branch(s, &draft, &name);
+                    } else if let Some(form) = composer::workspace_form_mut(s, &draft) {
+                        form.worktree.selected_ref = Some(name.clone());
+                        form.worktree.checkout = false;
+                    }
+                    composer::clear_workspace_pr(s, &draft);
+                    set_open_menu(s, None);
+                });
+                // Checking it out means working there.
+                if let Some(worktree) = holder {
+                    item = item.badge(if worktree.contains_cwd {
+                        tr(lang, "プロジェクトディレクトリ内")
                     } else {
-                        label.to_owned()
-                    })
-                    .key(format!("new-workspace-ref-{id}"))
-                    .checked(form.ref_checked(&name))
-                    .on_select(move |s: &mut State| {
-                        if let Some(form) = composer::workspace_form_mut(s, &draft) {
-                            form.worktree.selected_ref = Some(name.clone());
-                            form.worktree.checkout = checkout;
-                        }
-                        composer::clear_workspace_pr(s, &draft);
-                        set_open_menu(s, None);
-                    }),
-                );
+                        tr(lang, "ワークツリー内")
+                    });
+                }
+                menu = menu.item(item);
             }
         }
         result => {

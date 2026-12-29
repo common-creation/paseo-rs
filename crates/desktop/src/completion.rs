@@ -88,7 +88,7 @@ fn search_cwd(state: &State, owner: &ComposerDraftKey) -> Option<String> {
     }
     let draft = state.compose.drafts.get(owner);
     draft
-        .and_then(|draft| Some(&draft.fork.as_deref()?.cwd))
+        .and_then(|draft| Some(draft.fork.as_deref()?.working_directory()))
         .or_else(|| {
             state
                 .composer_agent()

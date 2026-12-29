@@ -997,6 +997,15 @@ pub fn checkout_commits_list_request(request_id: &str, cwd: &str) -> SessionInbo
     ))
 }
 
+pub fn checkout_worktrees_list_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutWorktreesList(Box::new(
+        paseo_protocol::CheckoutWorktreesListRequestPayload {
+            cwd: cwd.to_owned(),
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
 pub fn checkout_commit_file_diff_request(
     request_id: &str,
     cwd: &str,
@@ -2118,6 +2127,10 @@ mod tests {
         assert_eq!(
             wire(checkout_commits_list_request("r", "/repo")),
             json!({"type":"checkout.commits.list.request","cwd":"/repo","requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_worktrees_list_request("r", "/repo")),
+            json!({"type":"checkout.worktrees.list.request","cwd":"/repo","requestId":"r"})
         );
         assert_eq!(
             wire(checkout_commit_file_diff_request(

@@ -812,6 +812,36 @@ pub struct CheckoutCommitsListResponsePayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CheckoutWorktreesListRequestPayload {
+    pub cwd: String,
+    pub request_id: String,
+}
+
+/// One git worktree of a repository, whoever created it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutWorktree {
+    pub path: String,
+    /// Null when HEAD is detached.
+    pub branch_name: RequiredNullable<String>,
+    pub head: RequiredNullable<String>,
+    /// ISO 8601.
+    pub created_at: String,
+    /// Whether the request's `cwd` is in this worktree.
+    pub contains_cwd: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutWorktreesListResponsePayload {
+    pub cwd: String,
+    pub worktrees: Vec<CheckoutWorktree>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct CheckoutCommitFileDiffRequestPayload {
     pub cwd: String,
     pub sha: String,

@@ -1703,6 +1703,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutRefresh { .. }
         | SessionInboundMessage::CheckoutDiffGet(_)
         | SessionInboundMessage::CheckoutCommitsList(_)
+        | SessionInboundMessage::CheckoutWorktreesList(_)
         | SessionInboundMessage::CheckoutCommitFileDiff(_)
         | SessionInboundMessage::SubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
@@ -2030,6 +2031,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
         SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
         SessionInboundMessage::CheckoutCommitsList(_) => "checkout.commits.list.request",
+        SessionInboundMessage::CheckoutWorktreesList(_) => "checkout.worktrees.list.request",
         SessionInboundMessage::CheckoutCommitFileDiff(_) => "checkout.commits.file_diff.request",
         SessionInboundMessage::SubscribeCheckoutDiffRequest(_) => "subscribe_checkout_diff_request",
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => {
@@ -2774,6 +2776,12 @@ fn request_handler(
             services
                 .workspace
                 .handle_paseo_worktree_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutWorktreesList(payload) => {
+            services
+                .workspace
+                .handle_git_worktree_list(&ctx, *payload)
                 .await;
         }
         SessionInboundMessage::CreatePaseoWorktree(payload) => {

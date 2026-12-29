@@ -1402,6 +1402,20 @@ pub(super) async fn branch_query(
             };
             let _ = reply.set(result);
         }
+        BranchQuery::Worktrees { cwd, reply } => {
+            let message = paseo_client::checkout_worktrees_list_request(&id, &cwd);
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::CheckoutWorktreesListResponse { payload }) => {
+                    match payload.error.into_option() {
+                        Some(error) => Err(error.message),
+                        None => Ok(payload.worktrees),
+                    }
+                }
+                Ok(_) => Err(tr(lang.get(), "ホストから予期しない応答がありました").into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
         BranchQuery::Validate { cwd, name, reply } => {
             let message = paseo_client::validate_branch_request(&id, &cwd, &name);
             let result = match client.request(message, &id).await {

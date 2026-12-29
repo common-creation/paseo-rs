@@ -659,6 +659,7 @@ pub enum ShellMenu {
     WorkspaceProject,
     WorkspaceHost,
     WorkspaceRef,
+    WorkspaceWorktree,
     SidebarDisplay,
     /// The header's "…" workspace menu.
     Workspace,
