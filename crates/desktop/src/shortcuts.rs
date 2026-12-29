@@ -1306,6 +1306,9 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
             modal_key(state, event, tx)
         };
     }
+    if state.browser_annotation_key_pressed(event) {
+        return true;
+    }
     // Ctrl and possibly Shift are still down while cancelling a reverse step.
     if event.key == Key::Escape && state.switcher.take().is_some() {
         return true;

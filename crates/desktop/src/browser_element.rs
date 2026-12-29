@@ -3,17 +3,20 @@
 use std::sync::Arc;
 
 use paseo_protocol::{AgentAttachment, OptionalNullable};
-use rune::TextEdit;
+use rune::clipboard::ClipboardImage;
+use rune::{ClipboardOffer, Key, KeyEvent, TextEdit, Tx};
 use serde::Deserialize;
 
 use crate::State;
 use crate::browser_webview::{ElementArea, ScreenshotError, ScreenshotImage, ScreenshotTarget};
 use crate::composer::{self, AttachmentKind, ComposerAttachment, ComposerImage, ImageSource};
 use crate::i18n::tr;
-use crate::state::{ActiveTab, ComposerDraftKey, WorkspaceTab};
+use crate::state::{ActiveTab, ComposerDraftKey, Page, WorkspaceTab, WorkspaceTabSlot};
 
 const SCRIPT: &str = include_str!("browser_element.js");
 const CANCEL: &str = "window.__paseoSelector?.destroy();";
+const MARKERS: &str = include_str!("browser_markers.js");
+const CLEAR_MARKERS: &str = "window.__paseoAnnotationMarkers?.destroy();";
 const SELECT_TIMEOUT_MS: u64 = 30_000;
 /// A screenshot asked for here answers with an id that starts with this.
 const CALL_PREFIX: &str = "browser-element:";
@@ -24,8 +27,27 @@ pub(crate) enum ElementPick {
     Selecting {
         token: String,
         until_ms: u64,
+        purpose: Purpose,
     },
     Annotating(Box<Annotation>),
+    /// A picture of the element is on its way to the clipboard.
+    Copying {
+        token: String,
+        text: String,
+    },
+}
+
+/// What the element is picked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Annotate,
+    Copy,
+}
+
+/// An element that is ready for the clipboard.
+pub(crate) struct ElementCopy {
+    text: String,
+    image: Option<ClipboardImage>,
 }
 
 /// A picked element whose comment the user is writing.
@@ -160,7 +182,7 @@ pub(crate) fn comment_key(browser_id: &str) -> String {
 
 impl State {
     /// Starts picking an element in the tab's page, or stops it.
-    pub(crate) fn toggle_browser_element_at(&mut self, id: &str, now_ms: u64) {
+    pub(crate) fn toggle_browser_element_at(&mut self, id: &str, purpose: Purpose, now_ms: u64) {
         let Some(browser) = self.browsers.get_mut(id) else {
             return;
         };
@@ -180,7 +202,7 @@ impl State {
             // Escape is the page's to hear.
             tabs.evaluate(id, &script).and_then(|()| tabs.focus(id))
         };
-        if started.is_err() || self.pull_request_chat().is_none() {
+        if started.is_err() || (purpose == Purpose::Annotate && !self.takes_browser_elements(id)) {
             let _ = self.browser_tabs.borrow().evaluate(id, CANCEL);
             self.browser_element_failed(false);
             return;
@@ -189,6 +211,7 @@ impl State {
             browser.element = Some(ElementPick::Selecting {
                 token,
                 until_ms: now_ms.saturating_add(SELECT_TIMEOUT_MS),
+                purpose,
             });
         }
     }
@@ -234,10 +257,12 @@ impl State {
         let Some(browser) = self.browsers.get_mut(id) else {
             return;
         };
-        if !matches!(&browser.element, Some(ElementPick::Selecting { token, .. }) if *token == report.token)
-        {
-            return;
-        }
+        let purpose = match &browser.element {
+            Some(ElementPick::Selecting { token, purpose, .. }) if *token == report.token => {
+                *purpose
+            }
+            _ => return,
+        };
         if report.cancelled || report.failed.is_some() {
             browser.element = None;
             if let Some(reason) = report.failed {
@@ -250,28 +275,73 @@ impl State {
         };
         let rect = element.bounding_rect;
         let call_id = format!("{CALL_PREFIX}{}", report.token);
-        browser.element = Some(ElementPick::Annotating(Box::new(Annotation {
-            token: report.token,
-            element,
-            screenshot: None,
-            comment: TextEdit::default(),
-        })));
+        browser.element = Some(match purpose {
+            Purpose::Annotate => ElementPick::Annotating(Box::new(Annotation {
+                token: report.token,
+                element,
+                screenshot: None,
+                comment: TextEdit::default(),
+            })),
+            Purpose::Copy => ElementPick::Copying {
+                token: report.token,
+                text: element.formatted(""),
+            },
+        });
         let tabs = self.browser_tabs.borrow();
-        if rect.width > 0 && rect.height > 0 {
-            // Without a picture the element is still worth attaching.
-            let _ = tabs.take_screenshot(
-                id,
-                &call_id,
-                ScreenshotTarget::Element(ElementArea {
-                    x: rect.x,
-                    y: rect.y,
-                    width: rect.width,
-                    height: rect.height,
-                }),
-            );
+        let capturing = rect.width > 0
+            && rect.height > 0
+            && tabs
+                .take_screenshot(
+                    id,
+                    &call_id,
+                    ScreenshotTarget::Element(ElementArea {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    }),
+                )
+                .is_ok();
+        if purpose == Purpose::Annotate {
+            // The comment is written outside the page, which has the keyboard.
+            let _ = tabs.focus_app(id);
         }
-        // The comment is written outside the page, which has the keyboard.
-        let _ = tabs.focus_app(id);
+        drop(tabs);
+        // Without a picture the element is still worth having.
+        if !capturing {
+            self.copy_browser_element(id, None);
+        }
+    }
+
+    /// Hands the element waiting for its picture to the clipboard.
+    fn copy_browser_element(&mut self, id: &str, image: Option<ClipboardImage>) {
+        if let Some(browser) = self.browsers.get_mut(id)
+            && let Some(ElementPick::Copying { text, .. }) = browser
+                .element
+                .take_if(|pick| matches!(pick, ElementPick::Copying { .. }))
+        {
+            self.element_copy = Some(ElementCopy { text, image });
+        }
+    }
+
+    pub(crate) fn drain_element_copy(&mut self, tx: &mut Tx) {
+        let Some(ElementCopy { text, image }) = self.element_copy.take() else {
+            return;
+        };
+        let mut offer = ClipboardOffer::new().text(text);
+        let mut copied = "要素をクリップボードにコピーしました";
+        if let Some(image) = image {
+            offer = offer.image(&image);
+            copied = "スクリーンショットをクリップボードにコピーしました";
+        }
+        tx.copy_formats_then(offer, move |state: &mut State, result, _| {
+            let message = match result {
+                Ok(()) => copied,
+                Err(_) => "スクリーンショットをコピーできませんでした",
+            };
+            let message = tr(state.settings.lang(), message);
+            crate::sidebar_archive::toast(state, message);
+        });
     }
 
     /// Whether `call_id` was the picture of an element.
@@ -284,12 +354,19 @@ impl State {
         let Some(token) = call_id.strip_prefix(CALL_PREFIX) else {
             return false;
         };
-        if let Some(browser) = self.browsers.get_mut(id)
-            && let Some(ElementPick::Annotating(annotation)) = &mut browser.element
-            && annotation.token == token
-            && let Ok(image) = result
+        let png = result.as_ref().ok().map(|image| image.png.as_slice());
+        match self
+            .browsers
+            .get_mut(id)
+            .and_then(|browser| browser.element.as_mut())
         {
-            annotation.screenshot = Some(image.png.as_slice().into());
+            Some(ElementPick::Annotating(annotation)) if annotation.token == token => {
+                annotation.screenshot = png.map(Into::into);
+            }
+            Some(ElementPick::Copying { token: own, .. }) if own == token => {
+                self.copy_browser_element(id, png.and_then(ClipboardImage::from_png));
+            }
+            _ => {}
         }
         true
     }
@@ -321,16 +398,48 @@ impl State {
         }
     }
 
-    /// Attaches the picked element, its picture and the comment to the workspace's chat.
+    /// Whether an element of the tab's page has a message to join.
+    fn takes_browser_elements(&self, id: &str) -> bool {
+        self.browsers
+            .get(id)
+            .is_some_and(|browser| !browser.workspace_id.is_empty())
+            || self.pull_request_chat().is_some()
+    }
+
+    /// Cancels or attaches on Escape and ⌘/Ctrl+Enter while a card is on screen, whatever has
+    /// the keyboard (upstream listens on the window).
+    pub(crate) fn browser_annotation_key_pressed(&mut self, event: &KeyEvent) -> bool {
+        let attach = event.key == Key::Enter && (event.mods.cmd || event.mods.ctrl);
+        if !(attach || event.key == Key::Escape) || self.page != Page::Workspace {
+            return false;
+        }
+        let shown: Vec<_> = self
+            .visible_panes()
+            .filter_map(|pane| match &pane.selected {
+                Some(WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id })) => {
+                    Some(browser_id.clone())
+                }
+                _ => None,
+            })
+            .filter(|id| self.browser_annotation_key(id).is_some())
+            .collect();
+        for id in &shown {
+            if attach {
+                self.attach_browser_element(id);
+            } else {
+                self.cancel_browser_annotation(id);
+            }
+        }
+        !shown.is_empty()
+    }
+
+    /// Attaches the picked element, its picture and the comment to the workspace's next message.
     pub(crate) fn attach_browser_element(&mut self, id: &str) {
-        let Some(mut key) = self.pull_request_chat() else {
+        if !self.takes_browser_elements(id) {
             self.browser_element_failed(false);
             return;
-        };
-        if self.compose.creating.contains_key(&key) {
-            // That message has left. `carry_browser_elements` hands it to the created agent.
-            key = ComposerDraftKey::between_chats(&key.workspace_id);
         }
+        let remote = self.pull_request_chat().filter(|key| key.is_remote());
         let Some(browser) = self.browsers.get_mut(id) else {
             return;
         };
@@ -340,6 +449,7 @@ impl State {
         else {
             return;
         };
+        let workspace_id = browser.workspace_id.clone();
         let Annotation {
             element,
             screenshot,
@@ -366,43 +476,104 @@ impl State {
                         bytes,
                     },
                 }),
+                url: element.url,
+                selector: element.selector,
             },
             name: element.tag,
         };
-        composer::push_attachment(self, &key, attachment);
+        if let Some(key) = remote {
+            composer::push_attachment(self, &key, attachment);
+            return;
+        }
+        self.compose
+            .browser_elements
+            .push((workspace_id, attachment));
+        self.carry_browser_elements();
     }
 
-    /// Picked elements belong to the workspace: whichever of its chats is in front carries
-    /// them.
+    /// Picked elements belong to the workspace: every chat of it on screen shows them, until one
+    /// of the chats sends or drops them.
     pub(crate) fn carry_browser_elements(&mut self) {
-        let Some(key) = self.pull_request_chat() else {
-            return;
-        };
+        let workspace = &self.selected_workspace;
+        let mut chats: Vec<_> = self
+            .visible_panes()
+            .filter_map(|pane| match &pane.selected {
+                Some(WorkspaceTabSlot::Agent(id)) => Some(ComposerDraftKey::new(workspace, id)),
+                Some(WorkspaceTabSlot::Other(WorkspaceTab::NewAgent { id })) => {
+                    Some(ComposerDraftKey::draft_tab(workspace, *id))
+                }
+                None if pane.slots.is_empty() => Some(ComposerDraftKey::empty_workspace(workspace)),
+                _ => None,
+            })
+            .collect();
         // The new-workspace form's agent works elsewhere.
         let elsewhere = matches!(
             self.active_tab,
             ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
         );
+        chats.extend(self.pull_request_chat().filter(|_| !elsewhere));
         let compose = &mut self.compose;
-        if elsewhere || key.is_remote() || compose.creating.contains_key(&key) {
-            return;
-        }
-        let mut moved = Vec::new();
-        for (owner, attachments) in &mut compose.attachments {
-            if *owner != key
-                && !owner.is_remote()
-                && owner.chat.is_none()
-                && owner.workspace_id == key.workspace_id
-                && !compose.creating.contains_key(owner)
-            {
-                moved.extend(attachments.extract_if(.., |attachment| {
-                    matches!(attachment.kind, AttachmentKind::BrowserElement { .. })
-                }));
+        // A failed send put these back.
+        for (owner, attachments) in &compose.attachments {
+            if owner.is_remote() || owner.chat.is_some() {
+                continue;
+            }
+            for attachment in attachments {
+                if matches!(attachment.kind, AttachmentKind::BrowserElement { .. })
+                    && !compose
+                        .browser_elements
+                        .iter()
+                        .any(|(_, element)| element.id == attachment.id)
+                {
+                    compose
+                        .browser_elements
+                        .push((owner.workspace_id.clone(), attachment.clone()));
+                }
             }
         }
-        if !moved.is_empty() {
-            compose.attachments.entry(key).or_default().extend(moved);
-            compose.attachments.retain(|_, left| !left.is_empty());
+        for chat in chats {
+            if chat.is_remote() || chat.chat.is_some() || compose.creating.contains_key(&chat) {
+                continue;
+            }
+            for (workspace_id, element) in &compose.browser_elements {
+                if *workspace_id != chat.workspace_id {
+                    continue;
+                }
+                let attachments = compose.attachments.entry(chat.clone()).or_default();
+                if attachments.iter().all(|shown| shown.id != element.id) {
+                    attachments.push(element.clone());
+                }
+            }
+        }
+    }
+
+    /// Numbers the attached elements on the pages they came from.
+    pub(crate) fn sync_browser_markers(&mut self) {
+        for (id, browser) in &mut self.browsers {
+            let markers: Vec<_> = self
+                .compose
+                .browser_elements
+                .iter()
+                .filter(|(workspace_id, _)| *workspace_id == browser.workspace_id)
+                .enumerate()
+                .filter_map(|(index, (_, element))| match &element.kind {
+                    AttachmentKind::BrowserElement { url, selector, .. } if *url == browser.url => {
+                        Some((index + 1, selector.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if markers == browser.markers {
+                continue;
+            }
+            let script = if markers.is_empty() {
+                CLEAR_MARKERS.to_owned()
+            } else {
+                format!("{MARKERS}({});", serde_json::json!(markers))
+            };
+            if self.browser_tabs.borrow().evaluate(id, &script).is_ok() {
+                browser.markers = markers;
+            }
         }
     }
 }

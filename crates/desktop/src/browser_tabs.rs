@@ -523,6 +523,7 @@ impl BrowserTabs {
                             if source.upgrade().is_some() {
                                 let before = state.browser_annotation_key(&id);
                                 state.apply_browser_event(&id, event);
+                                state.drain_element_copy(tx);
                                 let comment = state.browser_annotation_key(&id);
                                 if let Some(key) = comment.filter(|_| before.is_none()) {
                                     tx.focus(&key, false);

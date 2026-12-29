@@ -2081,11 +2081,6 @@ impl ComposerDraftKey {
         Self::new(workspace_id, &format!("{}empty", Self::DRAFT_PREFIX))
     }
 
-    /// Holds what waits for the workspace's next chat. No composer shows it.
-    pub(crate) fn between_chats(workspace_id: &str) -> Self {
-        Self::new(workspace_id, &format!("{}waiting", Self::DRAFT_PREFIX))
-    }
-
     /// The composer of the agent's own tab, whose settings its chats share.
     pub(crate) fn of_agent(&self) -> Self {
         Self {
@@ -2630,6 +2625,7 @@ pub struct State {
     pub(crate) file_discard: Option<file_tab::Discard>,
     /// Takes edits of an annotation that is already gone.
     pub(crate) idle_annotation: TextEdit,
+    pub(crate) element_copy: Option<crate::browser_element::ElementCopy>,
     pub(crate) explorer_tab_actions: crate::explorer_tabs::ExplorerTabActions,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
     /// The Explorer's tabs of each workspace where they were changed.
@@ -3200,6 +3196,7 @@ impl Default for State {
             vim: Default::default(),
             file_discard: None,
             idle_annotation: TextEdit::default(),
+            element_copy: None,
             explorer_tab_actions: Default::default(),
             file_events: None,
             explorer_strips: BTreeMap::new(),

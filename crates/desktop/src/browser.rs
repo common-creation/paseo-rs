@@ -56,6 +56,8 @@ pub(crate) struct BrowserState {
     loading_since_ms: u64,
     pub webview_error: Option<String>,
     pub element: Option<ElementPick>,
+    /// The numbers the page shows, and the selectors of the elements that have them.
+    pub(crate) markers: Vec<(usize, String)>,
 }
 
 impl Default for BrowserState {
@@ -80,6 +82,7 @@ impl BrowserState {
             loading_since_ms: 0,
             webview_error: None,
             element: None,
+            markers: Vec::new(),
         }
     }
 
@@ -120,6 +123,8 @@ impl BrowserState {
 
     pub(crate) fn load_finished(&mut self, url: &str) -> bool {
         self.loading = false;
+        // The new document has none yet.
+        self.markers.clear();
         self.update_location(url).unwrap_or(false)
     }
 

@@ -2,6 +2,7 @@ use super::{BridgeCommand, State, WorkspaceTab, WorkspaceTabSlot, close_workspac
 use crate::browser_automation::{
     AutomationHost, Capture, DialogCapture, Input, SendInput, TabInfo,
 };
+use crate::browser_element::Purpose;
 use paseo_protocol::browser::{
     BrowserAutomationCommandName, BrowserAutomationExecuteRequest as Request,
     BrowserAutomationExecuteResponsePayload as Response,
@@ -83,8 +84,12 @@ impl State {
         self.browser_tabs.borrow_mut().remove(id);
     }
 
-    pub(crate) fn toggle_browser_element(&mut self, id: &str) {
-        self.toggle_browser_element_at(id, now_ms());
+    pub(crate) fn annotate_browser_element(&mut self, id: &str) {
+        self.toggle_browser_element_at(id, Purpose::Annotate, now_ms());
+    }
+
+    pub(crate) fn screenshot_browser_element(&mut self, id: &str) {
+        self.toggle_browser_element_at(id, Purpose::Copy, now_ms());
     }
 
     pub(crate) fn poll_browser_loads(&mut self) -> (bool, Option<Duration>) {
@@ -92,6 +97,7 @@ impl State {
     }
 
     fn poll_browser_loads_at(&mut self, now: u64) -> (bool, Option<Duration>) {
+        self.sync_browser_markers();
         let (mut changed, next_element) = self.expire_browser_elements(now);
         let next = self
             .browsers

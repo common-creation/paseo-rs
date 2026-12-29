@@ -156,7 +156,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 && !(event.mods.ctrl && event.mods.shift)
                 && !(cfg!(target_os = "macos") && event.mods.cmd)
             {
-                return false;
+                return state.browser_annotation_key_pressed(event);
             }
             if shortcuts::preview(state, event, tx) {
                 return true;

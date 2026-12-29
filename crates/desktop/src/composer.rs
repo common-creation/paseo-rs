@@ -496,6 +496,9 @@ pub enum AttachmentKind {
     BrowserElement {
         value: Box<AgentAttachment>,
         screenshot: Option<ComposerImage>,
+        /// Where the page shows its number.
+        url: String,
+        selector: String,
     },
     /// A file uploaded at pick time (upstream's "ファイルをアップロード").
     File {
@@ -1659,6 +1662,8 @@ pub struct ComposerStore {
     pub(crate) completion: crate::completion::Store,
     pub(crate) auto_attach: auto_attach::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
+    /// The picked page elements waiting for a message, by workspace. Its chats show copies.
+    pub(crate) browser_elements: Vec<(String, ComposerAttachment)>,
     /// The choices of new agents, and under an agent's own key those of the provider its next
     /// message moves it to (see [`provider_switch`]).
     pub drafts: BTreeMap<ComposerDraftKey, DraftConfig>,
@@ -1752,6 +1757,7 @@ impl Default for ComposerStore {
             completion: Default::default(),
             auto_attach: Default::default(),
             attachments: BTreeMap::new(),
+            browser_elements: Vec::new(),
             drafts: BTreeMap::new(),
             branches: BTreeMap::new(),
             unplaced: None,
@@ -1873,6 +1879,7 @@ impl ComposerStore {
         self.completion = Default::default();
         self.auto_attach = Default::default();
         self.attachments.clear();
+        self.browser_elements.clear();
         self.drafts.clear();
         self.sent_switches.clear();
         self.switch_edits.clear();
@@ -1952,6 +1959,28 @@ impl ComposerStore {
         if !attachments.is_empty() {
             self.recorded_attachments.insert(message_id, attachments);
         }
+    }
+
+    /// Takes what `key`'s message leaves with.
+    pub(crate) fn take_attachments(&mut self, key: &ComposerDraftKey) -> Vec<ComposerAttachment> {
+        let taken = self.attachments.remove(key).unwrap_or_default();
+        for attachment in &taken {
+            self.drop_browser_element(attachment);
+        }
+        taken
+    }
+
+    /// An element one chat sent or dropped leaves the workspace's others as well.
+    fn drop_browser_element(&mut self, attachment: &ComposerAttachment) {
+        if !matches!(attachment.kind, AttachmentKind::BrowserElement { .. }) {
+            return;
+        }
+        self.browser_elements
+            .retain(|(_, element)| element.id != attachment.id);
+        self.attachments.retain(|_, attachments| {
+            attachments.retain(|shown| shown.id != attachment.id);
+            !attachments.is_empty()
+        });
     }
 
     pub(crate) fn drop_attachments(&mut self, key: &ComposerDraftKey) {
@@ -4636,6 +4665,7 @@ pub(crate) fn remove_attachment(state: &mut State, id: u64) {
     let Some((owner, removed)) = removed else {
         return;
     };
+    state.compose.drop_browser_element(&removed);
     state.compose.auto_attach.removed(owner, &removed);
     state
         .compose
@@ -4820,7 +4850,9 @@ pub(crate) fn outgoing_attachments(
                 ));
             }
             AttachmentKind::Image(image) => images.push(image.clone()),
-            AttachmentKind::BrowserElement { value, screenshot } => {
+            AttachmentKind::BrowserElement {
+                value, screenshot, ..
+            } => {
                 images.extend(screenshot.clone());
                 ready.push((**value).clone());
             }
@@ -5118,7 +5150,7 @@ fn send_message(
             // Cleared at once, as upstream does, but kept until the daemon accepts the message
             // so a failed send can put it back. Only direct sends show a pending row. The
             // attachments leave the composer before it is cleared, keeping their thumbnails.
-            let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
+            let attachments = state.compose.take_attachments(&key);
             state.clear_composer_draft(&key);
             state.compose.restored.remove(&key);
             if switch.is_some() {
@@ -5266,7 +5298,7 @@ fn create_agent(
         if sent {
             // Upstream's draft tab clears on submit: the prompt shows as the pending message,
             // and the text and attachments go back should the creation fail.
-            let attachments = state.compose.attachments.remove(&key).unwrap_or_default();
+            let attachments = state.compose.take_attachments(&key);
             state.clear_composer_draft(&key);
             state.compose.restored.remove(&key);
             state.compose.creating.insert(

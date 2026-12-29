@@ -50,7 +50,7 @@ fn save_button() -> serde_json::Value {
 #[test]
 fn a_picked_element_joins_the_message_with_its_picture_and_comment() {
     let (mut state, id, fake) = with_page();
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     let calls = fake.take_calls();
     assert!(
         matches!(&calls[..], [(_, FakeCall::Evaluate(script)), (_, FakeCall::Focus)]
@@ -121,13 +121,13 @@ fn a_picked_element_joins_the_message_with_its_picture_and_comment() {
         .join("\n")
     );
 
-    // Another chat of the workspace takes it over.
+    // Another chat of the workspace shows it too.
     crate::state::open_new_agent_tab(&mut state);
     state.sync_composer_owner();
     let draft = state.workspace_composer_key().unwrap();
     assert_ne!(draft, key);
     assert_eq!(state.compose.attachments[&draft], attached);
-    assert!(!state.compose.attachments.contains_key(&key));
+    assert_eq!(state.compose.attachments[&key], attached);
 
     // One picked while the chat's agent is being created waits for that agent.
     state.compose.creating.insert(
@@ -138,7 +138,7 @@ fn a_picked_element_joins_the_message_with_its_picture_and_comment() {
             attachments: Vec::new(),
         },
     );
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     let pick = self::token(&state, &id);
     report(&mut state, &id, save_button(), &pick);
     state.attach_browser_element(&id);
@@ -147,6 +147,116 @@ fn a_picked_element_joins_the_message_with_its_picture_and_comment() {
     state.compose.creating.remove(&draft);
     state.sync_composer_owner();
     assert_eq!(state.compose.attachments[&draft].len(), 2);
+
+    // Closing a chat leaves them to the others. Dropping one drops it everywhere.
+    state.compose.forget_draft(&draft);
+    state.sync_composer_owner();
+    assert_eq!(state.compose.attachments[&draft].len(), 2);
+    crate::composer::remove_attachment(&mut state, attached[0].id);
+    state.sync_composer_owner();
+    assert_eq!(state.compose.attachments[&draft].len(), 1);
+    assert!(!state.compose.attachments.contains_key(&key));
+
+    // What was sent comes back to every chat if the send fails.
+    let sent = state.compose.take_attachments(&draft);
+    state.sync_composer_owner();
+    assert!(state.compose.attachments.is_empty());
+    state.compose.attachments.insert(key.clone(), sent.clone());
+    state.sync_composer_owner();
+    assert_eq!(state.compose.attachments[&draft], sent);
+}
+
+#[test]
+fn the_page_numbers_the_attached_elements() {
+    let (mut state, id, fake) = with_page();
+    let scripts = |fake: &FakeWebviews| -> Vec<String> {
+        fake.take_calls()
+            .into_iter()
+            .filter_map(|(_, call)| match call {
+                FakeCall::Evaluate(script) => Some(script),
+                _ => None,
+            })
+            .collect()
+    };
+    for url in ["https://example.com/other", "https://example.com/form"] {
+        state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
+        let pick = token(&state, &id);
+        let mut element = save_button();
+        element["element"]["url"] = json!(url);
+        report(&mut state, &id, element, &pick);
+        state.attach_browser_element(&id);
+    }
+    scripts(&fake);
+    state.sync_browser_markers();
+    assert!(scripts(&fake).is_empty(), "both came from other pages");
+
+    let form = || WebviewEvent::PageLoadFinished("https://example.com/form".into());
+    let numbered = |scripts: &[String]| matches!(scripts, [script] if script.ends_with(r#"([[2,"main > button:nth-of-type(2)"]]);"#));
+    state.apply_browser_event(&id, form());
+    state.sync_browser_markers();
+    assert!(numbered(&scripts(&fake)));
+    state.sync_browser_markers();
+    assert!(scripts(&fake).is_empty());
+    // A reloaded document starts without them.
+    state.apply_browser_event(&id, form());
+    state.sync_browser_markers();
+    assert!(numbered(&scripts(&fake)));
+
+    let last = state.compose.browser_elements[1].1.id;
+    crate::composer::remove_attachment(&mut state, last);
+    state.sync_browser_markers();
+    assert_eq!(scripts(&fake), [CLEAR_MARKERS]);
+}
+
+#[test]
+fn a_screenshot_goes_to_the_clipboard() {
+    let (state, id, fake) = with_page();
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let png = ClipboardImage::from_rgba(1, 1, &[0, 0, 0, 255])
+        .unwrap()
+        .png()
+        .to_vec();
+    for (captured, notice) in [
+        (true, "スクリーンショットをクリップボードにコピーしました"),
+        (false, "要素をクリップボードにコピーしました"),
+    ] {
+        rt.state.toggle_browser_element_at(&id, Purpose::Copy, 0);
+        let pick = token(&rt.state, &id);
+        report(&mut rt.state, &id, save_button(), &pick);
+        assert!(rt.state.browser_annotation_key(&id).is_none());
+        let calls = fake.take_calls();
+        assert!(matches!(
+            calls.last(),
+            Some((_, FakeCall::TakeScreenshot(..)))
+        ));
+        let result = if captured {
+            Ok(ScreenshotImage {
+                png: png.clone(),
+                width: 1,
+                height: 1,
+            })
+        } else {
+            Err(ScreenshotError::Failed("gone".into()))
+        };
+        let call_id = format!("{CALL_PREFIX}{pick}");
+        rt.state
+            .apply_browser_event(&id, WebviewEvent::Screenshot { call_id, result });
+        rt.update(|state, tx| state.drain_element_copy(tx));
+        for _ in 0..3 {
+            rt.frame(0.);
+        }
+        assert_eq!(
+            crate::sidebar_archive::take_toast(&mut rt.state).as_deref(),
+            Some(notice)
+        );
+        let content = clipboard.content().unwrap();
+        assert!(content.text().starts_with("<browser-element url="));
+        assert!(!content.text().contains("feedback:"));
+        assert_eq!(content.image().is_some(), captured);
+    }
+    assert!(rt.state.compose.browser_elements.is_empty());
 }
 
 #[test]
@@ -157,26 +267,26 @@ fn picking_stops_when_cancelled_navigated_or_out_of_time() {
             .iter()
             .any(|(_, call)| matches!(call, FakeCall::Evaluate(script) if script == CANCEL))
     };
-    state.toggle_browser_element_at(&id, 0);
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     assert!(state.browsers[&id].element.is_none() && stopped(&fake));
 
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     let pick = token(&state, &id);
     report(&mut state, &id, json!({"cancelled": true}), &pick);
     assert!(state.browsers[&id].element.is_none());
     assert!(crate::sidebar_archive::take_toast(&mut state).is_none());
 
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     let pick = token(&state, &id);
     report(&mut state, &id, json!({"failed": "loading"}), &pick);
     assert!(state.browsers[&id].element.is_none());
     assert!(crate::sidebar_archive::take_toast(&mut state).is_some());
 
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     state.apply_browser_event(&id, WebviewEvent::PageLoadStarted("https://a.test/".into()));
     assert!(state.browsers[&id].element.is_none());
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     assert!(state.browsers[&id].element.is_none(), "still loading");
     assert!(crate::sidebar_archive::take_toast(&mut state).is_some());
     state.apply_browser_event(
@@ -184,7 +294,7 @@ fn picking_stops_when_cancelled_navigated_or_out_of_time() {
         WebviewEvent::PageLoadFinished("https://a.test/".into()),
     );
 
-    state.toggle_browser_element_at(&id, 5);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 5);
     fake.take_calls();
     assert_eq!(state.expire_browser_elements(1_005), (false, Some(29_000)));
     assert_eq!(state.expire_browser_elements(30_005), (true, None));
@@ -195,7 +305,7 @@ fn picking_stops_when_cancelled_navigated_or_out_of_time() {
 #[test]
 fn the_card_takes_a_comment_and_the_keyboard() {
     let (mut state, id, _fake) = with_page();
-    state.toggle_browser_element_at(&id, 0);
+    state.toggle_browser_element_at(&id, Purpose::Annotate, 0);
     let pick = token(&state, &id);
     report(&mut state, &id, save_button(), &pick);
     let env = rune::Env::new(true, 1.);
@@ -229,12 +339,16 @@ fn the_card_takes_a_comment_and_the_keyboard() {
         matches!(&**value, AgentAttachment::Text { text, .. } if text.contains("feedback: Bigger"))
     );
 
-    rt.state.toggle_browser_element_at(&id, 0);
+    rt.state
+        .toggle_browser_element_at(&id, Purpose::Annotate, 0);
     let pick = token(&rt.state, &id);
     report(&mut rt.state, &id, save_button(), &pick);
     rt.update(|_, _| {});
     rt.frame(0.);
-    rt.click(&key);
+    // The card hears the keys wherever they go.
+    let composer = rt.state.composer_input_key(&chat);
+    rt.update(move |_, tx| tx.focus(&composer, false));
+    rt.frame(0.);
     press(&mut rt, rune::Key::Escape, Default::default());
     assert!(rt.find(&key).is_none());
     assert_eq!(attached(&rt).len(), 1);

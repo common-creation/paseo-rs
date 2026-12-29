@@ -9,12 +9,9 @@ use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use crate::agent_chat::Place;
-use crate::browser_element::{self, Annotation, ElementPick};
+use crate::browser_element::{self, Annotation, ElementPick, Purpose};
 use crate::composer;
-use rune::{
-    Color, El, Icon, Key, KeyEvent, PointerEvent, PointerPress, Tx, col, el, icon, row, spacer,
-    text,
-};
+use rune::{Color, El, Icon, PointerEvent, PointerPress, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, TextArea, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
@@ -948,23 +945,38 @@ fn browser_tab(
         toolbar.push_child(browser_profile_picker(state, browser_id, t, kit, id, layer));
     }
     if state.browser_webview_available {
-        let selecting = matches!(browser.element, Some(ElementPick::Selecting { .. }));
-        let label = if selecting {
-            tr(lang, "要素セレクターをキャンセル")
-        } else {
-            tr(lang, "要素に注釈を付ける")
+        let picking = match browser.element {
+            Some(ElementPick::Selecting { purpose, .. }) => Some(purpose),
+            _ => None,
         };
-        let mut pick = control(
+        let mut pick = |key, glyph, label, purpose, action: fn(&mut State, &str)| {
+            let selecting = picking == Some(purpose);
+            let label = if selecting {
+                "要素セレクターをキャンセル"
+            } else {
+                label
+            };
+            let mut button =
+                control(key, icons::named(glyph), tr(lang, label), action).checked(selecting);
+            if selecting {
+                button = button.fill(t.accent.alpha(0.125));
+            }
+            toolbar.push_child(button);
+        };
+        pick(
             "browser-element",
-            icons::named("mouse-pointer-2"),
-            label,
-            State::toggle_browser_element,
-        )
-        .checked(selecting);
-        if selecting {
-            pick = pick.fill(t.accent.alpha(0.125));
-        }
-        toolbar.push_child(pick);
+            "mouse-pointer-2",
+            "要素に注釈を付ける",
+            Purpose::Annotate,
+            State::annotate_browser_element,
+        );
+        pick(
+            "browser-element-screenshot",
+            "camera",
+            "要素のスクリーンショット",
+            Purpose::Copy,
+            State::screenshot_browser_element,
+        );
     }
     toolbar.push_child(super::action_button(
         pane_key(id, "browser-open"),
@@ -1044,7 +1056,7 @@ fn annotation_card(
     kit: &Kit,
 ) -> El {
     let owner = || browser_id.to_owned();
-    let (edit, keys, close, cancel, submit) = (owner(), owner(), owner(), owner(), owner());
+    let (edit, close, cancel, submit) = (owner(), owner(), owner(), owner());
     let placeholder = tr(lang, "この要素についてエージェントへのメッセージ…");
     let comment = TextArea::new(&annotation.comment)
         .width(None)
@@ -1053,16 +1065,6 @@ fn annotation_card(
         .label(placeholder)
         .placeholder(placeholder)
         .on_edit(move |state: &mut State| state.browser_annotation_comment(&edit))
-        .on_key_preview(move |state: &mut State, event: &KeyEvent, _: &mut Tx| {
-            if event.key == Key::Escape {
-                state.cancel_browser_annotation(&keys);
-            } else if event.key == Key::Enter && (event.mods.cmd || event.mods.ctrl) {
-                state.attach_browser_element(&keys);
-            } else {
-                return false;
-            }
-            true
-        })
         .build(kit)
         .key(browser_element::comment_key(browser_id))
         .w_full();
