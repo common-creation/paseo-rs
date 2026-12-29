@@ -144,7 +144,7 @@ impl AgentService {
                         && stored_provider_handle(record).is_none()
                 }) {
                     if let Some(stamp) = record.and_then(|r| r.archived_at.as_option()) {
-                        self.restore_for_refresh(&agent_id, stamp.clone()).await?;
+                        self.restore_archived(&agent_id, stamp.clone()).await?;
                         let size = timeline_size(&inner, &agent_id).await?;
                         return Ok((agent_id, size, false));
                     }

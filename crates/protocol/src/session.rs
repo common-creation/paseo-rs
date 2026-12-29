@@ -129,6 +129,7 @@ pub const AGENT_MESSAGE_QUEUE_FEATURE: &str = "agentMessageQueue";
 pub const REWIND_FEATURE: &str = "rewind";
 pub const PROVIDER_SWITCHING_FEATURE: &str = "providerSwitching";
 pub const TIMELINE_REWIND_OPERATIONS_FEATURE: &str = "timelineRewindOperations";
+pub const UNARCHIVE_AGENT_FEATURE: &str = "unarchiveAgent";
 pub const IMPORT_SESSION_WORKSPACE_TARGET_FEATURE: &str = "importSessionWorkspaceTarget";
 pub const IMPORT_SESSION_SEARCH_FEATURE: &str = "importSessionSearch";
 pub const PUSH_TOKEN_REVOCATION_FEATURE: &str = "pushTokenRevocation";
@@ -1671,6 +1672,12 @@ pub enum SessionInboundMessage {
         request_id: String,
         agent_id: String,
     },
+    /// Needs `UNARCHIVE_AGENT_FEATURE`.
+    #[serde(rename = "agent.unarchive.request")]
+    UnarchiveAgent {
+        request_id: String,
+        agent_id: String,
+    },
     #[serde(rename = "update_agent_request")]
     UpdateAgent {
         request_id: String,
@@ -2542,6 +2549,10 @@ pub enum SessionOutboundMessage {
     AgentDeleted { payload: Box<AgentDeletedPayload> },
     #[serde(rename = "agent_archived")]
     AgentArchived { payload: Box<AgentArchivedPayload> },
+    #[serde(rename = "agent.unarchive.response")]
+    AgentUnarchiveResponse {
+        payload: Box<AgentUnarchiveResponsePayload>,
+    },
     #[serde(rename = "update_agent_response")]
     UpdateAgentResponse { payload: Box<AgentActionAck> },
     #[serde(rename = "agent_update")]
@@ -4064,6 +4075,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerUsageList"
             | "pluginAuthentication"
             | "agentDetach"
+            | UNARCHIVE_AGENT_FEATURE
             | "agentThinkingUpdate"
             | "daemonAccounts"
             | "daemonDiagnostics"
@@ -5788,6 +5800,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "agent.background_work.stop.request"
                         | "delete_agent_request"
                         | "archive_agent_request"
+                        | "agent.unarchive.request"
                         | "update_agent_request"
                         | "cancel_agent_request"
                         | "agent_permission_response"
@@ -6096,6 +6109,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "agent.detach.response"
                     | "agent_deleted"
                     | "agent_archived"
+                    | "agent.unarchive.response"
                     | "update_agent_response"
                     | "agent_update"
                     | "agent_stream"
@@ -6555,6 +6569,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::UnarchiveAgent { request_id, .. }
         | SessionInboundMessage::ListProviderSubagents { request_id, .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
         | SessionInboundMessage::DetachAgent { request_id, .. }

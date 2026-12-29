@@ -1757,6 +1757,11 @@ impl DaemonClient {
         server_feature(&self.server_info, paseo_protocol::REWIND_FEATURE)
     }
 
+    /// Whether an archived agent can come back without a reload.
+    pub fn supports_unarchive_agent(&self) -> bool {
+        server_feature(&self.server_info, paseo_protocol::UNARCHIVE_AGENT_FEATURE)
+    }
+
     pub fn supports_timeline_rewind_operations(&self) -> bool {
         server_feature(
             &self.server_info,

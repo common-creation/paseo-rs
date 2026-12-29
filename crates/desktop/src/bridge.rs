@@ -1407,7 +1407,12 @@ pub enum BridgeCommand {
     },
     /// A correlated page or workspace archive read.
     FetchHistoryPage(HistoryQuery),
-    RefreshHistoryAgent {
+    /// Reload an agent.
+    RefreshAgent {
+        request_id: String,
+        agent_id: String,
+    },
+    UnarchiveAgent {
         request_id: String,
         agent_id: String,
     },
@@ -1883,7 +1888,8 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("mode", mode)
                 .field("request_id", request_id)
                 .finish(),
-            Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
+            Self::RefreshAgent { .. } => formatter.write_str("RefreshAgent"),
+            Self::UnarchiveAgent { .. } => formatter.write_str("UnarchiveAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::MeasureLatency { .. } => formatter.write_str("MeasureLatency(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -7324,7 +7330,8 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::WatchMcpServers(_) | BridgeCommand::Authentication(_))
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
-            | Ok(BridgeCommand::RefreshHistoryAgent { .. })
+            | Ok(BridgeCommand::RefreshAgent { .. })
+            | Ok(BridgeCommand::UnarchiveAgent { .. })
             | Ok(BridgeCommand::RefreshUsage { .. })
             // The UI drops its agent usage reads when the connection does.
             | Ok(BridgeCommand::RefreshAgentUsage { .. })
@@ -11044,7 +11051,14 @@ async fn run_connected(
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                     }
                                 }
-                                Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
+                                Ok(BridgeCommand::UnarchiveAgent { request_id, agent_id }) => {
+                                    let supported = events_client.supports_unarchive_agent();
+                                    let message = sidebar.unarchive_request(request_id, agent_id, supported);
+                                    if let Err(error) = events_client.send(message).await {
+                                        break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                                    }
+                                }
+                                Ok(BridgeCommand::RefreshAgent { request_id, agent_id }) => {
                                     let message = sidebar.refresh_request(request_id, agent_id);
                                     if let Err(error) = events_client.send(message).await {
                                         break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));

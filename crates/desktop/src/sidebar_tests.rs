@@ -923,7 +923,7 @@ fn history_workspace_submenu_requests_and_reopens_archived_agent() {
     });
     rt.frame(0.01);
     rt.click("workspace-archived-old");
-    let Ok(BridgeCommand::RefreshHistoryAgent {
+    let Ok(BridgeCommand::UnarchiveAgent {
         request_id,
         agent_id,
     }) = received.try_recv()
@@ -967,7 +967,7 @@ fn history_restores_workspace_before_refresh_in_either_event_order() {
             assert!(received.try_recv().is_err());
             crate::sidebar_archive::handle(&mut state, event);
         }
-        let Ok(BridgeCommand::RefreshHistoryAgent {
+        let Ok(BridgeCommand::UnarchiveAgent {
             request_id,
             agent_id,
         }) = received.try_recv()
@@ -1017,7 +1017,7 @@ fn history_navigation_cancels_late_selection() {
         state.page = Page::Schedules;
         let target = state.workspaces[0].agents[0].id.clone();
         sidebar_actions::reopen_agent(&mut state, &target);
-        let Ok(BridgeCommand::RefreshHistoryAgent { request_id, .. }) = received.try_recv() else {
+        let Ok(BridgeCommand::UnarchiveAgent { request_id, .. }) = received.try_recv() else {
             panic!("expected refresh");
         };
         navigate(&mut state);
@@ -1136,7 +1136,7 @@ fn history_archived_click_waits_for_refresh_and_directory() {
         rt.update(|state, _| {
             sidebar_actions::restore_history_entry(state, &history_fixture("reopen"));
         });
-        let Ok(BridgeCommand::RefreshHistoryAgent {
+        let Ok(BridgeCommand::UnarchiveAgent {
             request_id,
             agent_id,
         }) = received.try_recv()
@@ -1151,7 +1151,10 @@ fn history_archived_click_waits_for_refresh_and_directory() {
                     message: "Agent reopen cannot be refreshed because it lacks persistence".into(),
                 }
             } else {
-                BridgeEvent::HistoryRefreshed { request_id, diverged: false }
+                BridgeEvent::HistoryRefreshed {
+                    request_id,
+                    diverged: false,
+                }
             },
             BridgeEvent::Directory { workspaces },
         ];
@@ -3610,7 +3613,7 @@ fn archived_tab_lists_agents_then_workspaces() {
     )));
     assert!(!sent.iter().any(|command| matches!(
         command,
-        BridgeCommand::RecoverWorkspace { .. } | BridgeCommand::RefreshHistoryAgent { .. }
+        BridgeCommand::RecoverWorkspace { .. } | BridgeCommand::UnarchiveAgent { .. }
     )));
 }
 
@@ -3809,7 +3812,7 @@ fn archived_tab_unarchives_from_the_row_button() {
     assert!(rt.state.command_center.is_none());
     assert!(commands.try_iter().any(|command| matches!(
         command,
-        BridgeCommand::RefreshHistoryAgent { agent_id, .. } if agent_id == "old"
+        BridgeCommand::UnarchiveAgent { agent_id, .. } if agent_id == "old"
     )));
 }
 

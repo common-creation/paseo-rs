@@ -1602,6 +1602,10 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                     Value::Bool(true),
                 ),
                 ("workspaceRecovery".to_owned(), Value::Bool(true)),
+                (
+                    paseo_protocol::UNARCHIVE_AGENT_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
                 ("connectedClients".to_owned(), Value::Bool(true)),
                 ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
                 ("creationLifecycle".to_owned(), Value::Bool(true)),

@@ -311,6 +311,43 @@ async fn only_refresh_keeps_agent_unarchived_after_failed_reload() {
 }
 
 #[tokio::test]
+async fn unarchiving_brings_an_agent_back_without_opening_its_session() {
+    let Some(mut f) = Fixture::new(None).await else {
+        return;
+    };
+    f.prompt("first").await;
+    f.archive().await;
+    f.daemon.shutdown().await.unwrap();
+    // Opening the session would fail.
+    configure(f.home.path(), &f.home.path().join("missing-claude"));
+    f.daemon = start(f.home.path()).await;
+    f.client = Client::connect(&f.daemon, None).await;
+    let (mut observer, subscription) = f.observer().await;
+    let size = f.timeline_size();
+    let request = json!({"type":"agent.unarchive.request","agentId":f.id});
+    for _ in 0..2 {
+        let reply = f
+            .client
+            .request(request.clone(), "agent.unarchive.response")
+            .await;
+        assert_eq!(reply["agentId"], f.id);
+        assert_eq!(reply["error"], Value::Null);
+    }
+    let update = observer.event("agent_update").await;
+    assert_eq!(update["subscriptionId"], subscription);
+    assert_eq!(update["agent"]["id"], f.id);
+    assert!(update["agent"]["archivedAt"].is_null());
+    let record = f.storage().get(&f.id).unwrap().unwrap();
+    assert!(record.archived_at.as_option().is_none());
+    assert_eq!(f.timeline_size(), size);
+
+    let missing = json!({"type":"agent.unarchive.request","agentId":"missing"});
+    let reply = f.client.request(missing, "agent.unarchive.response").await;
+    assert_eq!(reply["error"], "Unknown agent 'missing'");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn first_message_sets_and_publishes_only_a_missing_title() {
     let Some(mut f) = Fixture::new(None).await else {
         return;

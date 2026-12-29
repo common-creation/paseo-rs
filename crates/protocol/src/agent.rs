@@ -4050,6 +4050,14 @@ pub struct AgentArchivedPayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentUnarchiveResponsePayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub error: RequiredNullable<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentActionAck {
     pub request_id: String,
     pub agent_id: String,

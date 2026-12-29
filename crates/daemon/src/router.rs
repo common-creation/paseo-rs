@@ -1507,6 +1507,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AgentQueuePromote(_)
         | SessionInboundMessage::StopBackgroundWork { .. }
         | SessionInboundMessage::ArchiveAgent { .. }
+        | SessionInboundMessage::UnarchiveAgent { .. }
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
@@ -1929,6 +1930,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::StopBackgroundWork { .. } => "agent.background_work.stop.request",
         SessionInboundMessage::DeleteAgent { .. } => "delete_agent_request",
         SessionInboundMessage::ArchiveAgent { .. } => "archive_agent_request",
+        SessionInboundMessage::UnarchiveAgent { .. } => "agent.unarchive.request",
         SessionInboundMessage::UpdateAgent { .. } => "update_agent_request",
         SessionInboundMessage::CancelAgent { .. } => "cancel_agent_request",
         SessionInboundMessage::AgentPermissionResponse { .. } => "agent_permission_response",
@@ -2215,6 +2217,7 @@ pub(crate) fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
+        | SessionInboundMessage::UnarchiveAgent { request_id, .. }
         | SessionInboundMessage::ListProviderSubagents { request_id, .. }
         | SessionInboundMessage::FetchProviderSubagentTimeline { request_id, .. }
         | SessionInboundMessage::DetachAgent { request_id, .. }
@@ -2572,6 +2575,15 @@ fn request_handler(
             services
                 .agent
                 .archive_agent(&ctx, request_id, agent_id)
+                .await;
+        }
+        SessionInboundMessage::UnarchiveAgent {
+            request_id,
+            agent_id,
+        } => {
+            services
+                .agent
+                .unarchive_agent(&ctx, request_id, agent_id)
                 .await;
         }
         SessionInboundMessage::UpdateAgent {

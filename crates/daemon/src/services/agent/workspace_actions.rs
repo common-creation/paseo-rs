@@ -520,7 +520,7 @@ impl AgentService {
         Ok(())
     }
 
-    pub(super) async fn restore_for_refresh(&self, id: &str, stamp: String) -> Result<(), String> {
+    pub(super) async fn restore_archived(&self, id: &str, stamp: String) -> Result<(), String> {
         self.mutate_agent(None, id, Mutation::Restore(stamp))
             .await?;
         Ok(())
@@ -733,6 +733,41 @@ impl AgentService {
                 .await;
             }
         }
+    }
+
+    /// Brings an archived agent back and loads nothing. Its session opens when something needs it.
+    pub(crate) async fn unarchive_agent(
+        &self,
+        ctx: &SessionContext,
+        request_id: String,
+        agent_id: String,
+    ) {
+        let service = self.clone();
+        let id = agent_id.clone();
+        let result = caller::spawn(async move {
+            let record = lookup_agent_record(&service.inner, &id).await?;
+            let Some(record) = record.filter(|record| record.internal != Some(true)) else {
+                return Err(format!("Unknown agent '{id}'"));
+            };
+            match record.archived_at.into_option() {
+                Some(stamp) => service.restore_archived(&id, stamp).await,
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+        if let Err(error) = &result {
+            tracing::error!(%error, %agent_id, "Failed to unarchive agent");
+        }
+        ctx.send_session(SessionOutboundMessage::AgentUnarchiveResponse {
+            payload: Box::new(paseo_protocol::AgentUnarchiveResponsePayload {
+                request_id,
+                agent_id,
+                error: result.err().into(),
+            }),
+        })
+        .await;
     }
 
     pub(crate) async fn update_agent(
@@ -980,7 +1015,7 @@ impl AgentService {
         let publish_status = workspace_id.is_none()
             && matches!(
                 mutation,
-                Mutation::Archive(..) | Mutation::ClearAgent { .. }
+                Mutation::Archive(..) | Mutation::Restore(_) | Mutation::ClearAgent { .. }
             );
         let workspace_id = workspace_id.map(str::to_owned);
         let (updated, outcome) = caller::spawn_blocking(move || {

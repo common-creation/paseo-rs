@@ -542,7 +542,7 @@ pub(crate) fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: boo
 /// Starts the agent again, for new skills, MCP servers and logins (upstream `useReloadAgent`).
 fn reload_agent(s: &mut State, id: &str) {
     let request_id = paseo_client::new_request_id();
-    let command = BridgeCommand::RefreshHistoryAgent {
+    let command = BridgeCommand::RefreshAgent {
         request_id: request_id.clone(),
         agent_id: id.to_owned(),
     };

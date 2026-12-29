@@ -718,7 +718,7 @@ fn an_archived_agents_chat_is_read_only_until_it_is_unarchived() {
     let (page, tab) = (rt.state.page.clone(), rt.state.active_tab.clone());
     rt.click(unarchive.unwrap());
     let request = sent.try_iter().find_map(|command| match command {
-        BridgeCommand::RefreshHistoryAgent {
+        BridgeCommand::UnarchiveAgent {
             request_id,
             agent_id,
         } if agent_id == "old" => Some(request_id),

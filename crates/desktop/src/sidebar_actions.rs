@@ -803,7 +803,7 @@ fn restore_history_agent(state: &mut State, agent_id: &str, entry: Option<&Histo
         HistoryPhase::Restoring { workspace_id, .. } => {
             crate::sidebar_archive::restore_for_history(state, workspace_id)
         }
-        _ => refresh_history_agent(state, &id, agent_id),
+        _ => unarchive_agent(state, &id, agent_id),
     };
     state.history_controls.reopening = Some(crate::state::HistoryOpen {
         request_id: id.clone(),
@@ -830,11 +830,11 @@ fn history_workspace_archived(state: &mut State) {
     });
 }
 
-fn refresh_history_agent(state: &State, id: &str, agent: &str) -> bool {
+fn unarchive_agent(state: &State, id: &str, agent: &str) -> bool {
     state.is_connected()
         && send(
             state,
-            BridgeCommand::RefreshHistoryAgent {
+            BridgeCommand::UnarchiveAgent {
                 request_id: id.into(),
                 agent_id: agent.into(),
             },
@@ -893,7 +893,7 @@ pub(crate) fn reconcile_history_open(state: &mut State, ack: Option<&str>) {
         let agent = open.agent_id.clone();
         let id = open.request_id.clone();
         open.phase = HistoryPhase::Refreshing;
-        if !select_listed(state, &agent) && !refresh_history_agent(state, &id, &agent) {
+        if !select_listed(state, &agent) && !unarchive_agent(state, &id, &agent) {
             history_failed(
                 state,
                 &id,

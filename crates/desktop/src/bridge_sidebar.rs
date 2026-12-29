@@ -123,6 +123,7 @@ enum Pending {
     CreateWorkspace,
     History,
     Refresh(String),
+    Unarchive(String),
     Usage,
     AgentUsage {
         agent: AgentRef,
@@ -689,6 +690,21 @@ impl SidebarRequests {
         message
     }
 
+    /// Brings an archived agent back. Hosts without the request for it reload the agent.
+    pub(crate) fn unarchive_request(
+        &mut self,
+        request_id: String,
+        agent_id: String,
+        supported: bool,
+    ) -> SessionInboundMessage {
+        if !supported {
+            return self.refresh_request(request_id, agent_id);
+        }
+        let message = paseo_client::unarchive_agent_request(&request_id, &agent_id);
+        self.track(request_id, Pending::Unarchive(agent_id));
+        message
+    }
+
     /// Reads the usage of the account `agent` runs under. Only for hosts with usage sources.
     pub(crate) fn agent_usage_request(
         &mut self,
@@ -905,6 +921,25 @@ impl SidebarRequests {
                         message: error.clone(),
                     },
                     None => self.settle_usage(listed),
+                });
+            }
+            SessionOutboundMessage::AgentUnarchiveResponse { payload } => {
+                let id = &payload.request_id;
+                if !matches!(self.pending.get(id)?, Pending::Unarchive(agent) if *agent == payload.agent_id)
+                {
+                    return None;
+                }
+                self.pending.remove(id);
+                let request_id = id.clone();
+                observed.events.push(match payload.error.as_option() {
+                    Some(message) => BridgeEvent::HistoryFailed {
+                        request_id,
+                        message: message.clone(),
+                    },
+                    None => BridgeEvent::HistoryRefreshed {
+                        request_id,
+                        diverged: false,
+                    },
                 });
             }
             SessionOutboundMessage::OtherStatus { payload }
@@ -1165,10 +1200,12 @@ impl SidebarRequests {
                 error: Some(message),
             },
             Pending::CreateWorkspace => BridgeEvent::WorkspaceCreateFailed { message },
-            Pending::History | Pending::Refresh(_) => BridgeEvent::HistoryFailed {
-                request_id: request_id.to_owned(),
-                message,
-            },
+            Pending::History | Pending::Refresh(_) | Pending::Unarchive(_) => {
+                BridgeEvent::HistoryFailed {
+                    request_id: request_id.to_owned(),
+                    message,
+                }
+            }
             Pending::Usage => {
                 self.usage_listed.remove(request_id);
                 BridgeEvent::UsageFailed { message }
@@ -2403,6 +2440,35 @@ mod tests {
         assert!(matches!(
             observed.events.as_slice(),
             [BridgeEvent::WorkspaceCreateFailed { message }] if message == "Path is not a directory"
+        ));
+    }
+
+    #[test]
+    fn unarchiving_reloads_only_on_hosts_without_the_request() {
+        let mut sidebar = SidebarRequests::default();
+        for (supported, kind) in [
+            (true, "agent.unarchive.request"),
+            (false, "refresh_agent_request"),
+        ] {
+            let request = sidebar.unarchive_request("r".into(), "a".into(), supported);
+            let expected = json!({"type":kind,"agentId":"a","requestId":"r"});
+            assert_eq!(serde_json::to_value(request).unwrap(), expected);
+        }
+        let reply = |error: serde_json::Value| {
+            session(
+                json!({"type":"agent.unarchive.response","payload":{"agentId":"a","requestId":"r","error":error}}),
+            )
+        };
+        sidebar.unarchive_request("r".into(), "a".into(), true);
+        assert!(matches!(
+            sidebar.observe(&reply(json!(null))).unwrap().events.as_slice(),
+            [BridgeEvent::HistoryRefreshed { request_id, diverged: false }] if request_id == "r"
+        ));
+        assert!(sidebar.observe(&reply(json!(null))).is_none());
+        sidebar.unarchive_request("r".into(), "a".into(), true);
+        assert!(matches!(
+            sidebar.observe(&reply(json!("Unknown agent 'a'"))).unwrap().events.as_slice(),
+            [BridgeEvent::HistoryFailed { message, .. }] if message == "Unknown agent 'a'"
         ));
     }
 

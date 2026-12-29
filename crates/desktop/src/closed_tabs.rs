@@ -427,7 +427,7 @@ fn request(state: &mut State, id: &str) {
     let sent = state.is_connected()
         && state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
-                .send(BridgeCommand::RefreshHistoryAgent {
+                .send(BridgeCommand::UnarchiveAgent {
                     request_id: request_id.clone(),
                     agent_id: id.to_owned(),
                 })
@@ -623,9 +623,9 @@ mod tests {
         Slot::Other(File { path: path.into() })
     }
 
-    fn refresh(received: &Receiver<BridgeCommand>) -> Option<String> {
+    fn unarchived(received: &Receiver<BridgeCommand>) -> Option<String> {
         received.try_iter().find_map(|command| match command {
-            BridgeCommand::RefreshHistoryAgent { request_id, .. } => Some(request_id),
+            BridgeCommand::UnarchiveAgent { request_id, .. } => Some(request_id),
             _ => None,
         })
     }
@@ -706,12 +706,12 @@ mod tests {
         assert!(reopen(&mut state));
         assert!(notice(&state).is_none());
         assert_eq!(state.selected_agent, REVIEW);
-        assert_eq!(refresh(&received), None, "it still archives");
+        assert_eq!(unarchived(&received), None, "it still archives");
         state.replace_live_workspaces(without(REVIEW));
         assert!(agent(&state, REVIEW).is_some());
 
         state.finish_tab_archive(REVIEW, None);
-        let request = refresh(&received).unwrap();
+        let request = unarchived(&received).unwrap();
         state.replace_live_workspaces(without(REVIEW));
         assert_eq!(state.selected_workspace_tabs()[1], slot(REVIEW));
         assert!(refreshed(&mut state, &request, false));
@@ -732,7 +732,7 @@ mod tests {
         }
         received.try_iter().count();
         assert!(reopen(&mut state));
-        let request = refresh(&received).unwrap();
+        let request = unarchived(&received).unwrap();
         assert!(failed(
             &mut state,
             &request,
@@ -740,7 +740,7 @@ mod tests {
         ));
         assert!(agent(&state, CLAUDE).is_none());
         assert_eq!(state.selected_agent, REVIEW);
-        let request = refresh(&received).unwrap();
+        let request = unarchived(&received).unwrap();
         assert!(failed(&mut state, &request, "No provider"));
         assert_eq!(
             crate::sidebar_archive::take_toast(&mut state).as_deref(),
@@ -804,7 +804,7 @@ mod tests {
         }
         state.finish_tab_archive(REVIEW, None);
         state.finish_tab_archive(REVIEW, None);
-        assert_eq!(refresh(&received), None);
+        assert_eq!(unarchived(&received), None);
         assert!(agent(&state, REVIEW).is_none());
     }
 
@@ -826,11 +826,11 @@ mod tests {
             assert_eq!(state.selected_agent, REVIEW);
             state.replace_live_workspaces(without.clone());
             assert!(agent(&state, REVIEW).is_some());
-            assert_eq!(refresh(&received), None);
+            assert_eq!(unarchived(&received), None);
             state.connection = online.clone();
             // The agent can be active again by then.
             state.replace_live_workspaces(if active { &listed } else { &without }.clone());
-            let request = refresh(&received);
+            let request = unarchived(&received);
             assert_eq!(request.is_none(), active);
             if let Some(request) = request {
                 assert!(refreshed(&mut state, &request, false));
@@ -959,7 +959,11 @@ mod tests {
             rt.frame(0.1);
             rt.click("tab-menu-reload");
             rt.frame(0.1);
-            refresh(&received).unwrap()
+            let sent = received.try_iter().find_map(|command| match command {
+                BridgeCommand::RefreshAgent { request_id, .. } => Some(request_id),
+                _ => None,
+            });
+            sent.unwrap()
         };
         let request = reload(&mut rt);
         assert!(rt.find("agent-reloading").is_some());

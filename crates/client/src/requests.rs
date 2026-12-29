@@ -630,6 +630,14 @@ pub fn refresh_agent_request(request_id: &str, agent_id: &str) -> SessionInbound
     }))
 }
 
+/// Bring an archived agent back without loading its session.
+pub fn unarchive_agent_request(request_id: &str, agent_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::UnarchiveAgent {
+        request_id: request_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+    }
+}
+
 /// Resume a stored session without configuration overrides.
 pub fn resume_agent_request(
     request_id: &str,
