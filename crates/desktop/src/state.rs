@@ -70,13 +70,15 @@ mod navigation;
 pub(crate) mod onboarding;
 pub(crate) use onboarding::Onboarding;
 #[doc(hidden)]
-pub use onboarding::SkillsAction;
+pub use skills::{SkillsAction, SkillsReply};
 mod panes;
 pub use panes::*;
 pub(crate) mod plugin_layout;
 mod remote_chats;
 mod rewind;
 mod setup;
+mod skills;
+pub(crate) use skills::{SkillsConfirm, SkillsDraft};
 pub(crate) mod turn_overlay;
 mod workspace_layout;
 #[cfg(test)]
@@ -9536,6 +9538,9 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         request_host_providers(state);
     }
     state.remote_settings.devices.confirm = None;
+    state.remote_settings.devices.relay_consent = false;
+    state.remote_settings.skills.confirm = None;
+    state.remote_settings.skills.draft = None;
     state.cancel_access();
     state.remote_settings.devices.access.invite = None;
     state.close_mcp_sheet();

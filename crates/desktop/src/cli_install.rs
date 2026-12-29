@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::i18n::tr;
-use crate::state::State;
+use crate::state::{Onboarding, State};
 
 #[derive(Default)]
 pub(crate) struct CliInstall {
@@ -157,18 +157,29 @@ fn add_to_path(home: &Path, shell: Option<&OsStr>, path: &OsStr) -> io::Result<(
 }
 
 pub(crate) fn toggle(state: &mut State) {
-    let install = !state.cli_install.installed;
+    set(state, !state.cli_install.installed);
+}
+
+/// Whether that worked. A command that the app did not install stays, which counts as done.
+pub(crate) fn set(state: &mut State, install: bool) -> bool {
     let result = state.cli_install.set(install);
+    let done = result.is_ok() && state.cli_install.installed >= install;
     let message = match result {
         Err(_) if install => "Paseo CLI をインストールできません。",
         Err(_) => "Paseo CLI をアンインストールできません。",
         Ok(()) if !install && state.cli_install.installed => {
             "Paseo がインストールしていない paseo-rs コマンドは残しました。アンインストールするには手動で削除してください。"
         }
-        Ok(()) => return,
+        Ok(()) => return done,
     };
     let message = tr(state.settings.lang(), message);
-    crate::sidebar_archive::toast(state, message);
+    if !done && state.onboarding == Onboarding::Orchestration {
+        // Setup stays open, above the toasts.
+        state.onboarding_setup.errors.push(message.to_owned());
+    } else {
+        crate::sidebar_archive::toast(state, message);
+    }
+    done
 }
 
 /// A command that was not installed.

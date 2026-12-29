@@ -3,7 +3,7 @@ use crate::view::action_button;
 use rune_kit::{Kit, TextArea};
 use serde_json::json;
 
-pub(super) fn tools_page(state: &State, t: &Theme, kit: &Kit) -> El {
+pub(super) fn tools_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let disabled = config_disabled(state);
     let enabled = state
@@ -101,6 +101,7 @@ pub(super) fn tools_page(state: &State, t: &Theme, kit: &Kit) -> El {
                 t,
             )),
         )
+        .child(skills::skills_section(state, t, kit, layer))
 }
 
 fn prompt_card(state: &State, t: &Theme, kit: &Kit) -> El {

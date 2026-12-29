@@ -788,6 +788,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             settings.error = Some(error);
                         }
                     }
+                    if state.page == crate::state::Page::Settings
+                        && state.settings_section == crate::state::SettingsSection::Tools
+                    {
+                        state.refresh_skills();
+                    }
                 }
                 // Remote settings can supply the host features a pending browser tab waits for (#652).
                 state.retry_pending_browser_proxies();

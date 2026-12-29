@@ -13,7 +13,7 @@ mod chat;
 mod connected_hosts;
 mod daemon;
 mod devices;
-pub(super) use devices::{confirm_dialog as confirm_tailscale, connect_phone};
+pub(super) use devices::{confirm_dialog as confirm_tailscale, connect_phone, consent_dialog};
 mod gallery;
 mod general;
 pub(crate) mod host;
@@ -23,6 +23,7 @@ mod notifications;
 pub(crate) mod projects;
 mod providers;
 pub(crate) mod shortcuts;
+pub(super) mod skills;
 pub(crate) mod terminals;
 mod tools;
 mod usage;
@@ -101,7 +102,7 @@ pub(super) fn settings_page(
             t,
             "settings-tools",
             tr(lang, "ツールとプロンプト"),
-            || tools::tools_page(state, t, kit),
+            || tools::tools_page(state, t, kit, layer),
         ),
         SettingsSection::Workspaces => config_page(
             state,

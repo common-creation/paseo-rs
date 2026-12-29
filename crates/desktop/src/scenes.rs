@@ -552,17 +552,17 @@ fn onboarding_scene(state: &mut State, step: crate::state::Onboarding) {
         last_activity: last_activity.into(),
         preselected,
     };
-    state.onboarding_setup.preview(
-        vec![
-            suggest("studio", "2026-12-15T09:00:00Z", true),
-            suggest("website", "2026-12-12T12:00:00Z", true),
-            suggest("notes", "2026-10-01T12:00:00Z", false),
-        ],
-        json!({
-            "requestId":"scene", "state":"not-installed", "ops":[], "installed":[],
-            "available":["paseo"], "selection":{"mode":"all"}
-        }),
-    );
+    state.onboarding_setup.preview(vec![
+        suggest("studio", "2026-12-15T09:00:00Z", true),
+        suggest("website", "2026-12-12T12:00:00Z", true),
+        suggest("notes", "2026-10-01T12:00:00Z", false),
+    ]);
+    let skills = json!({
+        "requestId":"scene", "state":"not-installed", "ops":[], "installed":[],
+        "available":["paseo"], "selection":{"mode":"all"}
+    });
+    state.remote_settings.skills.status = serde_json::from_value(skills).ok();
+    state.cli_install = crate::cli_install::sample("/home/me".into());
     state.onboarding = step;
 }
 

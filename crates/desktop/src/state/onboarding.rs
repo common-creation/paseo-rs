@@ -1,16 +1,15 @@
 //! First-run setup: its steps and what each one asks of the host (upstream
 //! `onboarding/internal`).
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use paseo_protocol::{
-    AgentSkillSelection, AgentSkillsState, AgentSkillsStatusPayload, ProjectSuggestion,
-};
+use paseo_protocol::ProjectSuggestion;
 use rune::Tx;
 use serde_json::json;
 
-use super::{State, request_host_providers, select_host, send_host_command};
+use super::{SkillsAction, State, request_host_providers, select_host, send_host_command};
 use crate::bridge::{
     AddProjectAction, AddProjectResult, BridgeCommand, ProjectReply, supports_project_add,
 };
@@ -43,14 +42,6 @@ impl Onboarding {
     }
 }
 
-/// What the Orchestration step asks the host about Paseo's skills.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SkillsAction {
-    Status,
-    Reconcile,
-    Uninstall,
-}
-
 type Reply = Receiver<Result<AddProjectResult, String>>;
 
 /// A folder that agents worked in, offered as a project.
@@ -79,6 +70,7 @@ enum Work {
 struct Applying {
     tools: Work,
     skills: Work,
+    cli: bool,
     visit: u64,
     compact: bool,
 }
@@ -86,9 +78,9 @@ struct Applying {
 pub(crate) struct Setup {
     /// Changes on every move, so that work which finishes late never moves a step the user left.
     visit: u64,
-    /// Whether the steps are a small window's, fixed when the first one is left: resizing never
-    /// changes how many remain.
-    short: Option<bool>,
+    /// Whether the steps are a small window's, fixed when setup first shows: resizing never
+    /// changes how many there are.
+    short: OnceCell<bool>,
     /// The pairing link works like a password, so it shows only once asked for.
     pub(crate) shows_pairing: bool,
     /// `None` until the host answered.
@@ -107,7 +99,7 @@ pub(crate) struct Setup {
     adding: Option<Adding>,
     pub(crate) tools: bool,
     skills: bool,
-    skills_status: Option<AgentSkillsStatusPayload>,
+    pub(crate) cli: bool,
     applying: Option<Applying>,
     pub(crate) confirm_uninstall: bool,
     pub(crate) errors: Vec<String>,
@@ -117,7 +109,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             visit: 0,
-            short: None,
+            short: OnceCell::new(),
             shows_pairing: false,
             suggestions: None,
             wanted: false,
@@ -129,7 +121,7 @@ impl Default for Setup {
             adding: None,
             tools: true,
             skills: true,
-            skills_status: None,
+            cli: true,
             applying: None,
             confirm_uninstall: false,
             errors: Vec::new(),
@@ -139,7 +131,7 @@ impl Default for Setup {
 
 impl Setup {
     pub(crate) fn is_short(&self, compact: bool) -> bool {
-        self.short.unwrap_or(compact)
+        *self.short.get_or_init(|| compact)
     }
 
     pub(crate) fn is_reading(&self) -> bool {
@@ -167,34 +159,15 @@ impl Setup {
     pub(crate) fn choose_skills(&mut self, on: bool) {
         self.skills = on;
     }
-
-    /// With nothing picked there is nothing to install, so skills read as off.
-    pub(crate) fn installs_skills(&self) -> bool {
-        self.skills && self.has_selected_skills()
-    }
-
-    pub(crate) fn has_selected_skills(&self) -> bool {
-        self.skills_status
-            .as_ref()
-            .is_none_or(|status| match &status.selection {
-                AgentSkillSelection::All => !status.available.is_empty(),
-                AgentSkillSelection::Custom { skills } => {
-                    skills.iter().any(|name| status.available.contains(name))
-                }
-            })
-    }
-
-    pub(crate) fn knows_skills(&self) -> bool {
-        self.skills_status.is_some()
-    }
-
-    fn installed_skills(&self) -> Option<bool> {
-        let status = self.skills_status.as_ref()?;
-        Some(status.state != AgentSkillsState::NotInstalled)
-    }
 }
 
 impl State {
+    /// With nothing picked there is nothing to install, so skills read as off.
+    pub(crate) fn setup_installs_skills(&self) -> bool {
+        let skills = &self.remote_settings.skills;
+        self.onboarding_setup.skills && (skills.status.is_none() || skills.has_selected())
+    }
+
     pub(crate) fn onboarding_decision(&self) -> Onboarding {
         if self.onboarding != Pending
             || !self.live_mode
@@ -252,6 +225,10 @@ impl State {
         self.onboarding_setup.confirm_uninstall = false;
         self.onboarding_setup.shows_pairing = false;
         self.remote_settings.devices.confirm = None;
+        self.remote_settings.devices.relay_consent = false;
+        self.remote_settings.password_editor = Default::default();
+        self.remote_settings.skills.confirm = None;
+        self.remote_settings.skills.draft = None;
     }
 
     pub(crate) fn enter_onboarding_step(&mut self, step: Onboarding) {
@@ -262,9 +239,8 @@ impl State {
             Orchestration => {
                 self.onboarding_setup.errors.clear();
                 self.request_remote_settings(None);
-                if self.offers_skills() {
-                    self.ask_skills(SkillsAction::Status);
-                }
+                self.refresh_skills();
+                self.cli_install.refresh();
             }
             Phone => {
                 self.request_remote_settings(None);
@@ -276,7 +252,7 @@ impl State {
 
     /// Moves on, or finishes setup from its last step.
     pub(crate) fn leave_onboarding_step(&mut self, compact: bool) {
-        let steps = Onboarding::steps(*self.onboarding_setup.short.get_or_insert(compact));
+        let steps = Onboarding::steps(self.onboarding_setup.is_short(compact));
         let next = steps.iter().position(|step| *step == self.onboarding);
         match next.and_then(|at| steps.get(at + 1)) {
             Some(step) => self.enter_onboarding_step(*step),
@@ -368,17 +344,6 @@ impl State {
         });
     }
 
-    pub(crate) fn offers_skills(&self) -> bool {
-        self.settings_online() && self.settings_supports("skillManagement")
-    }
-
-    fn ask_skills(&self, action: SkillsAction) -> bool {
-        self.settings_target_server_id().is_some_and(|id| {
-            let server_id = id.to_owned();
-            send_host_command(self, BridgeCommand::HostSkills { server_id, action })
-        })
-    }
-
     fn host_tools_enabled(&self) -> Option<bool> {
         self.remote_settings.daemon_config.as_ref()?;
         let enabled = self.host_config_bool("/tools/enabled");
@@ -393,43 +358,35 @@ impl State {
             return;
         }
         let removes = self.offers_skills()
-            && !self.onboarding_setup.installs_skills()
-            && self.onboarding_setup.installed_skills() != Some(false);
+            && !self.setup_installs_skills()
+            && self.remote_settings.skills.installed() != Some(false);
         if removes && !confirmed {
             self.onboarding_setup.confirm_uninstall = true;
             return;
         }
         self.onboarding_setup.confirm_uninstall = false;
         self.onboarding_setup.errors.clear();
+        let cli = self.onboarding_setup.cli;
+        let cli = !self.cli_install.available()
+            || self.cli_install.installed == cli
+            || crate::cli_install::set(self, cli);
         self.onboarding_setup.applying = Some(Applying {
             tools: Work::Waiting,
             skills: Work::Waiting,
+            cli,
             visit: self.onboarding_setup.visit,
             compact,
         });
     }
 
-    pub(super) fn apply_skills(
-        &mut self,
-        action: SkillsAction,
-        result: Result<AgentSkillsStatusPayload, String>,
-    ) {
-        let done = result.as_ref().is_ok_and(|status| {
-            (status.state == AgentSkillsState::NotInstalled) == (action == SkillsAction::Uninstall)
-        });
-        if let Ok(status) = result {
-            self.onboarding_setup.skills_status = Some(status);
-        } else if action == SkillsAction::Status {
-            let failed = "オーケストレーションスキルのステータスを確認できません。";
-            let failed = tr(self.settings.lang(), failed).to_owned();
-            self.onboarding_setup.errors.push(failed);
-        }
-        if action != SkillsAction::Status
-            && let Some(applying) = &mut self.onboarding_setup.applying
-            && applying.skills == Work::Sent
-        {
-            applying.skills = if done { Work::Done } else { Work::Failed };
-        }
+    /// Notes how what setup asked about the skills ended. False when it asked nothing.
+    pub(super) fn setup_skills_done(&mut self, done: bool) -> bool {
+        let applying = self.onboarding_setup.applying.as_mut();
+        let Some(applying) = applying.filter(|applying| applying.skills == Work::Sent) else {
+            return false;
+        };
+        applying.skills = if done { Work::Done } else { Work::Failed };
+        true
     }
 
     fn poll_suggestions(&mut self) -> bool {
@@ -570,15 +527,15 @@ impl State {
             }
             _ => {}
         }
-        if applying.skills == Work::Waiting {
-            let wanted = self.onboarding_setup.installs_skills();
+        if applying.skills == Work::Waiting && !self.remote_settings.skills.working {
+            let wanted = self.setup_installs_skills();
             let action = if wanted {
                 SkillsAction::Reconcile
             } else {
                 SkillsAction::Uninstall
             };
             let settled =
-                !self.offers_skills() || self.onboarding_setup.installed_skills() == Some(wanted);
+                !self.offers_skills() || self.remote_settings.skills.installed() == Some(wanted);
             applying.skills = if settled {
                 Work::Done
             } else if self.ask_skills(action) {
@@ -601,7 +558,7 @@ impl State {
             self.onboarding_setup.errors.push(failed.to_owned());
         }
         if after.1 == Work::Failed {
-            let failed = if self.onboarding_setup.installs_skills() {
+            let failed = if self.setup_installs_skills() {
                 "オーケストレーションスキルを更新できません。"
             } else {
                 "オーケストレーションスキルをアンインストールできません。"
@@ -610,7 +567,10 @@ impl State {
                 .errors
                 .push(tr(lang, failed).to_owned());
         }
-        if after == (Work::Done, Work::Done) && applying.visit == self.onboarding_setup.visit {
+        if after == (Work::Done, Work::Done)
+            && applying.cli
+            && applying.visit == self.onboarding_setup.visit
+        {
             self.leave_onboarding_step(applying.compact);
         }
         true
@@ -628,8 +588,7 @@ impl State {
 
 impl Setup {
     /// What a scene shows without a host.
-    pub(crate) fn preview(&mut self, suggestions: Vec<Suggestion>, skills: serde_json::Value) {
+    pub(crate) fn preview(&mut self, suggestions: Vec<Suggestion>) {
         self.suggestions = Some(suggestions);
-        self.skills_status = serde_json::from_value(skills).ok();
     }
 }

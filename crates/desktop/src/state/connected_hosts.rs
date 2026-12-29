@@ -40,6 +40,18 @@ pub(crate) struct PasswordEditor {
     pub error: Option<String>,
 }
 
+impl PasswordEditor {
+    pub(crate) fn opened() -> Self {
+        Self {
+            open: true,
+            current: TextEdit::default().secure(),
+            new_password: TextEdit::default().secure(),
+            confirm: TextEdit::default().secure(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectEditor {
     pub icon_picker: Option<crate::project_icons::Picker>,
@@ -83,6 +95,7 @@ pub(crate) struct RemoteSettings {
     pub project: ProjectEditor,
     pub devices: HostDevices,
     pub mcp: super::mcp_server::McpPage,
+    pub skills: super::skills::HostSkills,
     pub pairing_qr: crate::qr::PairingQr,
     pub password_configured: Option<bool>,
     pub password_managed_by_env: bool,

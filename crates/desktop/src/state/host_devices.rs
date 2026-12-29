@@ -1,7 +1,7 @@
 use super::host_access::{AccessSnapshot, HostAccess};
 use super::*;
 use paseo_protocol::{
-    AccessInvitationCreateResponsePayload, DaemonGetPairingOfferResponsePayload,
+    AccessInvitationCreateResponsePayload, DaemonGetPairingOfferResponsePayload, DaemonPermission,
     DaemonSessionSummary, DaemonTailscaleSetResponsePayload, ExtraListener, TailscaleStatus,
 };
 
@@ -27,6 +27,8 @@ pub struct HostDevices {
     pub confirm: Option<bool>,
     pub saving: bool,
     pub relay_pending: bool,
+    /// Asks before the relay is turned on.
+    pub relay_consent: bool,
 }
 
 /// Where a host listens.
@@ -50,10 +52,7 @@ pub enum DevicePart {
     Clients(Result<Vec<DaemonSessionSummary>, String>),
     Pairing(Result<Option<DaemonGetPairingOfferResponsePayload>, String>),
     Changed(bool, Result<DaemonTailscaleSetResponsePayload, String>),
-    Skills(
-        super::onboarding::SkillsAction,
-        Result<paseo_protocol::AgentSkillsStatusPayload, String>,
-    ),
+    Skills(SkillsAction, Result<SkillsReply, String>),
     /// The host no longer reports changes.
     Unwatched,
 }
@@ -79,6 +78,35 @@ impl State {
         devices.access.error = error;
         devices.pairing = None;
         devices.unsupported = false;
+    }
+
+    /// Upstream `canConfigureRelay`.
+    pub(crate) fn can_configure_relay(&self) -> bool {
+        self.settings_supports("daemonStatusRpc")
+            && self.settings_supports("relayConfig")
+            && self.manages_settings_host(&[DaemonPermission::DaemonManage])
+    }
+
+    /// Upstream `canOfferSetPassword`.
+    pub(crate) fn can_set_password(&self) -> bool {
+        self.settings_online()
+            && self.remote_settings.password_configured == Some(false)
+            && !self.remote_settings.password_managed_by_env
+            && self.manages_settings_host(&[
+                DaemonPermission::DaemonManage,
+                DaemonPermission::AccessManage,
+            ])
+    }
+
+    /// Whether the session may do all of these on the settings' host. Unknown counts as may.
+    fn manages_settings_host(&self, permissions: &[DaemonPermission]) -> bool {
+        let snapshot = self.remote_settings.devices.access.snapshot.as_ref();
+        snapshot.is_none_or(|access| permissions.iter().all(|wanted| access.may(*wanted)))
+    }
+
+    pub(crate) fn enable_relay(&mut self) {
+        self.remote_settings.devices.relay_consent = false;
+        self.set_host_daemon_config(serde_json::json!({"relay": {"enabled": true}}));
     }
 
     pub(crate) fn set_host_tailscale(&mut self, enabled: bool, confirmed: Option<bool>) {

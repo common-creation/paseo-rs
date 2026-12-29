@@ -3,6 +3,7 @@
 use super::*;
 use crate::state::{
     AccessChange, AccessSnapshot, DevicePart, HostReach, ProfileField, ProfileSaved, SkillsAction,
+    SkillsReply,
 };
 use paseo_client::{ClientError, Entered};
 use paseo_core::device_key::{CLIENT_KEYPAIR_FILENAME, DeviceKey};
@@ -469,10 +470,18 @@ pub(super) async fn skills(
 ) -> BridgeEvent {
     let request_id = paseo_client::new_request_id();
     let id = request_id.clone();
-    let request = match action {
+    let request = match action.clone() {
         SkillsAction::Status => Request::AgentSkillsGetStatus { request_id: id },
         SkillsAction::Reconcile => Request::AgentSkillsReconcile { request_id: id },
         SkillsAction::Uninstall => Request::AgentSkillsUninstall { request_id: id },
+        SkillsAction::Save {
+            selection,
+            confirmed,
+        } => Request::AgentSkillsSaveSelection {
+            request_id: id,
+            selection,
+            confirmed_removals: Some(confirmed),
+        },
     };
     let result = async {
         let mut client = host_client(connector, &server_id).await?;
@@ -484,7 +493,14 @@ pub(super) async fn skills(
         match reply? {
             Response::AgentSkillsGetStatusResponse { payload }
             | Response::AgentSkillsReconcileResponse { payload }
-            | Response::AgentSkillsUninstallResponse { payload } => Ok(*payload),
+            | Response::AgentSkillsUninstallResponse { payload } => Ok(SkillsReply {
+                status: *payload,
+                removals: None,
+            }),
+            Response::AgentSkillsSaveSelectionResponse { payload } => Ok(SkillsReply {
+                status: payload.status,
+                removals: payload.confirmation_required.0.map(|asked| asked.removals),
+            }),
             _ => Err(unexpected()),
         }
     }
