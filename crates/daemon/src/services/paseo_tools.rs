@@ -103,8 +103,9 @@ impl ToolScope {
     fn resolve_cwd(&self, input: Option<&str>) -> Result<String, String> {
         let path = input.map(str::trim).filter(|s| !s.is_empty());
         let Some(caller) = self.resolved_caller()? else {
-            return Ok(paseo_core::workspace_provisioning::expand_tilde(
-                path.ok_or("cwd is required")?,
+            let path = path.ok_or("cwd is required")?;
+            return Ok(paseo_core::paths::resolve_path_string(
+                &paseo_core::workspace_provisioning::expand_tilde(path),
             ));
         };
         Ok(path

@@ -485,7 +485,13 @@ mod tests {
     fn top_level_workspace_requires_a_path_or_worktree_project() {
         let scope = ToolScope::TopLevel;
         assert_eq!(scope.resolve_cwd(None).unwrap_err(), "cwd is required");
-        assert_eq!(scope.resolve_cwd(Some(" ./repo ")).unwrap(), "./repo");
+        assert_eq!(
+            scope.resolve_cwd(Some(" ./repo ")).unwrap(),
+            std::env::current_dir()
+                .unwrap()
+                .join("repo")
+                .to_string_lossy()
+        );
         let request = create_request(
             &scope,
             &json!({"isolation": "worktree", "projectId": "project"}),

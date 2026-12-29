@@ -19,6 +19,7 @@ use tokio::time::Instant;
 use super::activity::{ActivityChange, Tracker};
 #[cfg(unix)]
 use super::host;
+use super::keys::KeyMode;
 use super::screen::{self, Callbacks, Palette, Replay, ScrollRegionTracker};
 
 /// Upstream `TERMINAL_TITLE_DEBOUNCE_MS`.
@@ -949,6 +950,15 @@ impl TerminalSession {
 
     pub(crate) fn wait_exited(&self) -> watch::Receiver<bool> {
         self.exited.subscribe()
+    }
+
+    /// What the running program asked of the keyboard.
+    pub(crate) fn key_mode(&self) -> KeyMode {
+        let state = self.state();
+        KeyMode {
+            application_cursor: state.parser.screen().application_cursor(),
+            enter: state.parser.callbacks().modified_enter(),
+        }
     }
 
     pub(crate) fn write_input(&self, data: &[u8]) {

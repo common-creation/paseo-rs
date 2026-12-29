@@ -32,24 +32,27 @@ async fn terminal_tools_lifecycle() {
         .call_tool(
             &caller,
             "send_terminal_keys",
-            json!({"terminalId": id, "keys": "echo mcp-ok", "submit": true}),
+            json!({"terminalId": id, "keys": "echo Mcp-$((40+2))"}),
         )
         .await;
     assert_eq!(sent["isError"], false, "{sent}");
+    let sent = f
+        .call_tool(
+            &caller,
+            "send_terminal_keys",
+            json!({"terminalId": id, "keys": "Enter"}),
+        )
+        .await;
     assert_eq!(sent["structuredContent"]["success"], true);
 
     let captured = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let reply = f
-                .call_tool(
-                    &caller,
-                    "capture_terminal",
-                    json!({"terminalId": id}),
-                )
+                .call_tool(&caller, "capture_terminal", json!({"terminalId": id}))
                 .await;
             assert_eq!(reply["isError"], false, "{reply}");
             let content = reply["structuredContent"]["lines"].to_string();
-            if content.contains("mcp-ok") {
+            if content.contains("Mcp-42") {
                 break reply;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -57,7 +60,12 @@ async fn terminal_tools_lifecycle() {
     })
     .await
     .expect("terminal output should contain echoed marker");
-    assert!(captured["structuredContent"]["totalLines"].as_u64().unwrap() > 0);
+    assert!(
+        captured["structuredContent"]["totalLines"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 
     let killed = f
         .call_tool(&caller, "kill_terminal", json!({"terminalId": id}))

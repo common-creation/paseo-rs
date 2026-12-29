@@ -8,6 +8,7 @@
 pub(crate) mod activity;
 #[cfg(unix)]
 mod host;
+pub(crate) mod keys;
 #[cfg(unix)]
 mod processes;
 mod screen;
