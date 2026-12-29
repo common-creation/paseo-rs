@@ -865,6 +865,26 @@ impl State {
         self.remember_parent_tab(&workspace, parent);
     }
 
+    pub(crate) fn open_file_tab_at_lines(&mut self, path: &str, lines: Option<(u64, u64)>) {
+        self.open_file_tab_inner(path, lines, false);
+    }
+
+    /// Reads the file of a tab that was put in a workspace that is not shown.
+    pub(crate) fn place_file_tab(
+        &mut self,
+        workspace: &str,
+        path: &str,
+        lines: Option<(u64, u64)>,
+    ) {
+        self.ensure_file_tabs();
+        let key = (workspace.to_owned(), path.to_owned());
+        if let (Some(file), Some((start, end))) = (self.files.get_mut(&key), lines) {
+            file.opened_lines = lines;
+            file.panel.opened(true);
+            file.select_line(start, end);
+        }
+    }
+
     fn open_file_tab_inner(&mut self, path: &str, line: Option<(u64, u64)>, timeline_link: bool) {
         let was_active = matches!(
             &self.active_tab,

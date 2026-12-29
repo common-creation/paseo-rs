@@ -4971,7 +4971,6 @@ impl State {
             false
         });
         self.explorer_strips.retain(|id, _| retained(id));
-        self.closed_tabs.retain(retained);
         self.publish_unsaved();
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -8737,6 +8736,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         .map(|pending| pending.previous_projects_loaded)
         .unwrap_or(state.projects_loaded);
     let requested = target.clone().unwrap_or_default();
+    crate::closed_tabs::archive_held(state, None);
     state.pending_timeline_link = None;
     state.link_menu = None;
     state.active_host = target.clone();
@@ -8866,7 +8866,7 @@ fn reset_displayed_host(state: &mut State) {
     state.open_created_workspace = None;
     state.creating_workspace = None;
     state.pending_archives.clear();
-    state.closed_tabs = Default::default();
+    state.closed_tabs.host_left();
     state.agent_reloads.clear();
     state.closed_child_tabs.clear();
     state.tab_parents.clear();

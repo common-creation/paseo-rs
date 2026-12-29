@@ -82,7 +82,7 @@ impl<P> SplitNode<P> {
 }
 
 impl Pane {
-    pub(super) fn select(&mut self, slot: Option<Slot>) {
+    pub(crate) fn select(&mut self, slot: Option<Slot>) {
         if self.selected == slot {
             return;
         }
@@ -184,7 +184,7 @@ impl SplitNode {
         }
     }
 
-    pub(super) fn pane(&self, target: u64) -> Option<&Pane> {
+    pub(crate) fn pane(&self, target: u64) -> Option<&Pane> {
         match self.pane_node(target)? {
             Self::Pane(pane) => Some(pane),
             Self::Group { .. } => None,

@@ -419,11 +419,24 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         .filter_map(|tab| archive_id(s, tab))
         .map(str::to_owned)
         .collect();
-    if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents.clone())) {
+    let running = |id: &String| agent(s, id).is_some_and(|a| a.status.can_interrupt());
+    let held = agents.first().filter(|id| {
+        // Several tabs that close at once do not wait.
+        let waits = tabs.len() == 1 && !running(id);
+        waits && s.live_mode && s.is_connected() && s.bridge_commands.is_some()
+    });
+    let held = held.cloned();
+    if !agents.is_empty()
+        && held.is_none()
+        && !send(s, BridgeCommand::ArchiveAgents(agents.clone()))
+    {
         tabs.retain(|tab| archive_id(s, tab).is_none());
         agents.clear();
     }
     remember_closed(s, &tabs, &agents);
+    if let Some(agent) = held {
+        s.closed_tabs.hold(agent);
+    }
     let terminals: Vec<String> = tabs
         .iter()
         .filter_map(|tab| match tab {
@@ -1272,10 +1285,30 @@ mod tests {
             let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
             commit_close(&mut s, tabs);
             assert!(!s.can_maximize_pane());
-            assert!(rx.try_iter().any(|command| {
-                command == BridgeCommand::ArchiveAgents(vec!["created".into()])
-            }));
+            assert_eq!(archived(&mut s, &rx), [["created"]]);
         }
+    }
+
+    /// The agents that were to be archived, once they waited.
+    fn archived(s: &mut State, rx: &std::sync::mpsc::Receiver<BridgeCommand>) -> Vec<Vec<String>> {
+        crate::closed_tabs::archive_held(s, None);
+        let sent = rx.try_iter().filter_map(|command| match command {
+            BridgeCommand::ArchiveAgents(ids) => Some(ids),
+            _ => None,
+        });
+        sent.collect()
+    }
+
+    #[test]
+    fn a_running_agent_is_archived_without_delay() {
+        let mut s = State::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        s.workspaces[0].agents[0].status = crate::state::AgentStatus::Streaming;
+        commit_close(&mut s, vec![Slot::Agent("agent-claude".into())]);
+        let mut sent = rx.try_iter();
+        assert!(sent.any(|sent| sent == BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])));
     }
 
     #[test]
@@ -1296,10 +1329,7 @@ mod tests {
             "1件のエージェントをアーカイブし、1件のタブを閉じます。"
         );
         commit_close(&mut s, tabs);
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
-        );
+        assert_eq!(archived(&mut s, &rx), [["agent-claude"]]);
         assert!(
             !rx.try_iter()
                 .any(|cmd| matches!(cmd, BridgeCommand::ArchiveAgents(_)))
@@ -1358,10 +1388,7 @@ mod tests {
         assert!(s.close_pane());
         let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
         commit_close(&mut s, tabs);
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
-        );
+        assert_eq!(archived(&mut s, &rx), [["agent-claude"]]);
         assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
         assert_eq!(
             s.selected_workspace_tabs(),
@@ -1432,8 +1459,7 @@ mod tests {
             Closes::Right,
         );
         assert!(request_close(&mut s, tabs));
-        assert_eq!(rx.try_recv().unwrap(), BridgeCommand::ArchiveAgents(ids));
-        assert!(rx.try_recv().is_err());
+        assert_eq!(archived(&mut s, &rx), [ids]);
         assert_eq!(s.pending_archives.len(), 40);
         s.fail_tab_archives("disconnected");
         assert_eq!(s.selected_workspace_tabs().len(), 42);

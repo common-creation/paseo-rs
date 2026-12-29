@@ -5856,9 +5856,10 @@ fn tab_menu_close_active_and_confirm_batch() {
     let (tx, rx) = std::sync::mpsc::channel();
     s.bridge_commands = Some(tx);
     assert!(s.close_active_tab());
-    assert_eq!(
-        rx.try_recv().unwrap(),
-        BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
+    crate::closed_tabs::archive_held(&mut s, None);
+    assert!(
+        rx.try_iter()
+            .any(|sent| sent == BridgeCommand::ArchiveAgents(vec!["agent-claude".into()]))
     );
     assert_eq!(s.selected_agent, "agent-review");
     let mut s = State::default();

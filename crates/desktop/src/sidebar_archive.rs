@@ -978,6 +978,9 @@ pub(crate) fn tick(state: &mut State, tx: &mut Tx) -> bool {
             tx.wake_after_key(WakeKey::new(0x746f6173), toast.expires - now);
         }
     }
+    if let Some(rest) = crate::closed_tabs::archive_held(state, Some(now)) {
+        tx.wake_after_key(WakeKey::new(0x68656c64), rest);
+    }
     if state.closed_tabs.has_notice() {
         match crate::closed_tabs::expire(state, now) {
             Some(rest) => tx.wake_after_key(WakeKey::new(0x636c6f73), rest),

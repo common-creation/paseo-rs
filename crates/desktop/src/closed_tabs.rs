@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 /// How many closed tabs a workspace remembers.
 const MAX_CLOSED: usize = 10;
+/// How long an agent that does not run waits for its archive when its tab alone closes. Reopening it
+/// meanwhile leaves its session alone (upstream `IDLE_ARCHIVE_DISPATCH_DELAY_MS`).
+const ARCHIVE_DELAY: Duration = Duration::from_millis(250);
 /// How long closing an agent can be undone from its notice.
 const UNDO_WINDOW: Duration = Duration::from_secs(6);
 /// How long the host may take to list an agent it says it brought back.
@@ -28,6 +31,8 @@ pub(crate) enum ClosedTab {
 #[derive(Clone, Debug)]
 enum Kept {
     Nothing,
+    /// The lines that a link opened the file at.
+    Lines((u64, u64)),
     /// Closing the tab archived its agent.
     Agent(Box<AgentSession>),
     /// The tab read an agent that was archived before.
@@ -57,7 +62,7 @@ impl Entry {
 /// The notice after an agent's tab closed. It keeps every tab closed at once, also those a
 /// workspace no longer remembers.
 struct Notice {
-    workspace: String,
+    workspace: Key,
     batch: u64,
     entries: Vec<Entry>,
     agents: usize,
@@ -83,12 +88,22 @@ enum Phase {
     Listing(Instant),
 }
 
+/// A host and one of its workspaces.
+type Key = (String, String);
+
+fn key(state: &State) -> Key {
+    let host = crate::state::displayed_host_id(state);
+    (host, state.selected_workspace.clone())
+}
+
 #[derive(Default)]
 pub(crate) struct ClosedTabs {
     /// Each workspace's, the last one closed at the end.
-    workspaces: BTreeMap<String, Vec<Entry>>,
+    workspaces: BTreeMap<Key, Vec<Entry>>,
     notice: Option<Notice>,
     batches: u64,
+    /// The agents that the host is about to archive.
+    held: Vec<(String, Instant)>,
     reviving: BTreeMap<String, Revival>,
 }
 
@@ -117,14 +132,27 @@ impl ClosedTabs {
         self.notice.is_some()
     }
 
-    /// Forgets the closed tabs of the workspaces that are gone.
-    pub(crate) fn retain(&mut self, retained: impl Fn(&String) -> bool) {
-        self.workspaces.retain(|id, _| retained(id));
-        self.notice.take_if(|notice| !retained(&notice.workspace));
+    /// Another host is shown. What was closed on this one can be opened again once it is back.
+    pub(crate) fn host_left(&mut self) {
+        self.held.clear();
+        self.reviving.clear();
+    }
+
+    /// Archives the agent after a moment, during which opening its tab again keeps it.
+    pub(crate) fn hold(&mut self, agent: String) {
+        self.held.push((agent, Instant::now() + ARCHIVE_DELAY));
+    }
+
+    /// Whether the agent was still waiting for its archive, which then does not happen.
+    fn unhold(&mut self, id: &str) -> bool {
+        let held = self.held.len();
+        self.held.retain(|(agent, _)| agent != id);
+        self.held.len() < held
     }
 
     /// The host's answers no longer come.
     pub(crate) fn disconnected(&mut self) {
+        self.held.clear();
         for revival in self.reviving.values_mut() {
             if !matches!(revival.phase, Phase::Listing(_)) {
                 revival.phase = Phase::Offline;
@@ -132,12 +160,12 @@ impl ClosedTabs {
         }
     }
 
-    fn forget(&mut self, workspace: &str, gone: impl Fn(&Entry) -> bool) {
+    fn forget(&mut self, workspace: &Key, gone: impl Fn(&Entry) -> bool) {
         if let Some(entries) = self.workspaces.get_mut(workspace) {
             entries.retain(|entry| !gone(entry));
         }
         if let Some(notice) = &mut self.notice
-            && notice.workspace == workspace
+            && notice.workspace == *workspace
         {
             notice.entries.retain(|entry| !gone(entry));
             if !notice.entries.iter().any(|entry| entry.agent().is_some()) {
@@ -164,8 +192,8 @@ fn recoverable(tab: &ClosedTab) -> bool {
     )
 }
 
-fn agent<'a>(state: &'a State, id: &str) -> Option<&'a AgentSession> {
-    let workspace = state.selected_workspace()?;
+fn agent<'a>(state: &'a State, workspace: &str, id: &str) -> Option<&'a AgentSession> {
+    let workspace = state.workspaces.iter().find(|ws| ws.id == workspace)?;
     workspace.agents.iter().find(|agent| agent.id == id)
 }
 
@@ -181,7 +209,7 @@ pub(crate) fn remember(
     for id in archived {
         state.closed_tabs.reviving.remove(id);
     }
-    let workspace = state.selected_workspace.clone();
+    let workspace = key(state);
     let batch = (!archived.is_empty()).then(|| {
         state.closed_tabs.batches += 1;
         state.closed_tabs.batches
@@ -193,7 +221,11 @@ pub(crate) fn remember(
         .map(|(index, tab)| {
             let kept = match tab {
                 ClosedTab::Main(Slot::Agent(id)) if archived.contains(id) => {
-                    agent(state, id).map(|agent| Kept::Agent(Box::new(agent.clone())))
+                    agent(state, &workspace.1, id).map(|agent| Kept::Agent(Box::new(agent.clone())))
+                }
+                ClosedTab::Main(Slot::Other(WorkspaceTab::File { path })) => {
+                    let lines = state.file_tab(path).and_then(|file| file.opened_lines);
+                    lines.map(Kept::Lines)
                 }
                 ClosedTab::Main(Slot::Other(WorkspaceTab::ArchivedAgent { agent_id })) => {
                     let tabs = &state.history_controls.archived_tabs;
@@ -239,13 +271,13 @@ pub(crate) fn remember(
 }
 
 pub(crate) fn can_reopen(state: &State) -> bool {
-    let closed = state.closed_tabs.workspaces.get(&state.selected_workspace);
+    let closed = state.closed_tabs.workspaces.get(&key(state));
     closed.is_some_and(|entries| !entries.is_empty())
 }
 
 /// Opens the tab of the selected workspace that was closed last, and brings back its agent.
 pub(crate) fn reopen(state: &mut State) -> bool {
-    let workspace = state.selected_workspace.clone();
+    let workspace = key(state);
     while let Some(entry) = state
         .closed_tabs
         .workspaces
@@ -256,15 +288,15 @@ pub(crate) fn reopen(state: &mut State) -> bool {
             .closed_tabs
             .notice
             .take_if(|notice| Some(notice.batch) == entry.batch);
-        if !stale(state, &entry) {
-            restore(state, entry, true);
+        if !stale(state, &workspace.1, &entry) {
+            restore(state, &workspace.1, entry, true);
             return true;
         }
     }
     false
 }
 
-/// Opens every tab again that closed together with the agents of the notice.
+/// Opens every tab again that closed together with the agents of the notice, in their workspace.
 pub(crate) fn undo(state: &mut State) {
     let Some(notice) = state.closed_tabs.notice.take() else {
         return;
@@ -272,50 +304,52 @@ pub(crate) fn undo(state: &mut State) {
     if let Some(entries) = state.closed_tabs.workspaces.get_mut(&notice.workspace) {
         entries.retain(|entry| entry.batch != Some(notice.batch));
     }
-    if state.selected_workspace != notice.workspace {
-        crate::state::select_workspace(state, &notice.workspace);
-    }
-    if state.selected_workspace != notice.workspace {
+    let (_, workspace) = notice.workspace;
+    if !state.workspaces.iter().any(|ws| ws.id == workspace) {
         return;
     }
     for entry in notice.entries {
-        if !stale(state, &entry) {
-            restore(state, entry, false);
+        if !stale(state, &workspace, &entry) {
+            restore(state, &workspace, entry, false);
         }
     }
 }
 
 /// Whether what the tab showed is open again, or its agent gone or active again.
-fn stale(state: &State, entry: &Entry) -> bool {
+fn stale(state: &State, workspace: &str, entry: &Entry) -> bool {
     if let Some(id) = entry.agent() {
-        return !state.pending_archives.contains_key(id) && agent(state, id).is_some()
+        return !state.pending_archives.contains_key(id) && agent(state, workspace, id).is_some()
             || crate::internal_link::has_archived_tab(state, id);
     }
+    let open = |slot: &Slot| {
+        let layout = state.workspace_tabs.get(workspace);
+        layout.is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(slot)))
+    };
+    let explorer = |tab: &ExplorerTab| state.explorer_tabs_of(workspace).contains(tab);
     match &entry.tab {
         // There is one tab of the pull request, wherever it is.
         ClosedTab::Explorer(ExplorerTab::PullRequest)
         | ClosedTab::Main(Slot::Other(WorkspaceTab::PullRequest)) => {
-            state.pull_request_in_main()
-                || state.explorer_tabs().contains(&ExplorerTab::PullRequest)
+            open(&Slot::Other(WorkspaceTab::PullRequest)) || explorer(&ExplorerTab::PullRequest)
         }
-        ClosedTab::Explorer(tab) => state.explorer_tabs().contains(tab),
+        ClosedTab::Explorer(tab) => explorer(tab),
         ClosedTab::Main(slot) => {
             // An agent that is active again has no archived tab, and the other way around.
             let gone = match slot {
-                Slot::Agent(id) => agent(state, id).is_none(),
+                Slot::Agent(id) => agent(state, workspace, id).is_none(),
                 Slot::Other(WorkspaceTab::ArchivedAgent { agent_id }) => {
-                    agent(state, agent_id).is_some()
+                    agent(state, workspace, agent_id).is_some()
                 }
                 _ => false,
             };
-            gone || state
-                .selected_workspace_layout()
-                .is_some_and(|layout| layout.panes().any(|(pane, _)| pane.slots.contains(slot)))
+            gone || open(slot)
         }
     }
 }
 
-fn restore(state: &mut State, entry: Entry, next: bool) {
+/// Opens the tab again. That of a workspace that is not shown waits there, in front.
+fn restore(state: &mut State, workspace: &str, entry: Entry, next: bool) {
+    let shown = state.selected_workspace == workspace;
     let slot = match entry.tab {
         ClosedTab::Explorer(tab) => {
             let after = entry.after.and_then(|tab| match tab {
@@ -327,16 +361,23 @@ fn restore(state: &mut State, entry: Entry, next: bool) {
         }
         ClosedTab::Main(slot) => slot,
     };
+    let mut lines = None;
     match entry.kept {
-        Kept::Agent(agent) => revive(state, *agent, next),
+        Kept::Agent(agent) => revive(state, workspace, *agent, next),
         Kept::Archived(session, workspace_id) => {
             read_archived(state, *session, workspace_id);
         }
+        Kept::Lines(opened) => lines = Some(opened),
         Kept::Nothing => {}
     }
-    state.focus_pane(entry.pane);
-    let workspace = state.selected_workspace.clone();
-    let layout = state.workspace_tabs.entry(workspace.clone()).or_default();
+    if shown {
+        state.focus_pane(entry.pane);
+    }
+    let tabs = &mut state.workspace_tabs;
+    let layout = tabs.entry(workspace.to_owned()).or_default();
+    if !shown && layout.root.pane(entry.pane).is_some() {
+        layout.focused_pane_id = entry.pane;
+    }
     let original = layout.focused_pane_id == entry.pane;
     let slots = &mut layout.focused_mut().slots;
     if !slots.contains(&slot) {
@@ -350,9 +391,17 @@ fn restore(state: &mut State, entry: Entry, next: bool) {
         };
         slots.insert(index, slot.clone());
     }
+    if !shown {
+        layout.focused_mut().select(Some(slot.clone()));
+        state.mark_layout_dirty();
+        if let Slot::Other(WorkspaceTab::File { path }) = &slot {
+            state.place_file_tab(workspace, path, lines);
+        }
+        return;
+    }
     match slot {
-        Slot::Agent(id) | Slot::PendingAgent(id) => select_agent(state, &workspace, &id),
-        Slot::Other(WorkspaceTab::File { path }) => state.open_file_tab(&path),
+        Slot::Agent(id) | Slot::PendingAgent(id) => select_agent(state, workspace, &id),
+        Slot::Other(WorkspaceTab::File { path }) => state.open_file_tab_at_lines(&path, lines),
         Slot::Other(tab) => {
             open_workspace_tab(state, tab);
             state.sync_changes();
@@ -395,24 +444,24 @@ fn read_archived(state: &mut State, mut session: AgentSession, workspace_id: Opt
 }
 
 /// Shows an archived agent as active at once, and asks the host to bring it back.
-fn revive(state: &mut State, agent: AgentSession, next: bool) {
+fn revive(state: &mut State, workspace: &str, agent: AgentSession, next: bool) {
     let id = agent.id.clone();
     let archiving = state.pending_archives.remove(&id).is_some();
     state.archived_until_removed.remove(&id);
-    let workspace = state.selected_workspace.clone();
+    let held = state.closed_tabs.unhold(&id);
     if let Some(workspace) = state.workspaces.iter_mut().find(|ws| ws.id == workspace)
         && !workspace.agents.iter().any(|known| known.id == id)
     {
         workspace.agents.push(agent.clone());
     }
-    if !state.live_mode {
+    if !state.live_mode || held {
         return;
     }
     state.closed_tabs.reviving.insert(
         id.clone(),
         Revival {
             agent,
-            workspace,
+            workspace: workspace.to_owned(),
             phase: Phase::Archiving,
             next,
         },
@@ -442,6 +491,22 @@ fn request(state: &mut State, id: &str) {
     }
 }
 
+/// Asks the host to archive the agents that waited long enough by `now`, or all of them. Returns
+/// how long the others still wait.
+pub(crate) fn archive_held(state: &mut State, now: Option<Instant>) -> Option<Duration> {
+    let due = |by: Instant| now.is_none_or(|now| by <= now);
+    let held = std::mem::take(&mut state.closed_tabs.held);
+    let (due, held): (Vec<_>, Vec<_>) = held.into_iter().partition(|(_, by)| due(*by));
+    let next = held.iter().map(|(_, by)| *by).min();
+    state.closed_tabs.held = held;
+    for (agent, _) in due {
+        if let Some(commands) = &state.bridge_commands {
+            let _ = commands.send(BridgeCommand::ArchiveAgents(vec![agent]));
+        }
+    }
+    Some(next? - now?)
+}
+
 /// Asks the host, which is back, for the agents that were reopened without it.
 pub(crate) fn resume(state: &mut State) {
     if !state.is_connected() {
@@ -459,6 +524,7 @@ pub(crate) fn resume(state: &mut State) {
 
 /// The host archived the agent, or could not. An agent whose tab is open again comes back.
 pub(crate) fn archive_finished(state: &mut State, id: &str, failed: bool) {
+    state.closed_tabs.unhold(id);
     let reviving = state.closed_tabs.reviving.get(id);
     match reviving.map(|revival| matches!(revival.phase, Phase::Archiving)) {
         Some(true) if failed => {
@@ -569,6 +635,9 @@ pub(crate) const DIVERGED: &str = "エージェントを再読み込みしまし
 /// closed tab does the same.
 pub(crate) fn notice(state: &State) -> Option<(String, bool)> {
     let notice = state.closed_tabs.notice.as_ref()?;
+    if notice.workspace.0 != crate::state::displayed_host_id(state) {
+        return None;
+    }
     let lang = state.settings.lang();
     Some(if notice.agents == 1 {
         let message = tr(lang, "エージェントをアーカイブしました");
@@ -621,6 +690,15 @@ mod tests {
 
     fn file(path: &str) -> Slot {
         Slot::Other(File { path: path.into() })
+    }
+
+    fn agent<'a>(state: &'a State, id: &str) -> Option<&'a AgentSession> {
+        super::agent(state, &state.selected_workspace, id)
+    }
+
+    fn archived(received: &Receiver<BridgeCommand>) -> bool {
+        let mut sent = received.try_iter();
+        sent.any(|command| matches!(command, BridgeCommand::ArchiveAgents(_)))
     }
 
     fn unarchived(received: &Receiver<BridgeCommand>) -> Option<String> {
@@ -702,6 +780,7 @@ mod tests {
             rows
         };
         close(&mut state, &slot(REVIEW));
+        archive_held(&mut state, None);
         assert!(notice(&state).unwrap().1);
         assert!(reopen(&mut state));
         assert!(notice(&state).is_none());
@@ -719,6 +798,77 @@ mod tests {
         state.replace_live_workspaces(listed.clone());
         state.replace_live_workspaces(without(REVIEW));
         assert!(agent(&state, REVIEW).is_none());
+    }
+
+    #[test]
+    fn an_agent_reopened_at_once_is_never_archived() {
+        let (mut state, received) = live();
+        close(&mut state, &slot(REVIEW));
+        assert!(archive_held(&mut state, Some(Instant::now())).is_some());
+        assert!(reopen(&mut state));
+        assert!(archive_held(&mut state, None).is_none());
+        assert!(agent(&state, REVIEW).is_some() && state.closed_tabs.reviving.is_empty());
+        assert!(!archived(&received));
+
+        assert_eq!(state.selected_agent, REVIEW);
+        close(&mut state, &slot(REVIEW));
+        let later = Instant::now() + ARCHIVE_DELAY;
+        assert!(archive_held(&mut state, Some(later)).is_none());
+        assert!(archived(&received));
+    }
+
+    #[test]
+    fn undo_leaves_another_workspace_on_screen() {
+        let (mut state, received) = live();
+        let home = state.selected_workspace.clone();
+        let order = state.selected_workspace_tabs().to_vec();
+        let next = state.workspaces.iter().find(|ws| ws.id != home).unwrap();
+        let next = next.id.clone();
+        for held in [true, false] {
+            crate::state::select_workspace(&mut state, &home);
+            close(&mut state, &slot(REVIEW));
+            crate::state::select_workspace(&mut state, &next);
+            if !held {
+                archive_held(&mut state, None);
+                state.finish_tab_archive(REVIEW, None);
+            }
+            let shown = state.active_slot();
+            received.try_iter().count();
+            undo(&mut state);
+            assert_eq!(state.selected_workspace, next);
+            assert_eq!(state.active_slot(), shown);
+            assert_eq!(unarchived(&received).is_none(), held);
+            crate::state::select_workspace(&mut state, &home);
+            assert_eq!(state.selected_workspace_tabs(), order);
+            assert_eq!(state.selected_agent, REVIEW);
+        }
+    }
+
+    #[test]
+    fn a_host_shown_again_has_its_closed_tabs() {
+        let mut state = State::default();
+        let (home, workspaces) = (key(&state), state.workspaces.clone());
+        state.open_file_tab("a.rs");
+        close(&mut state, &file("a.rs"));
+        close(&mut state, &slot(REVIEW));
+        state.active_host = Some("another-host".into());
+        state.closed_tabs.host_left();
+        state.replace_live_workspaces(Vec::new());
+        assert!(notice(&state).is_none() && !can_reopen(&state));
+        state.active_host = None;
+        state.replace_live_workspaces(workspaces);
+        crate::state::select_workspace(&mut state, &home.1);
+        assert_eq!(key(&state), home);
+        assert!(notice(&state).is_some() && can_reopen(&state));
+    }
+
+    #[test]
+    fn a_file_reopens_at_the_line_of_its_link() {
+        let mut state = State::default();
+        state.open_file_tab_from_link("a.rs", Some((3, 4)));
+        close(&mut state, &file("a.rs"));
+        assert!(reopen(&mut state));
+        assert_eq!(state.shown_file(), Some(("a.rs", Some((3, 4)))));
     }
 
     #[test]
@@ -797,6 +947,7 @@ mod tests {
         let (mut state, received) = live();
         for _ in 0..2 {
             close(&mut state, &slot(REVIEW));
+            archive_held(&mut state, None);
             assert!(can_reopen(&state));
             if state.closed_tabs.batches == 1 {
                 assert!(reopen(&mut state));

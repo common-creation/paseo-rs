@@ -89,6 +89,15 @@ impl State {
         tabs.into_iter().filter(shown).collect()
     }
 
+    /// Those of any workspace. Whether one that is not shown can show them is not known.
+    pub(crate) fn explorer_tabs_of(&self, workspace: &str) -> Vec<ExplorerTab> {
+        if workspace == self.selected_workspace {
+            return self.explorer_tabs();
+        }
+        let strip = self.explorer_strips.get(workspace);
+        strip.map(|strip| strip.tabs.clone()).unwrap_or_default()
+    }
+
     pub(crate) fn explorer_tab(&self) -> ExplorerTab {
         let tabs = self.explorer_tabs();
         let selected = match self.explorer_strips.get(&self.selected_workspace) {

@@ -2013,6 +2013,7 @@ pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
 
 /// Closing an individual window does not run Rune's application quit cleanup.
 pub(crate) fn disconnect_bridge(state: &mut State, _tx: &mut Tx) {
+    crate::closed_tabs::archive_held(state, None);
     if let Some(commands) = state.bridge_commands.take() {
         let _ = commands.send(BridgeCommand::Shutdown);
     }
