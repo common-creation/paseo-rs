@@ -9,6 +9,7 @@
 
 pub(crate) mod auto_attach;
 pub(crate) mod form_host;
+pub(crate) mod launch;
 pub(crate) mod plugin;
 mod profiles;
 pub(crate) mod provider_switch;
@@ -182,6 +183,7 @@ pub(crate) struct BranchInputs {
     /// The project's git worktrees, the project directory's own among them.
     pub worktrees: Vec<paseo_protocol::CheckoutWorktree>,
     pub worktree_search: rune::TextEdit,
+    pub project_search: rune::TextEdit,
     worktrees_pending: Option<BranchReply<Vec<paseo_protocol::CheckoutWorktree>>>,
     default_pending: Option<BranchReply<Option<String>>>,
     suggestions_pending: bool,
@@ -200,6 +202,14 @@ impl BranchInputs {
             std::cmp::Reverse(crate::sidebar_model::iso_millis(&worktree.created_at).unwrap_or(0))
         });
         found
+    }
+
+    /// Whether the project's change requests are GitLab's merge requests, as far as seen.
+    pub(crate) fn names_gitlab(&self, form: &NewWorkspaceForm) -> bool {
+        let chosen = form.worktree.pull_request.as_ref();
+        let found = self.prs.get().and_then(|prs| prs.as_ref().ok());
+        chosen.is_some_and(|pr| pr.forge == "gitlab")
+            || found.is_some_and(|prs| prs.iter().any(|pr| pr.forge.as_deref() == Some("gitlab")))
     }
 
     /// The worktree that has `branch` checked out: git keeps a branch in one at a time.
@@ -971,6 +981,7 @@ fn open_agent_draft(
     };
     open_seeded_draft(state, workspace_id, draft);
     if let Some(key) = state.selected_composer_key() {
+        launch::restore_isolation(state, &key);
         request_worktrees(state, &key);
     }
 }
@@ -1008,6 +1019,7 @@ pub(crate) fn open_workspace_form(state: &mut State, project: crate::sidebar_mod
     };
     open_seeded_draft(state, &workspace_id, draft);
     if let Some(key) = state.selected_composer_key() {
+        launch::restore_isolation(state, &key);
         request_worktrees(state, &key);
     }
 }
@@ -1035,11 +1047,23 @@ fn open_seeded_draft(state: &mut State, workspace_id: &str, draft: DraftConfig) 
     crate::state::open_draft_tab(state, Some(draft));
 }
 
+/// The user's choice, which the next form starts with too.
 pub(crate) fn choose_workspace_isolation(
     state: &mut State,
     key: &ComposerDraftKey,
     isolation: WorkspaceIsolation,
 ) {
+    if set_isolation(state, key, isolation) {
+        let name = match isolation {
+            WorkspaceIsolation::Directory => "local",
+            WorkspaceIsolation::Worktree => "worktree",
+        };
+        let prefs = &mut state.prefs;
+        prefs.remember_workspace_choice("isolation", name.into());
+    }
+}
+
+fn set_isolation(state: &mut State, key: &ComposerDraftKey, isolation: WorkspaceIsolation) -> bool {
     if !state.compose.creating.contains_key(key)
         && let Some(form) = state
             .compose
@@ -1052,7 +1076,9 @@ pub(crate) fn choose_workspace_isolation(
         form.worktree.existing = None;
         state.compose.branches.entry(key.clone()).or_default();
         request_default_base(state, key);
+        return true;
     }
+    false
 }
 
 /// Works in a git worktree that is already there.
@@ -1074,7 +1100,7 @@ pub(crate) fn choose_checkout_branch(state: &mut State, key: &ComposerDraftKey, 
         .map(|worktree| (worktree.contains_cwd, worktree.path.clone()));
     match holder {
         Some((true, _)) => {
-            choose_workspace_isolation(state, key, WorkspaceIsolation::Directory);
+            set_isolation(state, key, WorkspaceIsolation::Directory);
         }
         Some((false, path)) => choose_existing_worktree(state, key, &path),
         None => {
@@ -1184,6 +1210,7 @@ fn set_form_project(
     if !is_git {
         form.isolation = WorkspaceIsolation::Directory;
     }
+    let isolation = form.isolation;
     form.worktree = WorktreeChoices::default();
     form.metadata.clear();
     clear_workspace_pr(state, key);
@@ -1196,7 +1223,10 @@ fn set_form_project(
         pr_new_branch: inputs.pr_new_branch,
         ..Default::default()
     };
-    request_default_base(state, key);
+    match isolation {
+        WorkspaceIsolation::Directory => launch::restore_isolation(state, key),
+        WorkspaceIsolation::Worktree => request_default_base(state, key),
+    }
     request_worktrees(state, key);
 }
 
@@ -1816,6 +1846,10 @@ pub struct ComposerStore {
     restored: BTreeMap<ComposerDraftKey, Restored>,
     /// Drafts whose agent creation was sent and not yet answered.
     pub creating: BTreeMap<ComposerDraftKey, Creation>,
+    /// What each New workspace form starts, once the user chose it.
+    pub(crate) launch_targets: BTreeMap<ComposerDraftKey, launch::LaunchTarget>,
+    /// The terminals that the workspaces being created start with.
+    pub(crate) launches: BTreeMap<ComposerDraftKey, crate::terminal::Launch>,
     /// The agent id each draft's last creation asked for, with that request's fingerprint.
     creation_ids: BTreeMap<ComposerDraftKey, (u64, String)>,
     pub toast: Option<Toast>,
@@ -1889,6 +1923,8 @@ impl Default for ComposerStore {
             resends: BTreeMap::new(),
             restored: BTreeMap::new(),
             creating: BTreeMap::new(),
+            launch_targets: BTreeMap::new(),
+            launches: BTreeMap::new(),
             creation_ids: BTreeMap::new(),
             toast: None,
             notices: BTreeMap::new(),
@@ -2037,6 +2073,7 @@ impl ComposerStore {
         self.drop_attachments(key);
         self.drafts.remove(key);
         self.branches.remove(key);
+        self.launch_targets.remove(key);
         self.auto_attach.forget(key);
         self.creation_ids.remove(key);
         self.resends.remove(key);
@@ -4779,8 +4816,8 @@ fn linked_paste_markdown(plain: &str, html: &str) -> Option<String> {
 pub(crate) fn paste(state: &mut State, content: &ClipboardContent, _tx: &mut Tx) -> bool {
     // A chat of only a text box takes text, as it is.
     if state
-        .chat_composer_key()
-        .is_some_and(|key| state.chats.plain(&key))
+        .selected_composer_key()
+        .is_some_and(|key| state.plain_composer(&key))
     {
         return false;
     }
@@ -5107,6 +5144,10 @@ pub(crate) fn can_send(state: &State) -> bool {
             return false;
         }
     }
+    // A terminal takes the text alone.
+    if launch::is_terminal(state, &key) {
+        return true;
+    }
     if auto_attach::is_resolving(state, &key) {
         return false;
     }
@@ -5125,7 +5166,8 @@ pub(crate) fn can_send(state: &State) -> bool {
             .drafts
             .get(&key)
             .and_then(|draft| draft.fork.as_ref())
-            .is_some_and(|fork| fork.history.is_some())
+            // The form also makes a workspace without an agent.
+            .is_some_and(|fork| fork.history.is_some() || fork.new_workspace.is_some())
 }
 
 pub(crate) fn can_expand(width: f32, read_only: bool, overlay: bool, lines: usize) -> bool {
@@ -5224,7 +5266,7 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
-    let plain = state.chats.plain(&key);
+    let plain = state.plain_composer(&key);
     if !plain
         && let Some(command) = state
             .composer
@@ -5245,6 +5287,14 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         return;
     }
     exit_fullscreen(state);
+    let attached = state.compose.attachments.get(&key);
+    let history = state.compose.drafts.get(&key);
+    let history = history.and_then(|draft| draft.fork.as_ref()?.history.as_ref());
+    let empty =
+        text.trim().is_empty() && attached.is_none_or(|list| list.is_empty()) && history.is_none();
+    if launch::submit(state, &key, empty) {
+        return;
+    }
     let text = state.composer.text.trim();
     let list = state
         .compose
@@ -5688,11 +5738,30 @@ fn finish_creation(
             creation.attachments,
         );
     }
+    let same = destination == workspace_id;
+    let select = leave_draft(state, &key, tab_closed, same.then_some(agent_id));
+    state.reconcile_workspace_tabs();
+    if select {
+        state.compose.pending_selection = Some((destination.to_owned(), agent_id.to_owned()));
+        select_pending_agent(state);
+    }
+    state.sync_composer_owner();
+}
+
+/// Takes away a draft whose agent or workspace was created; `agent_id` takes the place of its
+/// tab. Whether the user was still on it, so that they follow it to what was created.
+fn leave_draft(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    tab_closed: bool,
+    agent_id: Option<&str>,
+) -> bool {
+    let workspace_id = key.workspace_id.as_str();
     let draft_tab = key
         .draft_tab_id()
-        .map(|id| state.compose.draft_tab(&key, id));
-    state.clear_composer_draft(&key);
-    state.compose.forget_draft(&key);
+        .map(|id| state.compose.draft_tab(key, id));
+    state.clear_composer_draft(key);
+    state.compose.forget_draft(key);
     let mut select = !tab_closed;
     match draft_tab {
         // A workspace without agents shows its draft in the agent tab: the user stayed on it
@@ -5713,9 +5782,11 @@ fn finish_creation(
                 // A retry may already have opened the agent in a different pane.
                 let old_focus = layout.focused_pane_id;
                 layout.update_panes(|pane| {
-                    if destination != workspace_id {
+                    let Some(agent_id) = agent_id else {
                         pane.slots.retain(|slot| slot != &draft);
-                    } else {
+                        return;
+                    };
+                    {
                         pane.slots.retain(|slot| slot.agent_id() != Some(agent_id));
                         if let Some(slot) = pane.slots.iter_mut().find(|slot| **slot == draft) {
                             *slot = WorkspaceTabSlot::PendingAgent(agent_id.to_owned());
@@ -5734,12 +5805,7 @@ fn finish_creation(
             }
         }
     }
-    state.reconcile_workspace_tabs();
-    if select {
-        state.compose.pending_selection = Some((destination.to_owned(), agent_id.to_owned()));
-        select_pending_agent(state);
-    }
-    state.sync_composer_owner();
+    select
 }
 
 /// A workspace fork may be waiting for both the workspace and the agent to be listed.

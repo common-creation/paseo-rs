@@ -16,6 +16,7 @@ mod commits;
 mod diff;
 mod explorer;
 mod header_actions;
+mod new_workspace;
 mod onboarding;
 pub(crate) mod pane_find;
 mod plugin_approval;

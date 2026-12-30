@@ -444,6 +444,7 @@ pub(crate) fn workspace_created(state: &mut State, workspace_id: &str) {
 /// Opens the created workspace when the directory lists it (called after every directory
 /// replacement too).
 pub(crate) fn open_created_workspace_if_listed(state: &mut State) {
+    crate::terminal::start_launches(state);
     let Some(workspace_id) = state.open_created_workspace.clone() else {
         return;
     };
@@ -460,7 +461,8 @@ pub(crate) fn open_created_workspace_if_listed(state: &mut State) {
 fn show_created_workspace(state: &mut State, workspace_id: &str) {
     state.page = Page::Workspace;
     select_workspace(state, workspace_id);
-    if state.selected_workspace == workspace_id {
+    // A workspace that starts with a terminal shows that.
+    if state.selected_workspace == workspace_id && !state.terminals.creating(workspace_id) {
         open_new_agent_tab(state);
     }
 }

@@ -109,6 +109,7 @@ mod tab_menu;
 mod terminal;
 mod terminal_files;
 mod terminal_links;
+mod terminal_profiles;
 #[doc(hidden)]
 pub mod test_support;
 pub mod theme;

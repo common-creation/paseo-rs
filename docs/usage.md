@@ -107,7 +107,9 @@ The desktop uses `--home <path>` or `--home=<path>` first, then `PASEO_HOME`, th
 
 Choose プロジェクトを追加 to pick a folder or enter a path. Depending on the daemon, you can also select a recent project, create a folder, or search GitHub and clone a repository. The new project appears in the sidebar, and the new workspace form opens for it. Older daemons create a directory workspace when you add a project.
 
-A project's "+" opens the new workspace form with that project chosen. The "+" at the top of the sidebar (⌘N) and 新しいワークスペース in 検索 open the same form, where you can choose the shared directory or, in a Git project, a new worktree. Choose a registered project, then select a base and optionally name the new branch, or choose チェックアウト to work on an existing branch. On supported hosts you can also pick a worktree that already exists. Leave the name empty for automatic naming.
+A project's "+" opens the new workspace form with that project chosen. The "+" at the top of the sidebar (⌘N) and 新しいワークスペース in 検索 open the same form, with one row of choices above the prompt: the project, the host, the shared directory or a new worktree in a Git project, and the base. The base's menu searches branches and pull requests, optionally names the new branch, and has チェックアウト to work on an existing branch. On supported hosts you can also pick a worktree that already exists. Leave the name empty for automatic naming.
+
+The choice at the end of that row says what the workspace starts with: a chat, a terminal, or one of the host's terminal profiles. What you type then goes to the terminal as its first command, or to the profile's command as its prompt. Send a chat with nothing typed or attached to create the workspace without an agent. The form remembers the last isolation and the last start.
 
 Open ⋯ → セットアップを表示 in a worktree header to follow setup progress. Expand a command to read its log. On supported hosts, you can rerun setup and use the header’s スクリプト menu to start or stop scripts defined in `paseo.json`.
 

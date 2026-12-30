@@ -298,6 +298,16 @@ impl PreferenceStore {
             .unwrap_or(&Value::Null)
     }
 
+    /// What the New workspace form starts with next time: its `isolation` or `launchTarget`.
+    pub(crate) fn remember_workspace_choice(&mut self, choice: &str, value: Value) {
+        if self.corrupt || self.create_agent_preferences().get(choice) == Some(&value) {
+            return;
+        }
+        let mut preferences = self.create_agent_preferences().clone();
+        object(&mut preferences)[choice] = value;
+        self.set(CREATE_AGENT_PREFERENCES_KEY, preferences);
+    }
+
     // Merge only explicit picks. The live effort picker also remembers the current
     // model, while the draft picker only updates that model's thinking entry.
     pub(crate) fn remember_agent_choices(

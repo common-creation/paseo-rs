@@ -531,6 +531,12 @@ pub static MESSAGE_CIRCLE: Icon = lucide(
     r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"/></g>"#,
 );
 
+/// Lucide `corner-down-left`: Return.
+pub static CORNER_DOWN_LEFT: Icon = lucide(
+    "lucide-corner-down-left",
+    r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4v7a4 4 0 0 1-4 4H4"/><path d="m9 10-5 5 5 5"/></g>"#,
+);
+
 /// Lucide `bug` for plugin panels.
 pub static BUG: Icon = lucide(
     "lucide-bug",

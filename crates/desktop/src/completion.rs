@@ -35,7 +35,7 @@ fn search(state: &State) -> Option<Search> {
     }
     let token = autocomplete::token(&edit.text, edit.focus)?;
     let owner = state.selected_composer_key()?;
-    if state.chats.plain(&owner) {
+    if state.plain_composer(&owner) {
         return None;
     }
     let cwd = search_cwd(state, &owner)?;

@@ -58,6 +58,7 @@ pub(crate) fn choose_host(state: &mut State, key: &ComposerDraftKey, server_id: 
         }
     }
     let attachments = state.compose.attachments.remove(key);
+    let target = state.compose.launch_targets.remove(key);
     state.clear_composer_draft(key);
     state.compose.forget_draft(key);
     state.leave_workspace();
@@ -67,6 +68,9 @@ pub(crate) fn choose_host(state: &mut State, key: &ComposerDraftKey, server_id: 
     };
     state.set_composer_text(&key, editor.text.clone());
     *state.composer_mut_for(&key) = editor;
+    if let Some(target) = target {
+        state.compose.launch_targets.insert(key.clone(), target);
+    }
     if let Some(attachments) = attachments {
         state.compose.attachments.insert(key.clone(), attachments);
     }

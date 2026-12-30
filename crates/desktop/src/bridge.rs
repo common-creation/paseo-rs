@@ -1482,6 +1482,8 @@ pub enum BridgeCommand {
     CreateAgent(Box<NewAgentRequest>),
     /// Create a seeded draft, optionally in a new workspace.
     CreateForkAgent(Box<NewAgentRequest>, Box<ForkSetup>),
+    /// The New workspace form without a first agent.
+    CreateFormWorkspace(Box<crate::composer::launch::NewWorkspaceRequest>),
     Rewind {
         agent_id: String,
         message_id: String,
@@ -1976,6 +1978,11 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_tuple("CreateForkAgent")
                 .field(request)
                 .finish(),
+            Self::CreateFormWorkspace(request) => formatter
+                .debug_struct("CreateFormWorkspace")
+                .field("workspace_id", &request.workspace_id)
+                .field("draft_id", &request.draft_id)
+                .finish_non_exhaustive(),
             Self::Heartbeat(payload) => formatter.debug_tuple("Heartbeat").field(payload).finish(),
             Self::RemoteHeartbeat { server_id, payload } => formatter
                 .debug_struct("RemoteHeartbeat")
@@ -3565,6 +3572,12 @@ pub enum BridgeEvent {
         draft_id: String,
         created_workspace_id: String,
         agent_id: String,
+    },
+    /// The answer to [`BridgeCommand::CreateFormWorkspace`]: the workspace's id.
+    FormWorkspaceFinished {
+        workspace_id: String,
+        draft_id: String,
+        result: Result<String, String>,
     },
     /// A live permission request was added to an agent.
     AgentPermissionRequested {
@@ -5636,6 +5649,7 @@ enum ComposerCommand {
     },
     SendMessage(Box<OutgoingMessage>),
     CreateAgent(Box<NewAgentRequest>, Option<Box<ForkSetup>>),
+    CreateFormWorkspace(Box<crate::composer::launch::NewWorkspaceRequest>),
     Rewind {
         agent_id: String,
         message_id: String,
@@ -5719,6 +5733,10 @@ impl ComposerCommand {
             | Self::SetAgentConfig { agent_id, .. } => ComposerLane::Agent(agent_id.clone()),
             Self::ForkContext { .. } => ComposerLane::Fork,
             Self::CreateAgent(request, _) => ComposerLane::Draft {
+                workspace_id: request.workspace_id.clone(),
+                draft_id: request.draft_id.clone(),
+            },
+            Self::CreateFormWorkspace(request) => ComposerLane::Draft {
                 workspace_id: request.workspace_id.clone(),
                 draft_id: request.draft_id.clone(),
             },
@@ -6579,6 +6597,13 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
                 agent_id_spent: false,
             }]
         }
+        BridgeCommand::CreateFormWorkspace(request) => {
+            vec![BridgeEvent::FormWorkspaceFinished {
+                workspace_id: request.workspace_id,
+                draft_id: request.draft_id,
+                result: Err(disconnected.to_owned()),
+            }]
+        }
         BridgeCommand::SetAgentConfig { agent_id, seq, .. } => {
             vec![BridgeEvent::AgentConfigFinished {
                 agent_id,
@@ -6844,6 +6869,7 @@ fn drain_disconnected_commands(
                 command @ (BridgeCommand::SendMessage(_)
                 | BridgeCommand::CreateAgent(_)
                 | BridgeCommand::CreateForkAgent(..)
+                | BridgeCommand::CreateFormWorkspace(_)
                 | BridgeCommand::ClearAgentAttention(_)
                 | BridgeCommand::Rewind { .. }
                 | BridgeCommand::ForkContext { .. }
@@ -10182,6 +10208,15 @@ async fn run_connected(
                                         waker,
                                     );
                                 }
+                                Ok(BridgeCommand::CreateFormWorkspace(request)) => {
+                                    queue_composer_command(
+                                        lang.get(),
+                                        &composer_commands,
+                                        ComposerCommand::CreateFormWorkspace(request),
+                                        events,
+                                        waker,
+                                    );
+                                }
                                 Ok(BridgeCommand::Heartbeat(payload)) => {
                                     cache.last_heartbeat = Some(payload.clone());
                                     if let Some(tx) = &manager_heartbeat_tx {
@@ -11472,6 +11507,13 @@ fn failed_composer_command_events(
             message: message.to_owned(),
             agent_id_spent: false,
         }],
+        ComposerCommand::CreateFormWorkspace(request) => {
+            vec![BridgeEvent::FormWorkspaceFinished {
+                workspace_id: request.workspace_id,
+                draft_id: request.draft_id,
+                result: Err(message.to_owned()),
+            }]
+        }
         ComposerCommand::SetAgentConfig { agent_id, seq, .. } => {
             vec![BridgeEvent::AgentConfigFinished {
                 agent_id,
@@ -12082,6 +12124,9 @@ async fn run_composer_command(
         ComposerCommand::CreateAgent(request, setup) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::create_agent(&mut client, *request, &prepared_sends, setup, lang)
                 .await,
+        ))],
+        ComposerCommand::CreateFormWorkspace(request) => vec![ControlEvent::Emit(Box::new(
+            bridge_composer::create_workspace(&mut client, *request, lang).await,
         ))],
         ComposerCommand::ClearAgentAttention(agent_id) => {
             let result = client

@@ -670,6 +670,8 @@ pub mod type_scale {
     pub const CONTENT: TextStyle = TextStyle::new(15.0, 400.0).lh(21.0);
     pub const LG: TextStyle = TextStyle::new(16.0, 400.0).lh(22.0);
     pub const XL: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
+    /// 20: the New workspace screen's title.
+    pub const SCREEN_TITLE: TextStyle = TextStyle::new(20.0, 400.0).lh(28.0);
     /// 26 / 500: settings page titles.
     pub const PAGE_TITLE: TextStyle = TextStyle::new(26.0, 500.0).lh(32.0);
     /// 12 monospace: code, paths, ids.
@@ -704,6 +706,9 @@ pub mod type_scale {
     }
     pub fn xl() -> TextStyle {
         ui(XL)
+    }
+    pub fn screen_title() -> TextStyle {
+        ui(SCREEN_TITLE)
     }
     pub fn page_title() -> TextStyle {
         ui(PAGE_TITLE)

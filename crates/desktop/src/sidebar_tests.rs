@@ -786,7 +786,7 @@ fn new_workspace_shortcut_and_button_open_the_same_worktree_form() {
             rt.click("sidebar-new-workspace");
         }
         assert!(rt.find("new-workspace-form").is_some());
-        assert!(rt.find("new-workspace-worktree").is_some());
+        assert!(rt.find("new-workspace-isolation").is_some());
         assert!(rt.state.creating_workspace.is_none());
         assert!(
             !rx.try_iter()

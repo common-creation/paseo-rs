@@ -554,6 +554,63 @@ pub(crate) async fn create_agent(
     outcome
 }
 
+/// `workspace.create.request` for a form that starts no agent. What was typed for a terminal
+/// only names the workspace.
+pub(crate) async fn create_workspace(
+    client: &mut DaemonClient,
+    request: composer::launch::NewWorkspaceRequest,
+    lang: &LangHandle,
+) -> BridgeEvent {
+    let request_id = new_request_id();
+    let (workspace_id, draft_id) = (request.workspace_id.clone(), request.draft_id.clone());
+    let message = workspace_message(request, request_id.clone());
+    let refused = || tr(lang.get(), "ワークスペースを作成できませんでした").to_owned();
+    let result = match client
+        .request_with_timeout(message, &request_id, CREATION_REQUEST_TIMEOUT)
+        .await
+    {
+        Ok(SessionOutboundMessage::WorkspaceCreateResponse { payload }) => {
+            match (payload.workspace.into_option(), payload.error.into_option()) {
+                (_, Some(error)) => Err(error),
+                (Some(workspace), None) => Ok(workspace.id),
+                (None, None) => Err(refused()),
+            }
+        }
+        Ok(_) => Err(refused()),
+        Err(error) => Err(error.to_string()),
+    };
+    BridgeEvent::FormWorkspaceFinished {
+        workspace_id,
+        draft_id,
+        result,
+    }
+}
+
+fn workspace_message(
+    request: composer::launch::NewWorkspaceRequest,
+    request_id: String,
+) -> SessionInboundMessage {
+    let mut form = request.form;
+    let metadata = std::mem::take(&mut form.metadata);
+    SessionInboundMessage::WorkspaceCreate(Box::new(WorkspaceCreateRequestPayload {
+        workspace_id: None,
+        agent: None,
+        subscribe: None,
+        request_id,
+        idempotency_key: Some(request.creation_id),
+        title: None,
+        metadata: (!metadata.is_empty()).then_some(metadata),
+        first_agent_context: (!request.prompt.is_empty()).then_some(FirstAgentContext {
+            prompt: Some(request.prompt),
+            attachments: None,
+        }),
+        internal: None,
+        background: None,
+        caller_agent_id: None,
+        source: form.into_source(),
+    }))
+}
+
 /// Both destinations share the same agent config and attachments. Only workspace creation
 /// includes the checkout and the separate naming prompt, which excludes chat history.
 fn creation_message(
@@ -1828,6 +1885,39 @@ mod tests {
                     "providerOptions":{"fast":false,"tier":"fast","opaque":{"keys":[1,2]}}
                 })
             );
+        }
+    }
+
+    #[test]
+    fn a_workspace_without_an_agent_is_named_after_what_was_typed() {
+        for prompt in ["", "npm test"] {
+            let request = composer::launch::NewWorkspaceRequest {
+                workspace_id: "form".into(),
+                draft_id: "draft:5".into(),
+                creation_id: "creation".into(),
+                prompt: prompt.into(),
+                form: NewWorkspaceForm {
+                    project: ForkProject {
+                        id: "prj_a".into(),
+                        name: "Source".into(),
+                        checkout: "/repo".into(),
+                        is_git: true,
+                        branch: None,
+                    },
+                    isolation: WorkspaceIsolation::Directory,
+                    worktree: Default::default(),
+                    metadata: Default::default(),
+                },
+            };
+            let wire = serde_json::to_value(workspace_message(request, "r".into())).unwrap();
+            let mut expected = json!({
+                "type":"workspace.create.request","requestId":"r","idempotencyKey":"creation",
+                "source":{"kind":"directory","path":"/repo","projectId":"prj_a"}
+            });
+            if !prompt.is_empty() {
+                expected["firstAgentContext"] = json!({"prompt":prompt});
+            }
+            assert_eq!(wire, expected);
         }
     }
 

@@ -185,7 +185,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let owner = state.selected_composer_key().filter(|owner| {
         state.live_mode
             && state.is_connected()
-            && !state.chats.plain(owner)
+            && !state.plain_composer(owner)
             && !state.compose.creating.contains_key(owner)
     });
     let cwd = forge_cwd(state).map(str::to_owned);
