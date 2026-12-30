@@ -46,7 +46,10 @@ pub struct Credentials {
 impl Credentials {
     /// Those of this computer, whichever daemon `global` names.
     pub fn new(global: &GlobalOptions) -> Self {
-        let home = global.home.clone().or_else(|| env_var_raw("PASEO_HOME"));
+        let home = global
+            .home
+            .clone()
+            .or_else(|| paseo_core::paseo_home_env_with(env_var_raw).map(|(_, value)| value));
         Self {
             path: paseo_client::resolve_home(home.as_deref()).join("hub-credentials.json"),
         }

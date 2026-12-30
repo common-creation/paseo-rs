@@ -13,6 +13,7 @@ fn hooks(url: &str, event: &str, stdin: &str) -> Output {
     let mut child = Command::new(binary::paseo_rs())
         .env("HOME", home.path())
         .env("PASEO_HOME", home.path())
+        .env_remove("PASEO_RS_HOME")
         .env("PASEO_TERMINAL_ID", "term-1")
         .env("PASEO_ACTIVITY_TOKEN", "secret")
         .env("PASEO_TERMINAL_ACTIVITY_URL", url)

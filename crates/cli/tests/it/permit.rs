@@ -15,6 +15,7 @@ async fn cli(home: &TempDir, args: &[&str], status: i32) -> Value {
             .arg("--json")
             .args(args)
             .env_remove("PASEO_HOME")
+            .env_remove("PASEO_RS_HOME")
             .env_remove("PASEO_HOST")
             .env_remove("PASEO_AGENT_ID")
             .env_remove("PASEO_WORKSPACE_ID")

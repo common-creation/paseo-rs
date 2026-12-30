@@ -228,6 +228,7 @@ fn spawn(home: &Path, path: &Path) -> std::io::Result<Child> {
         .env_remove("PORT")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_DESKTOP_MANAGED")
+        .env_remove("PASEO_RS_HOME")
         .env("PASEO_HOME", home)
         .spawn()
 }

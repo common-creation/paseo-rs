@@ -19,6 +19,7 @@ async fn status(home: &Path, host: &str, pem: &str) -> Output {
     command
         .env("HOME", home)
         .env("PASEO_HOME", home)
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_PASSWORD")
         .env_remove("SSL_CERT_DIR")

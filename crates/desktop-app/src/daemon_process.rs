@@ -63,6 +63,7 @@ impl ProcessDaemonLauncher {
             "PORT",
             "PASEO_HOST",
             "PASEO_DESKTOP_MANAGED",
+            "PASEO_RS_HOME",
         ] {
             command.env_remove(name);
         }

@@ -606,6 +606,7 @@ impl Upstream {
             .args(args)
             .env("HOME", self.root.path())
             .env("PASEO_HOME", self.root.path().join("state"))
+            .env_remove("PASEO_RS_HOME")
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("PASEO_WEB_UI_ENABLED", "false")
             .env("PASEO_DICTATION_ENABLED", "false")

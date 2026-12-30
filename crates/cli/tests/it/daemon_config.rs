@@ -10,6 +10,7 @@ fn cli_command(home: &Path) -> Command {
     let mut command = Command::new(binary::paseo_rs());
     command
         .env("PASEO_HOME", home)
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .arg("--home")
         .arg(home)
@@ -234,6 +235,7 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
     let mut remote = Command::new(binary::paseo_rs());
     remote
         .env("PASEO_HOME", home)
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .arg("--host")
         .arg(daemon.local_addr().to_string())
@@ -303,6 +305,7 @@ async fn reload_hint_keeps_ssl_and_redacts_other_values() {
     let address = daemon.local_addr();
     let output = Command::new(binary::paseo_rs())
         .env("PASEO_HOME", dir.path())
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .arg("--host")
         .arg(format!("tcp://{address}?ssl=false&token=secret"))

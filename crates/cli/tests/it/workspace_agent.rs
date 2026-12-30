@@ -64,6 +64,7 @@ fn cli_command(home: &Path) -> Command {
         .arg("--home")
         .arg(home)
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_AGENT_ID")
         .env_remove("PASEO_WORKSPACE_ID")
@@ -1169,6 +1170,7 @@ mod upstream_wait_for_finish {
             command
                 .env("HOME", home.path())
                 .env_remove("PASEO_HOME")
+                .env_remove("PASEO_RS_HOME")
                 .env_remove("PASEO_AGENT_ID")
                 .env_remove("PASEO_WORKSPACE_ID")
                 .env("PASEO_HOST", address)

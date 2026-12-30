@@ -53,14 +53,31 @@ impl From<PaseoHome> for PathBuf {
     }
 }
 
-/// Resolve `PASEO_HOME`, defaulting to `~/.paseo`.
+/// The variable that names the Paseo home, as upstream's.
+pub const PASEO_HOME_ENV: &str = "PASEO_HOME";
+/// Names the Paseo home of this port ahead of [`PASEO_HOME_ENV`].
+pub const PASEO_RS_HOME_ENV: &str = "PASEO_RS_HOME";
+
+/// The name and raw value of the variable that names the Paseo home:
+/// `PASEO_RS_HOME` when it is set and not empty, otherwise `PASEO_HOME`.
+pub fn paseo_home_env_with<T: AsRef<OsStr>>(
+    env_var: impl Fn(&str) -> Option<T>,
+) -> Option<(&'static str, T)> {
+    env_var(PASEO_RS_HOME_ENV)
+        .filter(|value| !value.as_ref().is_empty())
+        .map(|value| (PASEO_RS_HOME_ENV, value))
+        .or_else(|| env_var(PASEO_HOME_ENV).map(|value| (PASEO_HOME_ENV, value)))
+}
+
+/// Resolve `PASEO_RS_HOME` or `PASEO_HOME` (see [`paseo_home_env_with`]),
+/// defaulting to `~/.paseo`.
 ///
 /// This mirrors the upstream implementation: only an exact `~` or a leading
 /// `~/` is expanded, then the result is lexically resolved against the current
 /// working directory. Existence of the path is not required and no filesystem
 /// canonicalization is performed.
 pub fn resolve_paseo_home() -> PaseoHome {
-    let value = env::var_os("PASEO_HOME");
+    let value = paseo_home_env_with(|name| env::var_os(name)).map(|(_, value)| value);
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     resolve_paseo_home_with(value.as_deref(), &home, &cwd)
@@ -142,6 +159,34 @@ fn normalize_absolute_lexically(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn paseo_rs_home_comes_before_paseo_home() {
+        let env = |rs: Option<&'static str>, upstream: Option<&'static str>| {
+            move |name: &str| match name {
+                PASEO_RS_HOME_ENV => rs,
+                PASEO_HOME_ENV => upstream,
+                _ => None,
+            }
+        };
+        assert_eq!(
+            paseo_home_env_with(env(Some("/rs"), Some("/up"))),
+            Some((PASEO_RS_HOME_ENV, "/rs"))
+        );
+        assert_eq!(
+            paseo_home_env_with(env(None, Some("/up"))),
+            Some((PASEO_HOME_ENV, "/up"))
+        );
+        assert_eq!(
+            paseo_home_env_with(env(Some(""), Some("/up"))),
+            Some((PASEO_HOME_ENV, "/up"))
+        );
+        assert_eq!(
+            paseo_home_env_with(env(Some("/rs"), None)),
+            Some((PASEO_RS_HOME_ENV, "/rs"))
+        );
+        assert_eq!(paseo_home_env_with(env(None, None)), None);
+    }
 
     #[test]
     fn expands_only_upstream_leading_tilde_forms() {

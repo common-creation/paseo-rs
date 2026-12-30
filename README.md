@@ -133,6 +133,8 @@ target/debug/paseo-desktop
 
 The app starts a daemon for that home, or connects to one that is already running. Port 6768 keeps it apart from an upstream daemon on the default port 6767. The relay is turned off here because a `config.json` without that setting turns it on, as in upstream.
 
+When `PASEO_RS_HOME` is set and not empty, Paseo.rs uses it instead of `PASEO_HOME`, so upstream's Paseo can keep `PASEO_HOME` for its own home.
+
 To work without the app, run the daemon yourself:
 
 ```sh

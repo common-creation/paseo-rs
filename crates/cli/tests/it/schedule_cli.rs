@@ -9,6 +9,7 @@ fn cli(home: &TempDir, args: &[&str]) -> Output {
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_AGENT_ID")
         .env("PASEO_HOME", home.path())
+        .env_remove("PASEO_RS_HOME")
         .arg("--home")
         .arg(home.path())
         .arg("schedule")

@@ -6,7 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use paseo_core::{
-    PidLockInfo, PidLockStatus, is_locked, is_same_pid_lock, resolve_paseo_home_with,
+    PASEO_HOME_ENV, PidLockInfo, PidLockStatus, is_locked, is_same_pid_lock, paseo_home_env_with,
+    resolve_paseo_home_with,
 };
 
 const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -88,7 +89,7 @@ pub fn select_daemon_target(
         }
         let home = match home {
             Some(home) => resolve_home(Some(home)),
-            None => resolve_home(env_var("PASEO_HOME").as_deref()),
+            None => resolve_home(env_home(&env_var).as_deref()),
         };
         return Ok(DaemonTarget::Instance { home });
     }
@@ -104,12 +105,15 @@ pub fn select_daemon_target(
         });
     }
 
-    let env_home = env_var("PASEO_HOME");
+    let (home_var, env_home) = match paseo_home_env_with(&env_var) {
+        Some((name, value)) => (name, Some(value)),
+        None => (PASEO_HOME_ENV, None),
+    };
     let env_host = env_var("PASEO_HOST").filter(|value| !value.is_empty());
     if env_home.as_deref().is_some_and(|value| !value.is_empty()) && env_host.is_some() {
-        return Err(target_ambiguous(
-            "PASEO_HOME and PASEO_HOST are both set. Choose --home or --host explicitly.",
-        ));
+        return Err(target_ambiguous(&format!(
+            "{home_var} and PASEO_HOST are both set. Choose --home or --host explicitly."
+        )));
     }
     if let Some(host) = env_host {
         return Ok(DaemonTarget::Endpoint {
@@ -140,6 +144,11 @@ fn user_home() -> PathBuf {
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// The raw value of `PASEO_RS_HOME`, or of `PASEO_HOME` when it is unset or empty.
+fn env_home(env_var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    paseo_home_env_with(env_var).map(|(_, value)| value)
 }
 
 pub fn resolve_home(raw: Option<&str>) -> PathBuf {
@@ -281,7 +290,7 @@ pub fn resolve_connection_target_with_env(
     match target {
         DaemonTarget::Endpoint { host } => Ok(DaemonConnectionTarget {
             listen: normalize_host_target(host)?,
-            client_home: resolve_home(env_var("PASEO_HOME").as_deref()),
+            client_home: resolve_home(env_home(&env_var).as_deref()),
         }),
         DaemonTarget::Instance { home } => {
             let (info, listen) = running_daemon_listen(home)?;
@@ -700,6 +709,35 @@ pub fn endpoint_matches_published_listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paseo_rs_home_selects_the_instance_ahead_of_paseo_home() {
+        let env = |key: &str| match key {
+            "PASEO_RS_HOME" => Some("/rs-home".to_owned()),
+            "PASEO_HOME" => Some("/upstream-home".to_owned()),
+            _ => None,
+        };
+        for local_only in [false, true] {
+            let DaemonTarget::Instance { home } =
+                select_daemon_target(None, None, local_only, env).unwrap()
+            else {
+                panic!("expected an instance");
+            };
+            assert_eq!(home, Path::new("/rs-home"));
+        }
+        let error = select_daemon_target(None, None, false, |key| match key {
+            "PASEO_RS_HOME" => Some("/rs-home".to_owned()),
+            "PASEO_HOST" => Some("host:42".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("PASEO_RS_HOME and PASEO_HOST are both set"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn selected_endpoints_preserve_connection_options_without_logging_secrets() {

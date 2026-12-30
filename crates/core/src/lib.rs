@@ -71,7 +71,10 @@ pub use database::{
     ReadStatement, SchemaModule, WalCheckpointStatus, database_path, open_daemon_database,
     open_paseo_database,
 };
-pub use home::{PaseoHome, resolve_paseo_home, resolve_paseo_home_with};
+pub use home::{
+    PASEO_HOME_ENV, PASEO_RS_HOME_ENV, PaseoHome, paseo_home_env_with, resolve_paseo_home,
+    resolve_paseo_home_with,
+};
 pub use listeners::{
     ListenTarget, format_host_for_http_url, format_listen_target, get_main_listen_address,
     parse_listen_string, split_listen,

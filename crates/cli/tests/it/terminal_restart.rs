@@ -43,6 +43,7 @@ impl Home {
         command
             .env("HOME", self.user.path())
             .env("PASEO_HOME", self.home.path())
+            .env_remove("PASEO_RS_HOME")
             .env("SHELL", "/bin/sh")
             .arg("daemon")
             .args(args)

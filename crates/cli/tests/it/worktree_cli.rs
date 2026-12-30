@@ -93,6 +93,7 @@ async fn run_cli(home: &Path, args: &[&str]) -> Output {
         .arg(home)
         .args(args)
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_AGENT_ID")
         .stdin(Stdio::null())
