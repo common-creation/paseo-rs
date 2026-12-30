@@ -142,7 +142,11 @@ async fn worktree_scope_archives_both_workspaces_sharing_the_checkout() {
     let home = tempfile::tempdir().unwrap();
     let repo = repository(json!({}));
     let daemon = start(home.path()).await;
-    let mut client = Client::connect(&daemon, None).await;
+    let (mut client, info) = Client::connect_with_capabilities(&daemon, None, None).await;
+    // Upstream's New workspace screen offers neither isolation nor ref actions without these.
+    for feature in ["workspaceMultiplicity", "worktreeRefActions"] {
+        assert_eq!(info["features"][feature], true, "{feature}");
+    }
     let workspace = create(&mut client, repo.path(), "shared").await;
     let path = Path::new(workspace["workspaceDirectory"].as_str().unwrap());
     let other = client
