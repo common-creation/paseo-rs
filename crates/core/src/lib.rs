@@ -10,7 +10,8 @@
 //! The implementation is synchronous. Process identity, liveness, clock, boot
 //! identity, hostname, and retry sleeping are injectable for pid-lock tests so
 //! deterministic tests never signal unrelated real processes.
-// Windows has no safe call for replacing standard error, so `process` allows one there.
+// Windows has no safe calls for replacing standard error and looking at other processes, so
+// `process` allows them there.
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![cfg_attr(windows, deny(unsafe_code))]
 

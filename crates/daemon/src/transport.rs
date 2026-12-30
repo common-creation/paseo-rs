@@ -1017,6 +1017,8 @@ fn handle_pid_lock_heartbeat_error(
     if runtime.ownership_lost.swap(true, Ordering::SeqCst) {
         return;
     }
+    // The owner of the handle has to end too: a process would go on without serving anyone.
+    runtime.fatal.send_replace(Some(error.to_string()));
     let _ = runtime.shutdown_tx.send_replace(true);
     drop(runtime_handle.spawn(teardown_daemon(runtime)));
 }
@@ -1098,6 +1100,9 @@ impl PidLockSystem for LaunchPidSystem {
     }
     fn pid_running(&self, pid: u64) -> bool {
         NativePidLockSystem.pid_running(pid)
+    }
+    fn pid_started_unix_ms(&self, pid: u64) -> Option<i64> {
+        NativePidLockSystem.pid_started_unix_ms(pid)
     }
     fn sleep(&self, duration: Duration) {
         NativePidLockSystem.sleep(duration)

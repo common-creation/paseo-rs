@@ -735,8 +735,8 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 CliError::new("INVALID_PID", "Refusing to stop invalid supervisor PID")
             })?;
         // An older app runs the daemon inside its own process, which a signal would end. Asked, such
-        // a daemon refuses.
-        if keep_terminals || record.desktop_managed == Some(true) {
+        // a daemon refuses. Windows has no signal to send instead.
+        if keep_terminals || record.desktop_managed == Some(true) || cfg!(windows) {
             let listen = paseo_client::connect_address(record)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {

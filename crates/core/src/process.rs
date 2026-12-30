@@ -93,6 +93,93 @@ pub fn terminal_columns() -> Option<u16> {
     }
 }
 
+/// Windows only answers these through calls that Rust counts as unsafe.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) mod windows {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    /// From 1601, where Windows starts to count, to 1970.
+    const UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetProcessId(process: *mut c_void) -> u32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            created: *mut FileTime,
+            exited: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        safe fn GetTickCount64() -> u64;
+    }
+
+    fn open(pid: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: the call takes no pointers.
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the handle was just opened, and nothing else owns it.
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        // Windows ignores the lowest two bits of the pid it is asked for.
+        // SAFETY: the handle is open.
+        if unsafe { GetProcessId(process.as_raw_handle()) } != pid {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(process)
+    }
+
+    /// A process that ended can still be opened while anyone holds a handle to it.
+    pub(crate) fn is_running(pid: u32) -> bool {
+        match open(pid) {
+            // SAFETY: the handle is open.
+            Ok(process) => unsafe {
+                WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT
+            },
+            Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
+        }
+    }
+
+    pub(crate) fn started_unix_ms(pid: u32) -> Option<i64> {
+        let process = open(pid).ok()?;
+        let [mut created, mut exited, mut kernel, mut user] =
+            std::array::from_fn(|_| FileTime::default());
+        // SAFETY: the handle is open, and the pointers are to writable values of that layout.
+        let read = unsafe {
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        let ticks = (u64::from(created.high) << 32) | u64::from(created.low);
+        (read != 0).then(|| (ticks / 10_000) as i64 - UNIX_EPOCH_MS)
+    }
+
+    pub(crate) fn uptime_ms() -> u64 {
+        GetTickCount64()
+    }
+}
+
 /// Permission denied still indicates a live process.
 pub fn process_exists(pid: u32) -> bool {
     use crate::{NativePidLockSystem, PidLockSystem};
@@ -123,4 +210,27 @@ fn daemon_ops_signals() {
         assert!(!process_exists(pid));
         assert!(!signal_process(pid, force).unwrap());
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_tells_running_processes_from_ended_ones() {
+    let own = std::process::id();
+    assert!(process_exists(own));
+    assert!(!process_exists(own + 1));
+    assert!(!process_exists(0));
+    let mut child = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(process_exists(pid));
+    let started = windows::started_unix_ms(pid).unwrap();
+    assert!(started >= windows::started_unix_ms(own).unwrap());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // `child` still holds a handle to it.
+    assert!(!process_exists(pid));
+    assert!(windows::uptime_ms() > 0);
 }
