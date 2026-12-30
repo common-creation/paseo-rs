@@ -161,8 +161,8 @@ impl PaseoHost {
         }
     }
 
-    /// The API of one call: it may do what the session that calls may (upstream
-    /// `attachPluginScopedSocket`). Dropping it ends what the call opened.
+    /// The API of a caller: it may do what the session that calls may (upstream
+    /// `attachPluginScopedSocket`). Dropping it ends what the plugin opened with it.
     pub(super) fn for_caller(&self, session: SessionContext) -> Self {
         let mut host = Self::new(
             Arc::clone(&self.services),
@@ -171,6 +171,28 @@ impl PaseoHost {
         );
         host.session = Some(session);
         host
+    }
+
+    pub(super) fn is_of(&self, session: &SessionContext) -> bool {
+        let own = self.session.as_ref();
+        own.is_some_and(|own| own.same_connection(session))
+    }
+
+    /// Tells the plugin that what it still observes is over.
+    pub(super) fn close(&self, reason: &str) {
+        let active = std::mem::take(
+            &mut *self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (subscription_id, subscription) in active {
+            drop(subscription);
+            (self.deliver)(PaseoDelivery::Closed {
+                subscription_id,
+                error: Some(reason.to_owned()),
+            });
+        }
     }
 
     pub(super) fn release(&self, subscription_id: u64) {

@@ -1216,6 +1216,10 @@ impl SessionContext {
         self.outbound.clone()
     }
 
+    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.subscriptions, &other.subscriptions)
+    }
+
     pub(crate) fn disconnect_watch(&self) -> watch::Receiver<bool> {
         self.disconnect.clone()
     }
