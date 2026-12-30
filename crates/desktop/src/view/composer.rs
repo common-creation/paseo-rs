@@ -2841,7 +2841,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
@@ -2931,7 +2931,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.agent_by_id_mut("agent-review").unwrap().config =
@@ -2973,7 +2973,7 @@ mod tests {
 
         let mut state = State::default();
         state.sidebar_open = false;
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.agent_by_id_mut("agent-review").unwrap().config =
@@ -3023,7 +3023,7 @@ mod tests {
 
         let mut state = State::default();
         state.sidebar_open = false;
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.agent_by_id_mut("agent-review").unwrap().config =
@@ -3068,7 +3068,7 @@ mod tests {
 
         let mut state = State::default();
         state.sidebar_open = false;
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.agent_by_id_mut("agent-review").unwrap().config =
@@ -3134,7 +3134,7 @@ mod tests {
         use crate::state::{MockOutgoingAction, ShellMenu};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.agent_by_id_mut("agent-review").unwrap().config =
@@ -3203,7 +3203,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
@@ -3257,7 +3257,7 @@ mod tests {
         use rune::{Key, KeyEvent};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
@@ -3303,7 +3303,7 @@ mod tests {
 
         let mut state = State::default();
         state.sidebar_open = false;
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
@@ -3364,7 +3364,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");

@@ -1,4 +1,5 @@
 //! Desktop shortcut dispatch, shared by root preview and the application fallback.
+use crate::explorer::ExplorerTab;
 use crate::{
     State,
     composer::{self, ConfigChange},
@@ -135,7 +136,7 @@ pub(crate) fn panes_available(state: &State) -> bool {
 
 pub(crate) struct PaneBinding {
     pub(crate) id: &'static str,
-    binding_id: &'static str,
+    pub(crate) binding_id: &'static str,
     pub(crate) label: &'static str,
     pub(crate) chord: Chord,
     pub(crate) action: PaneAction,
@@ -248,6 +249,7 @@ enum Action {
     Archived,
     NewTab,
     Draft,
+    Changes,
     BrowserTab,
     NewTerminal,
     AdjacentTab(isize),
@@ -315,6 +317,12 @@ pub(crate) const BROWSER_TAB: &str = if MAC {
     "workspace-tab-target-browser-cmd-shift-b-mac"
 } else {
     "workspace-tab-target-browser-ctrl-shift-b-non-mac"
+};
+// Upstream keeps the id of its former Cmd/Ctrl+Shift+C.
+pub(crate) const CHANGES: &str = if MAC {
+    "workspace-tab-target-changes-cmd-shift-c-mac"
+} else {
+    "workspace-tab-target-changes-ctrl-shift-c-non-mac"
 };
 pub(crate) const REOPEN_TAB: &str = if MAC {
     "workspace-tab-reopen-closed-cmd-shift-t-mac"
@@ -687,6 +695,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         "mod+shift+b",
         BrowserTab,
     );
+    add(CHANGES, TABS, "変更", "mod+shift+g", Changes);
     add(
         if MAC {
             "workspace-tab-navigate-relative-cmd-shift-left-mac"
@@ -1100,7 +1109,8 @@ impl Binding {
             ReopenTab => {
                 state.selected_workspace().is_some() && (MAC || !crate::terminal::focused(tx))
             }
-            NewTab | Explorer | BrowserTab | NewTerminal => {
+            Changes if !MAC && crate::terminal::focused(tx) => false,
+            NewTab | Explorer | BrowserTab | NewTerminal | Changes => {
                 state.selected_workspace().is_some()
                     && !matches!(
                         state.active_tab,
@@ -1457,17 +1467,33 @@ fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> b
                 binding.action.run(state);
             }
         }
-        NewTab | Explorer | BrowserTab | NewTerminal | ReopenTab if tx.key_repeat() => {
+        NewTab | Explorer | BrowserTab | NewTerminal | Changes | ReopenTab if tx.key_repeat() => {
             return true;
         }
         Explorer => state.toggle_explorer(),
-        NewTab => state::set_open_menu(
-            state,
-            (state.open_menu != Some(ShellMenu::NewTab)).then_some(ShellMenu::NewTab),
-        ),
-        Draft => state::open_new_agent_tab(state),
-        BrowserTab => state.open_browser_tab(None),
-        NewTerminal => crate::terminal::create(state, None),
+        NewTab => state::open_new_tab(state),
+        // The page of a new tab takes these keys: what they open replaces it.
+        Draft | BrowserTab | NewTerminal | Changes => {
+            let item = match action {
+                Draft => crate::new_tab::Item::Agent,
+                BrowserTab => crate::new_tab::Item::Browser,
+                NewTerminal => crate::new_tab::Item::Terminal,
+                _ => crate::new_tab::Item::Diff,
+            };
+            let page = state.active_new_tab().filter(|_| {
+                state.page == Page::Workspace && crate::new_tab::items(state).contains(&item)
+            });
+            match page {
+                Some(id) => crate::new_tab::launch(state, id, &item),
+                _ if matches!(action, Changes) => {
+                    if state.shows_diffs() {
+                        state.set_explorer_open(true);
+                        state.select_explorer_tab(ExplorerTab::Changes);
+                    }
+                }
+                _ => item.open(state),
+            }
+        }
         AdjacentTab(delta) => {
             state.select_adjacent_workspace_tab(delta);
         }

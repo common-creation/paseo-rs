@@ -71,6 +71,22 @@ pub(crate) fn format_time_ago(iso: &str, now_millis: i64, lang: Lang) -> Option<
     })
 }
 
+/// Upstream `formatCompactTimeAgo`, which is the same in every language.
+pub(crate) fn format_compact_time_ago(iso: &str, now_millis: i64) -> Option<String> {
+    let millis = crate::sidebar_model::iso_millis(iso)?;
+    let minutes = (now_millis - millis).div_euclid(60_000);
+    Some(match minutes {
+        ..1 => "now".to_owned(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        1440..10_080 => format!("{}d", minutes / 1440),
+        _ => {
+            let at = LocalTime::at(millis);
+            format!("{} {}", month_name(&at), at.day)
+        }
+    })
+}
+
 /// Upstream `formatHeartbeatRunTime`: like [`format_reset_time`], and only the time of day for a
 /// run that is due.
 pub(crate) fn format_run_time(millis: i64, now_millis: i64, lang: Lang) -> String {
@@ -207,6 +223,18 @@ mod tests {
             Some("Fri, Jan 22, 12:00")
         );
         assert_eq!(reset(later, Lang::Ja).as_deref(), Some("1月22日(金) 12:00"));
+    }
+
+    #[test]
+    fn compact_ages_have_no_prose() {
+        let at = "2027-01-15T12:00:00Z";
+        let since = crate::sidebar_model::iso_millis(at).unwrap();
+        let age = |minutes: i64| format_compact_time_ago(at, since + minutes * 60_000).unwrap();
+        assert_eq!(age(0), "now");
+        assert_eq!(age(59), "59m");
+        assert_eq!(age(23 * 60), "23h");
+        assert_eq!(age(2 * 1440), "2d");
+        assert!(age(8 * 1440).starts_with("Jan 1"));
     }
 
     #[test]

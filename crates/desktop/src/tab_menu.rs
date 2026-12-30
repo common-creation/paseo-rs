@@ -1497,7 +1497,7 @@ mod tests {
     fn pane_reconciliation_closes_pending_agent_even_after_promotion() {
         for listed in [false, true] {
             let mut s = State::default();
-            assert!(s.split_pane(crate::state::PaneDirection::Right));
+            assert!(s.split_pane_with_draft(crate::state::PaneDirection::Right));
             let key = s.selected_composer_key().unwrap();
             crate::composer::agent_created(&mut s, &key.workspace_id, &key.agent_id, "created");
             assert_eq!(
@@ -1551,7 +1551,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
         let mut s = State::default();
         s.workspaces[0].agents[1].parent_agent_id = Some("agent-claude".into());
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let remaining = s.selected_workspace_tabs().to_vec();
         assert!(s.focus_adjacent_pane(Left));
         let (tx, rx) = std::sync::mpsc::channel();

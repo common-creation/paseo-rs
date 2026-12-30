@@ -54,6 +54,36 @@ pub(crate) fn split_panes_scene(state: &mut State) {
     state.focus_adjacent_pane(PaneDirection::Left);
 }
 
+fn new_tab_scene(state: &mut State) {
+    use crate::state::PaneDirection;
+    default_scene(state);
+    let archived = [
+        ("1", "claude", "Trace the flaky reconnect test"),
+        ("2", "codex", "Tidy up the release notes"),
+        ("3", "opencode", ""),
+        ("4", "claude", "Rename the settings sections"),
+    ];
+    let rows = archived.map(|(id, provider, title)| crate::state::HistoryEntry {
+        archive: Some(crate::state::ArchiveMetadata {
+            at: "2026-01-15T12:00:00Z".into(),
+            name: None,
+            project: String::new(),
+            branch: None,
+        }),
+        has_workspace_placement: true,
+        agent_id: id.into(),
+        workspace_id: Some(state.selected_workspace.clone()),
+        title: title.into(),
+        provider: provider.into(),
+        status_label: String::new(),
+        archived: true,
+        cwd: String::new(),
+        updated: String::new(),
+    });
+    crate::command_center::archived::set_workspace_agents(state, rows.into());
+    state.split_pane(PaneDirection::Right);
+}
+
 pub(crate) fn session_streaming_scene(state: &mut State) {
     default_scene(state);
     let workspace_id = state.selected_workspace.clone();
@@ -2598,6 +2628,7 @@ pub(crate) static SCENES: SceneTable = &[
         crate::external_links::open(state, "vscode://file/Users/me/project/src/main.rs:12");
     }),
     ("split-panes", split_panes_scene),
+    ("new-tab", new_tab_scene),
     ("explorer-files", explorer_files),
     ("explorer-agent", |s| {
         explorer_files(s);

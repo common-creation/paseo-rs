@@ -1925,6 +1925,7 @@ static EN: &[(&str, &str)] = &[
     ("左のペインにフォーカス", "Focus pane left"),
     ("左サイドバーを切り替え", "Toggle left sidebar"),
     ("左右比較差分に切り替え", "Switch to side-by-side diff"),
+    ("差分", "Diff"),
     ("差分が大きすぎて表示できません", "Diff too large to display"),
     ("差分が大きすぎるためファイルを取得できません", "The diff is too large to fetch the files"),
     ("差分のファイルをクリックしたとき", "Clicking a file in a diff"),

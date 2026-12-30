@@ -65,6 +65,7 @@ mod locale_time;
 mod markdown_html;
 mod mcp_apps;
 mod model_browser;
+mod new_tab;
 mod notifications;
 mod open_project;
 mod plugin_bundle_cache;
@@ -245,6 +246,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     let file_saved = state.poll_autosave(seconds, tx);
     let fonts_changed = view::poll_fonts(state, tx);
     let launch_changed = open_project::poll(state, tx);
+    let new_tab_focused = new_tab::poll_focus(state, tx);
     workspace_switcher::poll(state, seconds, tx)
         || expired
         || math_changed
@@ -255,6 +257,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         || file_saved
         || fonts_changed
         || launch_changed
+        || new_tab_focused
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {

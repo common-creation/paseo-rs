@@ -830,8 +830,12 @@ impl State {
                 return false;
             };
             let slot = WorkspaceTabSlot::Other(WorkspaceTab::PullRequest);
-            pane.slots.push(slot);
+            let replaced = pane.sole_new_tab();
+            pane.add(slot);
             pane.repair_selection();
+            if replaced.is_some() && self.active_new_tab() == replaced {
+                self.pane_changed();
+            }
         }
         self.layout.pull_requests.insert(key);
         self.layout.dirty = true;
@@ -2029,10 +2033,10 @@ mod tests {
             s
         };
         let mut s = restart(false);
-        s.split_pane(Right);
+        s.split_pane_with_draft(Right);
         s.focus_adjacent_pane(Left);
         s.move_active_tab_to_adjacent_pane(Right);
-        s.split_pane(Down);
+        s.split_pane_with_draft(Down);
         let panel_pane = s.workspace_tabs[A].focused_pane_id;
         open_plugin_panel_tab(&mut s, "p", "panel");
         let panel = s.active_tab.clone();
@@ -2042,7 +2046,7 @@ mod tests {
             panic!()
         };
         assert!(s.resize_split(id, &[3., 2.]));
-        s.split_pane(Right);
+        s.split_pane_with_draft(Right);
         s.workspace_tabs
             .get_mut(A)
             .unwrap()
@@ -2096,7 +2100,7 @@ mod tests {
         s.replace_live_workspaces(listed.clone());
         for id in [&first, &last] {
             select_workspace(&mut s, id);
-            s.split_pane(Right);
+            s.split_pane_with_draft(Right);
             s.open_browser_tab(Some("https://example.org/".into()));
         }
         select_agent(&mut s, &first, "agent-claude");
@@ -2134,7 +2138,7 @@ mod tests {
         assert!(!s.poll_saved_directory(), "each file is read once");
         assert_eq!(s.selected_agent().unwrap().timeline.len(), 1);
         // The layout of a workspace that the saved list lacks is not lost.
-        s.split_pane(Right);
+        s.split_pane_with_draft(Right);
         s.flush_layout();
         assert_eq!(fs::read(&path).unwrap(), before);
 

@@ -472,6 +472,11 @@ pub enum WorkspaceTab {
     },
     /// The workspace's setup commands and their live output.
     Setup,
+    /// The page that offers what a pane can show (upstream `new_tab`). What opens from it takes
+    /// its place, and so does whatever opens in a pane that has no other tab.
+    NewTab {
+        id: u32,
+    },
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
     /// empty new-agent state.
     NewAgent {
@@ -584,6 +589,7 @@ impl WorkspaceTab {
             Self::PullRequest => "tab-pull-request".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
+            Self::NewTab { id } => format!("tab-new-tab-{id}"),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
             Self::NewWorkspace { id } => format!("tab-new-workspace-{id}"),
             Self::PluginPanel {
@@ -668,6 +674,8 @@ pub enum ShellMenu {
     Scripts,
     /// The tab bar's "+" new-tab menu.
     NewTab,
+    /// The tab bar's "…" menu, which splits the pane.
+    PaneActions,
     /// The "+" menu of the Explorer's tabs.
     ExplorerNewTab,
     /// The header's open-in-editor chevron menu.
@@ -2873,6 +2881,11 @@ pub struct State {
     /// The selected workspace's active tab.
     pub active_tab: ActiveTab,
     pub(crate) next_draft_id: u32,
+    pub(crate) next_new_tab_id: u32,
+    /// The new tab whose page opens a tab now, which takes its place.
+    pub(crate) launching: Option<u32>,
+    /// The new tab whose first row got the focus as it came to the front.
+    pub(crate) focused_new_tab: Option<u32>,
     /// Projects the daemon knows, including those without workspaces.
     pub projects: Vec<ProjectInfo>,
     /// Sidebar groups (project keys, or `pinned`) whose "さらに表示" is expanded.
@@ -3409,6 +3422,9 @@ impl Default for State {
             workspace_tabs: BTreeMap::new(),
             active_tab: ActiveTab::Agent,
             next_draft_id: 1,
+            next_new_tab_id: 1,
+            launching: None,
+            focused_new_tab: None,
             projects: vec![
                 ProjectInfo {
                     id: "proj-saidebar".to_owned(),
@@ -6638,7 +6654,7 @@ impl State {
                 let pane = layout.pane_mut(dest).unwrap();
                 for agent in &workspace.agents {
                     if !agent.background && missing.remove(agent.id.as_str()) {
-                        pane.slots.push(WorkspaceTabSlot::Agent(agent.id.clone()));
+                        pane.add(WorkspaceTabSlot::Agent(agent.id.clone()));
                     }
                 }
                 pane.repair_selection();
@@ -6949,7 +6965,7 @@ impl State {
             return Some(ComposerDraftKey::draft_tab("", *id));
         }
         let workspace = self.selected_workspace()?;
-        if self.compose.pending_selection.is_some() {
+        if self.compose.pending_selection.is_some() || self.active_new_tab().is_some() {
             return None;
         }
         if let ActiveTab::Other(WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id }) =
@@ -9854,6 +9870,7 @@ pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     if state.selected_workspace().is_none() && !form {
         return;
     }
+    let launched = state.launching.take();
     let layout = state
         .workspace_tabs
         .entry(state.selected_workspace.clone())
@@ -9866,8 +9883,20 @@ pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
         .map(|(p, _)| p.id);
     if let Some(id) = owner {
         state.focus_pane(id);
+        if let Some(id) = launched {
+            state.drop_new_tab(id);
+        }
     } else {
-        layout.main_mut().slots.push(slot);
+        let page = launched.map(|id| WorkspaceTabSlot::Other(WorkspaceTab::NewTab { id }));
+        let main = layout.main_mut();
+        match main
+            .slots
+            .iter()
+            .position(|open| Some(open) == page.as_ref())
+        {
+            Some(index) => main.replace(index, slot),
+            None => main.add(slot),
+        }
         state.leave_explorer();
     }
     state.compose.pending_selection = None;
@@ -9937,6 +9966,13 @@ impl State {
             browser.error = Some(error);
         }
     }
+}
+
+/// Opens a new tab in the focused pane of the selected workspace.
+pub(crate) fn open_new_tab(state: &mut State) {
+    let id = state.next_new_tab_id;
+    state.next_new_tab_id += 1;
+    open_workspace_tab(state, WorkspaceTab::NewTab { id });
 }
 
 /// Opens a draft "new agent" tab in the selected workspace and activates it.
@@ -10217,7 +10253,7 @@ fn split_timeline_selection_tracks_visible_tabs_and_focus() {
             .expect("split timeline selection")
     };
     let a = state.selected_agent.clone();
-    assert!(state.split_pane(PaneDirection::Right));
+    assert!(state.split_pane_with_draft(PaneDirection::Right));
     assert_eq!(
         selection(),
         ViewedAgents {

@@ -1290,7 +1290,7 @@ fn a_pane_without_focus_shows_the_pills_of_its_own_agent() {
 
     let (mut rt, rx) = runtime();
     rt.update(|state, _| {
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
     });
