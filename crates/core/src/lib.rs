@@ -10,7 +10,9 @@
 //! The implementation is synchronous. Process identity, liveness, clock, boot
 //! identity, hostname, and retry sleeping are injectable for pid-lock tests so
 //! deterministic tests never signal unrelated real processes.
-#![forbid(unsafe_code)]
+// Windows has no safe call for replacing standard error, so `process` allows one there.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 pub mod agent_hooks;
 pub mod agent_message_queue;
