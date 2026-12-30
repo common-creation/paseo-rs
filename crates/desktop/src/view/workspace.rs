@@ -25,6 +25,7 @@ use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::import_session::{self, ImportSessionSource};
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
+use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, EXPLORER_PANE, Pane, PaneDirection,
     ShellMenu, SplitDirection, SplitNode, State, Workspace, WorkspaceTab, WorkspaceTabSlot,
@@ -408,6 +409,7 @@ impl WorkspaceView<'_> {
                     ),
                 }
             }
+            WorkspaceTab::NewTab { id: tab } => super::new_tab::page(state, *tab, id, t),
             WorkspaceTab::NewWorkspace { .. } if focused => draft_pane(
                 state,
                 id,
@@ -1838,7 +1840,11 @@ impl WorkspaceView<'_> {
             ))
             .child(new_tab_menu(state, t, kit, layer, pane_id, focused))
             .child(spacer());
-        if focused && state.focus_mode() {
+        if !state.focus_mode() {
+            if state.narrow_window.get() != Some(true) {
+                rail.push_child(pane_actions(state, t, kit, layer, pane_id, focused));
+            }
+        } else if focused {
             rail.push_child(exit_focus(t, lang));
         }
         match drag_pane {
@@ -2233,6 +2239,10 @@ fn other_tab(
     let subagent_provider;
     let (title, glyph) = match tab.content() {
         WorkspaceTab::Another { .. } => unreachable!("a tab's content is not another tab"),
+        WorkspaceTab::NewTab { .. } => (
+            tr(lang, "新しいタブ").to_owned(),
+            TabGlyph::Static(&icons::PLUS),
+        ),
         WorkspaceTab::NewAgent { id } | WorkspaceTab::NewWorkspace { id } => {
             // Upstream `buildDraftPanelDescriptor`: while its agent is being created the draft
             // is titled with its prompt and shows as running.
@@ -2536,6 +2546,90 @@ fn new_tab_menu(
         .build(kit, layer)
 }
 
+/// The buttons at the right end of a pane's tab bar: maximize, and the menu that splits the pane
+/// (upstream `WorkspacePaneToolbarActions`).
+fn pane_actions(
+    state: &State,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    id: Option<u64>,
+    focused: bool,
+) -> El {
+    let lang = state.settings.lang();
+    let button = |key: &str, glyph, label| {
+        icon_button(
+            pane_key(id, key),
+            glyph,
+            label,
+            metrics::TAB_HEIGHT,
+            metrics::ICON_SM,
+            t.foreground_extra_muted,
+            t,
+        )
+    };
+    let mut actions = row().gap(1.0).center_y();
+    if let Some(id) = id
+        && state.can_maximize_pane()
+    {
+        let maximize = if state.maximized_pane().is_some() {
+            button(
+                "maximize-pane",
+                icons::named("minimize"),
+                tr(lang, "ペインを元に戻す"),
+            )
+            .fill(t.interaction_highlight)
+        } else {
+            button(
+                "maximize-pane",
+                icons::named("maximize"),
+                tr(lang, "ペインを最大化"),
+            )
+        };
+        actions.push_child(maximize.on_press(move |state: &mut State| {
+            state.focus_pane(id);
+            state.toggle_pane_maximized(id);
+        }));
+    }
+    let open = focused && state.open_menu == Some(ShellMenu::PaneActions);
+    let label = tr(lang, "その他のアクション");
+    let trigger = button("pane-actions-button", &icons::ELLIPSIS, label)
+        .expanded(open)
+        .on_press(move |state: &mut State| {
+            if let Some(id) = id {
+                state.focus_pane(id);
+            }
+            toggle_menu(state, ShellMenu::PaneActions);
+        });
+    let mut menu = Menu::new(pane_key(id, "pane-actions-menu"))
+        .label(label)
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .min_width(220.0);
+    for binding in PANE_BINDINGS.iter() {
+        let glyph = match binding.action {
+            PaneAction::Split(PaneDirection::Right) => "columns-2",
+            PaneAction::Split(_) => "rows-2",
+            _ => continue,
+        };
+        let mut item = MenuItem::new(tr(lang, binding.label))
+            .key(pane_key(id, &format!("pane-actions-{}", binding.id)))
+            .icon(icons::named(glyph))
+            .on_select(move |state: &mut State| {
+                set_open_menu(state, None);
+                binding.action.run(state);
+            });
+        if let Some(keys) = crate::shortcuts::binding(binding.binding_id).keys(&state.prefs) {
+            item = item.shortcut(keys);
+        }
+        menu = menu.item(item);
+    }
+    let menu = menu.on_close(|state: &mut State| set_open_menu(state, None));
+    actions.child(menu.build(kit, layer))
+}
+
 #[test]
 fn unfocused_draft_tab_draws_its_composer_as_a_text_area() {
     use crate::state::ComposerDraftKey;
@@ -2543,7 +2637,7 @@ fn unfocused_draft_tab_draws_its_composer_as_a_text_area() {
 
     let mut state = State::default();
     state.sidebar_open = false;
-    assert!(state.split_pane(Right));
+    assert!(state.split_pane_with_draft(Right));
     let draft_owner = state
         .selected_composer_key()
         .expect("the right pane's new-agent draft");

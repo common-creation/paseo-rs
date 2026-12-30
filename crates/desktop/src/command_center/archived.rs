@@ -73,6 +73,26 @@ impl AgentHead {
     }
 }
 
+/// The open workspace's archived agents, the latest first.
+pub(crate) fn workspace_agents(state: &State) -> impl Iterator<Item = &HistoryEntry> {
+    let workspace = state.selected_workspace();
+    let rows = state.archived_agents.rows(
+        crate::state::displayed_host(state),
+        workspace.map(|ws| ws.id.as_str()),
+    );
+    // An agent leaves the archive when its workspace lists it again.
+    rows.iter().filter(move |row| {
+        !workspace.is_some_and(|ws| ws.agents.iter().any(|agent| agent.id == row.agent_id))
+    })
+}
+
+/// Lists agents without a daemon, for scenes and tests.
+pub(crate) fn set_workspace_agents(state: &mut State, rows: Vec<HistoryEntry>) {
+    let host = crate::state::displayed_host(state).map(str::to_owned);
+    state.archived_agents.target = Some((host, state.selected_workspace.clone()));
+    state.archived_agents.rows = rows;
+}
+
 /// Reads the head when the open workspace changes or one of its agents leaves it.
 pub(crate) fn poll_head(state: &mut State) -> bool {
     let supported =

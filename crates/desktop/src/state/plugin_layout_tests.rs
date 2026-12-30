@@ -288,7 +288,7 @@ fn the_only_tab_of_a_pane_can_move_beside_it() {
             .find(|pane| pane.id == diff.pane_id)
             .unwrap();
         let left = tab(&layout, left.active_tab_id.as_ref().unwrap());
-        assert_eq!(left.panel_id, "paseo/draft");
+        assert_eq!(left.panel_id, "paseo/new_tab");
         // The next tab takes its place.
         let at = json!({ "placement": { "type": "pane", "paneId": diff.pane_id } });
         let file = open(&mut s, ws, "paseo/file", json!({ "path": "a" }), at);

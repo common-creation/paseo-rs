@@ -451,7 +451,7 @@ fn beside_several_chats_the_last_one_used_gets_the_comment() {
         WorkspaceTab::NewAgent { id: 8 },
         WorkspaceTab::PullRequest,
     ] {
-        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        assert!(state.split_pane_with_draft(crate::state::PaneDirection::Right));
         crate::state::open_workspace_tab(&mut state, tab);
         panes.push(state.selected_workspace_layout().unwrap().focused_pane_id);
     }

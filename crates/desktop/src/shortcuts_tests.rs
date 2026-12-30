@@ -149,13 +149,15 @@ fn tab_shortcuts_and_close_consumption() {
     let mut rt = runtime(State::default());
     rt.click(crate::view::COMPOSER_INPUT_KEY);
     press(&mut rt, cmd('t'));
-    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
+    let page = rt.state.active_new_tab();
+    assert!(page.is_some());
     rt.repeat_key(cmd('t'));
     rt.frame(0.);
-    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
-    press(&mut rt, cmd('t'));
-    assert!(rt.state.open_menu.is_none());
+    assert_eq!(rt.state.active_new_tab(), page);
+    // On its page the keys open their tab in its place.
+    let tabs = rt.state.selected_workspace_tabs().len();
     press(&mut rt, cmd('A'));
+    assert_eq!(rt.state.selected_workspace_tabs().len(), tabs);
     let draft = rt.state.active_tab.clone();
     assert!(matches!(draft, ActiveTab::Other(_)));
     press(&mut rt, cmd('}'));
@@ -210,6 +212,8 @@ fn pane_shortcuts_route_split_focus_move_and_close() {
         rt.repeat_key(split.clone());
         rt.frame(0.);
         assert_eq!(focused(&rt.state), dest);
+        assert!(rt.state.active_new_tab().is_some());
+        press(&mut rt, cmd('A'));
 
         // Only focus changes yield to the editor's text selection keys.
         let composer = |state: &State| format!("pane-{}-composer", focused(state));
@@ -223,6 +227,12 @@ fn pane_shortcuts_route_split_focus_move_and_close() {
         assert_eq!(focused(&rt.state), source);
         press(&mut rt, arrow(next.clone(), false));
         assert_eq!(focused(&rt.state), dest);
+        // A tab that moves beside a new tab alone takes its place.
+        rt.update(|s, _| {
+            let draft = s.active_slot().unwrap();
+            crate::state::open_new_tab(s);
+            crate::tab_menu::close(s, draft);
+        });
         press(&mut rt, arrow(previous.clone(), false));
         rt.click(&composer(&rt.state));
         press(&mut rt, arrow(next.clone(), true));
@@ -389,7 +399,7 @@ fn tab_confirmation_blocks_shortcuts_and_workspace_archive() {
 fn pane_shortcuts_keep_split_workspace_form_reachable() {
     let mut rt = runtime(State::default());
     rt.update(|s, tx| {
-        assert!(s.split_pane(crate::state::PaneDirection::Right));
+        assert!(s.split_pane_with_draft(crate::state::PaneDirection::Right));
         crate::sidebar_actions::new_workspace(s);
         let ActiveTab::Other(form) = s.active_tab.clone() else {
             panic!()

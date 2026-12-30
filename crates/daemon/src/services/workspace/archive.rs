@@ -268,6 +268,18 @@ impl ArchiveOperations {
 }
 
 impl super::WorkspaceUpdatePublisher {
+    /// Tells subscribers that a workspace whose creation was rolled back is gone.
+    pub(crate) async fn publish_removal(&self, workspace: WorkspaceRecord) {
+        let service = WorkspaceService {
+            agents: None,
+            inner: self.inner.clone(),
+        };
+        let project_id = workspace.project_id.as_deref();
+        service
+            .publish_removals(&[workspace.workspace_id], project_id, false)
+            .await;
+    }
+
     /// `actor` is the agent whose turn ended the workspace's work.
     pub(crate) async fn auto_archive_workspace(
         &self,

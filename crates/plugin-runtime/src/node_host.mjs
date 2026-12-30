@@ -1200,7 +1200,7 @@ function releasePaseo(scope, subscriptionId) {
   writeEvent(inScope(scope, { type: "paseoRelease", subscription_id: subscriptionId }));
 }
 
-// With a scope, the API of that call alone.
+// With a scope, the API that acts for that caller.
 function createPaseo(scope) {
   return __paseoFactory(
     agentsRef,
@@ -1462,7 +1462,8 @@ function takeCaller() {
   return { paseo: scope === undefined ? paseoApi : createPaseo(scope), account, origin };
 }
 
-// Ends what a call opened and did not close.
+// Ends what a subscription opened and did not close. The `paseo` of an RPC works on after its
+// handler returned, as in Paseo 0.22, until the daemon ends the scope.
 async function disposeCall({ paseo }) {
   if (paseo !== paseoApi) await paseo.dispose();
 }
@@ -2954,13 +2955,7 @@ async function handleInvoke(command) {
   }
   try {
     const input = await registered.contract.input.parseAsync(command.input);
-    let output;
-    try {
-      output = await registered.handler(input, caller);
-    } finally {
-      await disposeCall(caller);
-    }
-    sendResult(command.request_id, output);
+    sendResult(command.request_id, await registered.handler(input, caller));
   } catch (error) {
     if (error instanceof ZodError) {
       sendRpcError(

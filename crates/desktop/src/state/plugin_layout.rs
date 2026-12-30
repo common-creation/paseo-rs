@@ -196,6 +196,7 @@ fn describe(state: &State, workspace: &str, tab: &ExplorerTab) -> (String, Panel
     let file = tab.file_id();
     match tab.content().clone() {
         WorkspaceTab::ArchivedAgent { agent_id } => paseo("agent", json!({ "agentId": agent_id })),
+        WorkspaceTab::NewTab { .. } => paseo("new_tab", json!({})),
         WorkspaceTab::NewAgent { .. } => paseo("draft", json!({})),
         WorkspaceTab::NewWorkspace { .. } => paseo("new_tab", json!({})),
         WorkspaceTab::WorkingDiff => paseo("diff", json!({})),
@@ -470,6 +471,7 @@ impl State {
         };
         match tab.content() {
             WorkspaceTab::Another { .. } => unreachable!("a tab's content is not another tab"),
+            WorkspaceTab::NewTab { .. } => name("新しいタブ"),
             WorkspaceTab::NewAgent { .. } => name("新しいエージェント"),
             WorkspaceTab::NewWorkspace { .. } => name("新しいワークスペース"),
             WorkspaceTab::WorkingDiff => name("変更"),
@@ -942,7 +944,6 @@ impl State {
         let existing = open
             .iter()
             .find(|(_, open)| !another && same_resource(open, &tab));
-        let mut placeholder = None;
         let pane = match existing {
             Some((pane, open)) => {
                 if let (
@@ -976,9 +977,6 @@ impl State {
                     }
                 }
                 let pane = self.layout_pane(workspace, &to)?;
-                if pane != EXPLORER_PANE {
-                    placeholder = self.take_placeholder(workspace, pane);
-                }
                 if let Some(WorkspaceTabSlot::Other(tab)) = tab.slot() {
                     self.reset_diff_view(workspace, &tab);
                 }
@@ -1026,9 +1024,6 @@ impl State {
             self.reveal_layout_tab(workspace, pane, &tab);
         }
         self.settle_layout(workspace);
-        if let Some(draft) = placeholder {
-            self.forget_placeholder(&draft);
-        }
         if pane != EXPLORER_PANE {
             self.remember_parent_tab(workspace, parent);
         }
@@ -1056,7 +1051,7 @@ impl State {
         if let Some(pane) = layout.and_then(|layout| layout.pane_mut(pane))
             && let Some(slot) = tab.slot()
         {
-            pane.slots.push(slot);
+            pane.add(slot);
             pane.repair_selection();
         }
         self.layout.dirty = true;
@@ -1185,11 +1180,11 @@ impl State {
             && let Some(alone) = layout.and_then(|layout| layout.pane_mut(source))
             && alone.slots.len() == 1
         {
-            // The pane that is split stays, and offers a new agent.
-            let id = self.next_draft_id;
-            self.next_draft_id += 1;
-            let draft = WorkspaceTab::NewAgent { id };
-            alone.slots.push(WorkspaceTabSlot::Other(draft));
+            // The pane that is split stays.
+            let id = self.next_new_tab_id;
+            self.next_new_tab_id += 1;
+            let page = WorkspaceTab::NewTab { id };
+            alone.slots.push(WorkspaceTabSlot::Other(page));
         }
         if pane != source {
             self.move_tab(workspace, source, &tab, pane, None);

@@ -686,3 +686,84 @@ async fn auto_archive_preserves_dirty_worktree_after_first_turn() {
     assert!(workspace().archived_at.as_option().is_none());
     assert_eq!(std::fs::read_to_string(file).unwrap(), "keep me");
 }
+
+/// The next change of the agent directory.
+async fn directory_change(client: &mut Client) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), client.event("agent_update"))
+        .await
+        .expect("agent update")
+}
+
+/// A plugin subscribes to an agent's timeline once it hears of the agent, and measures from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_follows_a_new_agent_sees_its_first_prompt() {
+    let Some(home) = home() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut creator = Client::connect(&daemon, None).await;
+    let mut watcher = Client::connect(&daemon, None).await;
+    let list = json!({"type":"fetch_agents_request","scope":"active","subscribe":{}});
+    watcher.request(list, "fetch_agents_response").await;
+    let mut request = create(dir.path(), "first-prompt");
+    request["requestId"] = json!("first-prompt");
+    request["initialPrompt"] = json!("hello");
+    request["env"] = json!({"PASEO_FAKE_CLAUDE_SCRIPT":"initialize-delayed",
+        "PASEO_FAKE_CLAUDE_INITIALIZE_DELAY_MS":"500"});
+    creator.send_session(request).await;
+
+    let announced = directory_change(&mut watcher).await;
+    assert_eq!(announced["kind"], "upsert", "{announced}");
+    assert_eq!(announced["agent"]["status"], "initializing", "{announced}");
+    assert!(announced["agent"]["workspaceId"].is_string(), "{announced}");
+    let id = announced["agent"]["id"].clone();
+    watcher
+        .request(
+            json!({"type":"agent.timeline.set_subscription.request","agentIds":[id]}),
+            "agent.timeline.set_subscription.response",
+        )
+        .await;
+    let first = loop {
+        let event = watcher.event("agent_stream").await["event"].clone();
+        if event["type"] == "timeline" {
+            break event["item"].clone();
+        }
+    };
+    assert_eq!(first["type"], "user_message", "{first}");
+    assert_eq!(first["text"], "hello", "{first}");
+    let created = creator.event(CREATE).await;
+    assert_eq!(created["agent"]["id"], id, "{created}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_whose_provider_does_not_start_is_taken_back() {
+    let Some(home) = home() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let list = json!({"type":"fetch_agents_request","scope":"active","subscribe":{}});
+    client.request(list.clone(), "fetch_agents_response").await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut request = create(dir.path(), "refused");
+    request["agentId"] = json!(id);
+    request["env"] = json!({"PASEO_FAKE_CLAUDE_SCRIPT":"initialize-error"});
+    let failed = client.request(request.clone(), CREATE).await;
+    assert!(failed["error"].is_string(), "{failed}");
+    assert_eq!(failed["creation"]["outcomeUnknown"], false, "{failed}");
+    assert_eq!(directory_change(&mut client).await["kind"], "upsert");
+    let removed = directory_change(&mut client).await;
+    assert_eq!(removed["kind"], "remove", "{removed}");
+    assert_eq!(removed["agentId"], json!(id));
+    let agents = client.request(list, "fetch_agents_response").await;
+    assert_eq!(agents["entries"], json!([]), "{agents}");
+
+    // A retry starts the provider again under the same id.
+    let retried = client.request(request, CREATE).await;
+    assert_eq!(retried["error"], failed["error"], "{retried}");
+    assert_eq!(retried["creation"]["agentId"], json!(id), "{retried}");
+    daemon.shutdown().await.unwrap();
+}

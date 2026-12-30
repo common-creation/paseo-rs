@@ -393,7 +393,7 @@ mod tests {
             .id
             .clone();
         let (first, _) = state.new_tab(None, None)?;
-        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        assert!(state.split_pane_with_draft(crate::state::PaneDirection::Right));
         let (second, _) = state.new_tab(None, None)?;
         let active = state.active_tab.clone();
         fake.take_calls();
@@ -432,7 +432,7 @@ mod tests {
         let (mut state, _) = with_views();
         let (hidden, _) = state.new_tab(None, None)?;
         let (first, _) = state.new_tab(None, None)?;
-        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        assert!(state.split_pane_with_draft(crate::state::PaneDirection::Right));
         let (second, _) = state.new_tab(None, None)?;
         let focus = || WebviewEvent::Ipc(r#"{"paseoFocus":1}"#.into());
         state.apply_browser_event(&hidden, focus());

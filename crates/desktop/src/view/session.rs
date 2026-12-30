@@ -3306,7 +3306,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.live_mode = true;
@@ -3359,7 +3359,7 @@ mod tests {
         use rune::{Key, KeyEvent};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
@@ -3424,7 +3424,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
@@ -3492,7 +3492,7 @@ mod tests {
         use crate::state::PaneDirection::Right;
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         let draft_owner = state.selected_composer_key().unwrap();
         assert!(draft_owner.is_draft());
         state.set_composer_text(&draft_owner, "new agent draft".to_owned());
@@ -3541,7 +3541,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         for (agent_id, reply_id, message_id) in [
@@ -3596,7 +3596,7 @@ mod tests {
         use crate::state::{MockOutgoingAction, sample_permission};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         let mut request = sample_permission(&state);
@@ -3630,7 +3630,7 @@ mod tests {
         use rune::{Key, KeyEvent};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.live_mode = true;
@@ -3712,7 +3712,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         for id in ["agent-review", "agent-claude"] {
@@ -3762,7 +3762,7 @@ mod tests {
         use crate::state::PaneDirection::{Left, Right};
 
         let mut state = State::default();
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.supports_rewind = true;

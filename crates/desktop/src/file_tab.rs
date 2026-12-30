@@ -3075,7 +3075,7 @@ mod tests {
         };
         let mut s = layout();
         s.open_file_tab(PATH);
-        assert!(s.split_pane(super::super::PaneDirection::Right));
+        assert!(s.split_pane_with_draft(super::super::PaneDirection::Right));
         s.open_file_tab("second.txt");
         s.open_file_tab(PATH);
         assert_eq!(s.workspace_tabs[&s.selected_workspace].panes().count(), 2);

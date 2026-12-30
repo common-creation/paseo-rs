@@ -253,6 +253,10 @@ pub trait PidLockSystem {
     fn uptime_ms(&self) -> u64;
     fn current_boot_id(&self) -> Option<String>;
     fn pid_running(&self, pid: u64) -> bool;
+    /// When the process started, where the lock needs that to tell a reused pid.
+    fn pid_started_unix_ms(&self, _pid: u64) -> Option<i64> {
+        None
+    }
     fn sleep(&self, duration: Duration);
     fn desktop_managed(&self) -> bool;
 }
@@ -290,6 +294,12 @@ impl PidLockSystem for NativePidLockSystem {
 
     fn pid_running(&self, pid: u64) -> bool {
         native_pid_running(pid)
+    }
+
+    // Windows soon gives a pid to another process, and has no boot id.
+    #[cfg(windows)]
+    fn pid_started_unix_ms(&self, pid: u64) -> Option<i64> {
+        crate::process::windows::started_unix_ms(u32::try_from(pid).ok()?)
     }
 
     fn sleep(&self, duration: Duration) {
@@ -382,11 +392,17 @@ fn native_uptime_ms() -> u64 {
         .saturating_mul(1_000)
 }
 
+#[cfg(windows)]
+fn native_uptime_ms() -> u64 {
+    crate::process::windows::uptime_ms()
+}
+
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
     target_os = "ios",
-    target_os = "freebsd"
+    target_os = "freebsd",
+    windows
 )))]
 fn native_uptime_ms() -> u64 {
     0
@@ -423,7 +439,12 @@ fn native_pid_running(pid: u64) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn native_pid_running(pid: u64) -> bool {
+    u32::try_from(pid).is_ok_and(crate::process::windows::is_running)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn native_pid_running(_pid: u64) -> bool {
     false
 }
@@ -450,7 +471,17 @@ fn precedes_this_boot(started_at: &str, system: &dyn PidLockSystem) -> bool {
 }
 
 pub fn is_pid_lock_owner_running(lock: &PidLockInfo, system: &dyn PidLockSystem) -> bool {
-    written_during_this_boot(lock, system) && system.pid_running(lock.pid)
+    written_during_this_boot(lock, system)
+        && system.pid_running(lock.pid)
+        && !is_reused_pid(lock, system)
+}
+
+/// Whether the process with the pid of the lock started only after the lock was written.
+fn is_reused_pid(lock: &PidLockInfo, system: &dyn PidLockSystem) -> bool {
+    system
+        .pid_started_unix_ms(lock.pid)
+        .zip(parse_rfc3339_unix_ms(&lock.started_at))
+        .is_some_and(|(started, locked)| started > locked.saturating_add(BOOT_INSTANT_TOLERANCE_MS))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -962,6 +993,7 @@ mod tests {
         uptime_ms: u64,
         boot_id: Option<String>,
         running: Mutex<HashSet<u64>>,
+        pid_started: Option<i64>,
         sleeps: Mutex<Vec<Duration>>,
     }
 
@@ -973,6 +1005,7 @@ mod tests {
                 uptime_ms: 1_000,
                 boot_id: Some("boot-test".to_owned()),
                 running: Mutex::new(HashSet::new()),
+                pid_started: None,
                 sleeps: Mutex::new(Vec::new()),
             }
         }
@@ -1018,6 +1051,10 @@ mod tests {
 
         fn pid_running(&self, pid: u64) -> bool {
             self.running.lock().expect("running mutex").contains(&pid)
+        }
+
+        fn pid_started_unix_ms(&self, _pid: u64) -> Option<i64> {
+            self.pid_started
         }
 
         fn sleep(&self, duration: Duration) {
@@ -1299,5 +1336,42 @@ mod tests {
         );
         lock.started_at = "1970-01-01T00:01:35.000Z".to_owned();
         assert!(is_pid_lock_owner_running(&lock, &no_boot_system));
+    }
+
+    #[test]
+    fn a_process_that_started_after_the_lock_does_not_own_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut system = FakeSystem::new(111);
+        acquire_pid_lock_with(temp.path(), None, Some(222), &system).expect("seed");
+        system.set_running(222, true);
+        system.pid_started = Some(TEST_NOW_MS - 1_000);
+        assert!(matches!(
+            is_locked_with(temp.path(), &system),
+            Ok(PidLockStatus::Locked(_))
+        ));
+        system.pid_started = Some(TEST_NOW_MS + 60_000);
+        assert!(matches!(
+            is_locked_with(temp.path(), &system),
+            Ok(PidLockStatus::Abandoned(_))
+        ));
+        acquire_pid_lock_with(temp.path(), None, Some(111), &system).expect("take over");
+    }
+
+    #[test]
+    fn the_native_system_sees_the_lock_of_a_running_process() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        acquire_pid_lock(temp.path(), None, None).expect("own lock");
+        assert!(matches!(
+            is_locked(temp.path()),
+            Ok(PidLockStatus::Locked(lock)) if lock.pid == u64::from(std::process::id())
+        ));
+        let mut lock = get_pid_lock_info(temp.path()).expect("read").expect("lock");
+        lock.started_at = "2000-01-01T00:00:00.000Z".to_owned();
+        lock.boot_id = None;
+        assert!(
+            !is_pid_lock_owner_running(&lock, &NativePidLockSystem),
+            "written before this boot"
+        );
+        assert!(acquire_pid_lock(temp.path(), None, Some(u64::MAX)).is_err());
     }
 }

@@ -1456,7 +1456,8 @@ pub(crate) struct Terminals {
     resize_at: HashMap<String, f64>,
     focused: Option<String>,
     /// Workspaces with a creation in flight.
-    creating: HashSet<String>,
+    /// The workspaces with a terminal on the way, and the new tab whose place it takes.
+    creating: HashMap<String, Option<u32>>,
     /// What to start in workspaces that the New workspace form made, once they are listed.
     launches: HashMap<String, Launch>,
     /// What to type in such a terminal once it is there.
@@ -1512,7 +1513,7 @@ impl Terminals {
     }
 
     pub(crate) fn creating(&self, workspace_id: &str) -> bool {
-        self.creating.contains(workspace_id)
+        self.creating.contains_key(workspace_id)
     }
 }
 
@@ -1701,7 +1702,7 @@ pub(crate) fn create(state: &mut State, profile: Option<&Profile>) {
         crate::sidebar_archive::toast(state, tr(lang, "ホストが接続されていません"));
         return;
     };
-    if state.terminals.creating.contains(&workspace_id) {
+    if state.terminals.creating(&workspace_id) {
         return;
     }
     let (name, command, args) = match profile {
@@ -1727,7 +1728,8 @@ pub(crate) fn create(state: &mut State, profile: Option<&Profile>) {
             },
         );
     if sent {
-        state.terminals.creating.insert(workspace_id);
+        let page = state.launching;
+        state.terminals.creating.insert(workspace_id, page);
     } else {
         crate::sidebar_archive::toast(state, tr(lang, "ホストが接続されていません"));
     }
@@ -1790,7 +1792,7 @@ pub(crate) fn start_launches(state: &mut State) {
             let inputs = &mut state.terminals.launch_inputs;
             inputs.insert(workspace_id.clone(), input);
         }
-        state.terminals.creating.insert(workspace_id);
+        state.terminals.creating.insert(workspace_id, None);
     }
 }
 
@@ -2426,13 +2428,20 @@ fn reconcile(state: &mut State, workspace_id: &str) {
         .entry(workspace_id.to_owned())
         .or_default();
     let pane = layout.main_mut();
+    let replaced = pane.sole_new_tab();
     for terminal_id in missing {
-        pane.slots
-            .push(WorkspaceTabSlot::Other(WorkspaceTab::Terminal {
-                terminal_id,
-            }));
+        pane.add(WorkspaceTabSlot::Other(WorkspaceTab::Terminal {
+            terminal_id,
+        }));
     }
+    pane.repair_selection();
     state.mark_layout_dirty();
+    if replaced.is_some()
+        && workspace_id == state.selected_workspace
+        && state.active_new_tab() == replaced
+    {
+        state.pane_changed();
+    }
 }
 
 pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut Tx) {
@@ -2451,7 +2460,7 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
             workspace_id,
             result,
         } => {
-            state.terminals.creating.remove(&workspace_id);
+            let page = state.terminals.creating.remove(&workspace_id).flatten();
             let input = state.terminals.launch_inputs.remove(&workspace_id);
             match result {
                 Ok(terminal) => {
@@ -2472,7 +2481,14 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
                     let tab = WorkspaceTab::Terminal {
                         terminal_id: terminal_id.clone(),
                     };
-                    if workspace_id == state.selected_workspace {
+                    let placed = page.is_some_and(|page| {
+                        state.replace_new_tab(&workspace_id, page, tab.clone())
+                    });
+                    if placed {
+                        if state.active_tab == ActiveTab::Other(tab) {
+                            tx.focus_when_shown(view_key(&terminal_id), false);
+                        }
+                    } else if workspace_id == state.selected_workspace {
                         open_workspace_tab(state, tab);
                         tx.focus_when_shown(view_key(&terminal_id), false);
                     } else {
@@ -2585,6 +2601,65 @@ mod tests {
         rt.elements()
             .iter()
             .any(|e| e.focused && e.key.as_deref() == Some("terminal-view-term-1"))
+    }
+
+    #[test]
+    fn a_terminal_takes_the_place_of_its_new_tab() {
+        // The host may list the terminal before it answers the request.
+        for listed_first in [false, true] {
+            let (commands, _rx) = std::sync::mpsc::channel();
+            let mut state = State::default();
+            state.bridge_commands = Some(commands);
+            state.connection = crate::state::ConnectionStatus::Connected {
+                endpoint: "local".into(),
+            };
+            crate::state::open_new_tab(&mut state);
+            let page = state.active_new_tab().unwrap();
+            let count = state.selected_workspace_tabs().len();
+            let profile = crate::new_tab::profiles(&state).remove(0);
+            crate::new_tab::launch(&mut state, page, &profile);
+            assert!(state.terminals.creating(&state.selected_workspace));
+            // The user goes on elsewhere meanwhile, and stays there.
+            assert!(state.split_pane(crate::state::PaneDirection::Right));
+            let active = state.active_tab.clone();
+            let workspace_id = state.selected_workspace.clone();
+            let item: TerminalListItem =
+                serde_json::from_value(json!({"id": "term-1", "name": "Claude"})).unwrap();
+            let created = TerminalEvent::Created {
+                workspace_id: workspace_id.clone(),
+                result: Ok(item.clone()),
+            };
+            let listed = TerminalEvent::Listed {
+                workspace_id,
+                terminals: vec![item],
+            };
+            let events = match listed_first {
+                true => [listed, created],
+                false => [created, listed],
+            };
+            let mut rt = runtime(state);
+            rt.update(|state, tx| {
+                for event in events {
+                    apply(state, event, 0.0, tx);
+                }
+            });
+            let layout = rt.state.selected_workspace_layout().unwrap();
+            let slots = &layout.pane(0).unwrap().slots;
+            assert_eq!(slots.len(), count);
+            assert_eq!(
+                slots.last(),
+                Some(&WorkspaceTabSlot::Other(WorkspaceTab::Terminal {
+                    terminal_id: "term-1".into()
+                }))
+            );
+            assert_eq!(
+                open_tabs(&rt.state, &rt.state.selected_workspace),
+                ["term-1"]
+            );
+            if !listed_first {
+                assert_eq!(rt.state.active_tab, active);
+            }
+        }
     }
 
     #[test]

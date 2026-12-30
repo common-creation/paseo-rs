@@ -187,7 +187,7 @@ fn a_chat_keeps_its_draft_as_its_tab_moves_to_a_pane() {
     rt.ime(rune::Ime::Commit("draft".into()));
     rt.frame(0.0);
     let split = |state: &mut State, _: &mut rune::Tx| {
-        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        assert!(state.split_pane_with_draft(crate::state::PaneDirection::Right));
     };
     rt.update(split);
     settle(&mut rt);
@@ -431,7 +431,7 @@ fn a_split_keeps_the_draft_of_a_workspace_without_agents_and_of_a_chat() {
         state.set_composer_text(&owner, "chat".into());
         state.focus_chat(owner.chat.unwrap());
         assert_eq!(state.selected_composer_key(), Some(owner.clone()));
-        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        assert!(state.split_pane_with_draft(crate::state::PaneDirection::Right));
         assert_eq!(state.composer_text(&owner), "chat");
         assert!(state.focus_adjacent_pane(crate::state::PaneDirection::Left));
         assert_eq!(state.composer.text, "workspace");

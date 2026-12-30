@@ -633,7 +633,7 @@ fn chat_footer_items_follow_the_chat_they_were_drawn_for() {
     // Each pane shows its own chat's.
     rt.update(|state, _| {
         use crate::state::PaneDirection::{Left, Right};
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
     });
@@ -886,7 +886,7 @@ fn a_pane_without_focus_shows_the_pills_of_its_own_agent() {
     }
     let (mut rt, rx) = runtime(plugin);
     rt.update(|state, _| {
-        assert!(state.split_pane(Right));
+        assert!(state.split_pane_with_draft(Right));
         assert!(state.focus_adjacent_pane(Left));
         assert!(state.move_active_tab_to_adjacent_pane(Right));
         state.focus_adjacent_pane(Left);

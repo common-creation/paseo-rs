@@ -190,8 +190,7 @@ impl State {
                 .entry(workspace)
                 .or_default()
                 .main_mut()
-                .slots
-                .push(WorkspaceTabSlot::Other(tab));
+                .add(WorkspaceTabSlot::Other(tab));
             self.layout.dirty = true;
         }
         id

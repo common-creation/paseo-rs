@@ -675,7 +675,7 @@ fn timeline_passive_pane_pages_its_own_history() {
     use crate::state::PaneDirection::{Left, Right};
     use crate::state::TimelineViewport;
     let mut state = live_agent_state();
-    assert!(state.split_pane(Right));
+    assert!(state.split_pane_with_draft(Right));
     assert!(state.focus_adjacent_pane(Left));
     assert!(state.move_active_tab_to_adjacent_pane(Right));
     state.live_mode = true;
@@ -1475,6 +1475,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "default",
             "external-link-prompt",
             "split-panes",
+            "new-tab",
             "explorer-files",
             "explorer-agent",
             "explorer-pull-request",
@@ -1663,6 +1664,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("pane-0-timeline-scroll").is_some());
             assert!(rt.find("plugin-counter-panel").is_some());
             assert!(rt.find("pane-0-composer-box").is_some());
+            continue;
+        }
+        if name == "new-tab" {
+            assert!(rt.find("pane-0-composer-box").is_some());
+            assert!(rt.find("pane-1-workspace-new-tab-agent").is_some());
             continue;
         }
         if name == "explorer-agent" {
@@ -2093,7 +2099,7 @@ fn split_panes_drag_targets_only_the_pressed_rail() {
 fn split_panes_maximize_and_restore_preserve_geometry() {
     use crate::state::{PaneDirection, SplitNode};
     let mut s = State::default();
-    assert!(s.split_pane(PaneDirection::Right));
+    assert!(s.split_pane_with_draft(PaneDirection::Right));
     let SplitNode::Group { id, .. } = s.selected_workspace_layout().unwrap().root else {
         panic!()
     };
@@ -2123,7 +2129,7 @@ fn split_panes_context_confirms_before_archiving_agents() {
     assert_eq!(layout.focused().slots.len(), 1);
     assert!(matches!(
         rt.state.active_tab,
-        ActiveTab::Other(crate::state::WorkspaceTab::NewAgent { .. })
+        ActiveTab::Other(crate::state::WorkspaceTab::NewTab { .. })
     ));
     let mut rt = tab_menu_runtime(rt.state, "pane-0-tab-agent-review");
     assert_eq!(
@@ -2159,9 +2165,9 @@ fn split_panes_context_confirms_before_archiving_agents() {
 fn split_panes_nested_dividers_resize_only_their_neighbours() {
     use crate::state::PaneDirection::{Down, Right};
     let mut state = State::default();
-    assert!(state.split_pane(Right));
-    assert!(state.split_pane(Right));
-    assert!(state.split_pane(Down));
+    assert!(state.split_pane_with_draft(Right));
+    assert!(state.split_pane_with_draft(Right));
+    assert!(state.split_pane_with_draft(Down));
     let mut rt = runtime(state);
     rt.frame(0.);
     let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0;
@@ -2632,7 +2638,7 @@ fn split_pane_tab_rail_scrolls_only_target_pane_on_vertical_wheel() {
         state.workspaces[0].agents.push(agent);
     }
     state.reconcile_workspace_tabs();
-    assert!(state.split_pane(PaneDirection::Right));
+    assert!(state.split_pane_with_draft(PaneDirection::Right));
     {
         let layout = state
             .workspace_tabs
@@ -2844,7 +2850,7 @@ fn browser_viewports_in_split_panes_hide_while_menu_is_open() {
     let mut state = State::default();
     state.open_browser_tab(None);
     state.browser_webview_available = true;
-    assert!(state.split_pane(crate::state::PaneDirection::Right));
+    assert!(state.split_pane_with_draft(crate::state::PaneDirection::Right));
     state.open_browser_tab(None);
     let mut rt = runtime(state);
     rt.frame(0.);

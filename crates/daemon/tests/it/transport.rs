@@ -1154,6 +1154,8 @@ async fn pid_lock_ownership_loss_closes_clients_with_1001_and_skips_lock_release
     let (code, reason) = receive_close(&mut client).await;
     assert_eq!(code, 1001);
     assert_eq!(reason, "Server shutting down");
+    let fatal = bounded(handle.wait_fatal()).await;
+    assert!(fatal.contains(&foreign_pid.to_string()), "{fatal}");
     bounded(handle.wait_for_teardown()).await;
 
     fs::write(&pid_path, original_lock.as_bytes())

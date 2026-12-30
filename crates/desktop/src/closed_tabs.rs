@@ -186,6 +186,7 @@ fn recoverable(tab: &ClosedTab) -> bool {
             Slot::PendingAgent(_)
                 | Slot::Other(
                     WorkspaceTab::Terminal { .. }
+                        | WorkspaceTab::NewTab { .. }
                         | WorkspaceTab::NewAgent { .. }
                         | WorkspaceTab::NewWorkspace { .. }
                         | WorkspaceTab::Browser { .. }
@@ -398,8 +399,12 @@ fn restore(state: &mut State, workspace: &str, entry: Entry, next: bool) {
         layout.focus(entry.pane);
     }
     let original = layout.focused_pane_id == entry.pane;
-    let slots = &mut layout.focused_mut().slots;
-    if !slots.contains(&slot) {
+    let pane = layout.focused_mut();
+    let alone = pane.sole_new_tab().is_some();
+    let slots = &mut pane.slots;
+    if alone {
+        pane.replace(0, slot.clone());
+    } else if !slots.contains(&slot) {
         let after = slots
             .iter()
             .position(|open| Some(open) == entry.after.as_ref().and_then(ClosedTab::main));
@@ -762,7 +767,7 @@ mod tests {
         assert_eq!(state.active_slot(), Some(file("b.rs")));
 
         // One of a pane that is gone goes to the focused one.
-        assert!(state.split_pane(PaneDirection::Right));
+        assert!(state.split_pane_with_draft(PaneDirection::Right));
         let draft = state.active_slot().unwrap();
         state.open_file_tab("c.rs");
         close(&mut state, &draft);

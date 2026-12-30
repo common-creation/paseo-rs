@@ -396,7 +396,7 @@ import { z } from "zod";
 const attempt = defineRpc({ name: "attempt", input: z.string(), output: z.string() });
 const watch = defineSubscription({ name: "watch", input: z.string(), event: z.string() });
 export default function contribute(server) {
-    let own, kept;
+    let own, kept, ended;
     const attemptAll = async (paseo) => {
         const said = async (work) => {
             try { return await work(); } catch (error) { return error.message; }
@@ -408,7 +408,13 @@ export default function contribute(server) {
         });
     };
     server.handle(attempt, async (which, { paseo }) => {
-        if (which === "keep") kept = paseo;
+        if (which === "ended") return JSON.stringify({ ended });
+        if (which === "keep") {
+            kept = paseo;
+            const observation = paseo.observeEvents(["project.update"]);
+            observation.subscribe({ error: (error) => { ended = error.message; } });
+            await observation.ready;
+        }
         return attemptAll({ own, kept }[which] ?? paseo);
     });
     server.handle(watch, async (_, { paseo, push }) => {
@@ -475,12 +481,28 @@ async fn help_a_caller(source: &str) {
     let pushed: Value = serde_json::from_str(pushed["event"].as_str().unwrap()).unwrap();
     assert_eq!(pushed, limited);
 
-    // The API of a call ends with it.
+    // As in Paseo 0.22, the API of a call works on after the call. It still acts for the caller.
+    attempt(&mut guest, "keep").await;
+    assert_eq!(attempt(&mut f.client, "kept").await, limited);
     attempt(&mut f.client, "keep").await;
+    assert_eq!(attempt(&mut guest, "kept").await, all);
+    // It ends with the connection of the caller.
+    let nothing = attempt(&mut guest, "ended").await;
+    assert_eq!(nothing, json!({}));
+    let (mut leaving, _) = f.connect("leaving").await;
+    attempt(&mut leaving, "keep").await;
+    assert_eq!(attempt(&mut f.client, "kept").await, limited);
+    drop(leaving);
+    let ended =
+        async { while attempt(&mut guest, "kept").await["projects"] != "Paseo API is disposed" {} };
+    let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    ended.expect("the API of a caller who left ends");
     let kept = attempt(&mut guest, "kept").await;
-    for what in ["projects", "title", "agent"] {
+    for what in ["title", "agent"] {
         assert_eq!(kept[what], "Paseo API is disposed", "{kept}");
     }
+    let observed = attempt(&mut guest, "ended").await;
+    assert_eq!(observed["ended"], "Paseo API is disposed", "{observed}");
     f.shutdown().await;
 }
 

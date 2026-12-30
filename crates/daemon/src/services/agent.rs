@@ -2179,7 +2179,13 @@ impl AgentService {
             .create_agent_in_workspace(request, resolved, prepared)
             .await;
         if created.is_err() {
+            let workspace = provisioned.workspace.clone();
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
+            // Its agent may have been announced in it.
+            self.inner
+                .workspace_updates
+                .publish_removal(workspace)
+                .await;
         } else {
             self.schedule_agent_worktree_naming(
                 connection.as_ref(),
@@ -2252,9 +2258,6 @@ impl AgentService {
                 AutoArchiveTarget::Agent
             }
         });
-        let created_workspace = resolved
-            .created_workspace
-            .then(|| resolved.workspace_id.clone());
         let created = self
             .create_agent_in_lifecycle(
                 request,
@@ -2269,13 +2272,7 @@ impl AgentService {
         release_agent_lifecycle_lock(inner.clone(), &agent_id, &lifecycle).await;
         let (record, snapshot, monitor) = created?;
         lifecycle::emit_agent(&inner.paseo_home, "agent.create.after", &record);
-        // Subscribers place the agent by its workspace, so a workspace this create registered
-        // reaches them before any agent upsert, and the created agent before the state its
-        // session monitor publishes once released (upstream publishes the workspace during
-        // registration, before the agent exists: workspace-provisioning-service.ts:356-359).
-        if let Some(workspace_id) = created_workspace {
-            inner.workspace_updates.publish_upsert(&workspace_id).await;
-        } else if let Some(id) = &record.workspace_id
+        if let Some(id) = &record.workspace_id
             && record.background != Some(true)
             && bucket(&record) != paseo_protocol::WorkspaceStatus::Done
         {
@@ -2292,6 +2289,45 @@ impl AgentService {
         broadcast_agent_upsert(inner, record, None).await;
         monitor.release();
         Ok(snapshot)
+    }
+
+    /// Stores and publishes an agent before its provider starts. As upstream, subscribers hear of
+    /// the agent before its first prompt: only those that then subscribe to its timeline in time
+    /// (plugins, among others) see the live `user_message` that opens the turn.
+    async fn announce_agent(
+        &self,
+        record: &mut StoredAgentRecord,
+        created_workspace: bool,
+    ) -> Result<(), String> {
+        let inner = &self.inner;
+        record.last_status = paseo_core::agent_storage::AgentStatus::Initializing;
+        persist_agent_record(inner.clone(), record.clone()).await?;
+        // Subscribers place the agent by its workspace, so a workspace this create registered
+        // reaches them before any agent upsert (upstream publishes it during registration:
+        // workspace-provisioning-service.ts:356-359).
+        if created_workspace && let Some(workspace_id) = &record.workspace_id {
+            inner.workspace_updates.publish_upsert(workspace_id).await;
+        }
+        broadcast_agent_upsert(inner.clone(), record.clone(), None).await;
+        Ok(())
+    }
+
+    /// Takes back an announced agent whose provider did not start. A retry may use its id again.
+    async fn withdraw_agent(&self, agent_id: &str) {
+        let inner = &self.inner;
+        let storage = inner.storage.clone();
+        let id = agent_id.to_owned();
+        let removed = tokio::task::spawn_blocking(move || {
+            let removed = storage.remove(&id);
+            storage.abandon_delete(&id);
+            removed
+        })
+        .await;
+        if !matches!(removed, Ok(Ok(()))) {
+            eprintln!("agent record removal failed: agent_id={agent_id} error={removed:?}");
+        }
+        note_agent_change(inner);
+        broadcast_directory_update(inner, agent_id, None, None, None).await;
     }
 
     /// Creates the agent while its lifecycle lock is held: the stored record and the live
@@ -2489,19 +2525,32 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
 
-        let mut session = ProviderSession::wrap_claude(
-            record.provider.clone(),
-            Box::pin(paseo_mcp::start(
-                &inner,
-                spec,
-                &record,
-                "create",
-                version.as_deref(),
-            ))
-            .await
-            .map_err(|error| format!("Failed to start Claude session: {error}"))?,
-        );
-        config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
+        self.announce_agent(&mut record, resolved.created_workspace)
+            .await?;
+        let started = async {
+            let mut session = ProviderSession::wrap_claude(
+                record.provider.clone(),
+                Box::pin(paseo_mcp::start(
+                    &inner,
+                    spec,
+                    &record,
+                    "create",
+                    version.as_deref(),
+                ))
+                .await
+                .map_err(|error| format!("Failed to start Claude session: {error}"))?,
+            );
+            config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
+            Ok(session)
+        }
+        .await;
+        let mut session = match started {
+            Ok(session) => session,
+            Err(error) => {
+                self.withdraw_agent(&agent_id).await;
+                return Err(error);
+            }
+        };
         // The session handshake has completed. Without a first prompt there
         // is no turn event to settle it for mark-unread (agent-manager.ts:6514).
         record.last_status = if initial_prompt.is_empty() {
@@ -2688,8 +2737,16 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(agent_config.mode_id.clone());
 
+        self.announce_agent(&mut record, resolved.created_workspace)
+            .await?;
         let mut session =
-            start_non_claude_for_record(&inner, &record, None, None, "create").await?;
+            match start_non_claude_for_record(&inner, &record, None, None, "create").await {
+                Ok(session) => session,
+                Err(error) => {
+                    self.withdraw_agent(&agent_id).await;
+                    return Err(error);
+                }
+            };
         let capabilities = session.capabilities();
         if let Some(session_id) = session.session_id() {
             let handle = session_handle(&resolved_provider.id, &session, session_id);

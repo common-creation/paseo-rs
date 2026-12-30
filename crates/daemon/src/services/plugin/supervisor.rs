@@ -299,7 +299,7 @@ pub(crate) enum InstallationCall {
     Update,
 }
 
-/// What a plugin hears that uses the API of a call after the call.
+/// What a plugin hears that uses the API of a caller who is gone.
 const API_DISPOSED: &str = "Paseo API is disposed";
 
 const AUTHENTICATION_FAILED: &str = "Authentication request failed";
@@ -316,6 +316,17 @@ struct Pending {
     deadline: Instant,
     reports: Option<mpsc::UnboundedSender<Value>>,
     reply: oneshot::Sender<Reply>,
+    /// The [`Scope`] of the call.
+    scope: Option<u64>,
+}
+
+/// What the plugin does for a caller.
+struct Scope {
+    api: Arc<super::paseo::PaseoHost>,
+    /// The RPCs of a connection share one, which lasts as long as the connection: plugins for
+    /// Paseo 0.22 work on with `context.paseo` after the handler returned. `None` is that of a
+    /// subscription, which ends with it.
+    connected: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -1480,8 +1491,8 @@ impl Supervisor {
             ))
         };
         let mut subscriptions = BTreeMap::<u64, Events>::new();
-        // What the plugin does for the calls that are not over.
-        let mut scopes = BTreeMap::<u64, Arc<super::paseo::PaseoHost>>::new();
+        let mut scopes = BTreeMap::<u64, Scope>::new();
+        let mut disconnects = tokio::task::JoinSet::new();
         let mut links = BTreeMap::<String, ProviderLink>::new();
         let mut next_acceptance = 0_u64;
         let mut auth_calls = BTreeMap::<u64, oneshot::Sender<Option<Value>>>::new();
@@ -1490,7 +1501,15 @@ impl Supervisor {
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
         loop {
-            scopes.retain(|id, _| pending.contains_key(id) || subscriptions.contains_key(id));
+            scopes.retain(|id, scope| {
+                let used = scope.connected == Some(true)
+                    || subscriptions.contains_key(id)
+                    || pending.values().any(|call| call.scope == Some(*id));
+                if !used && scope.connected.is_some() {
+                    scope.api.close(API_DISPOSED);
+                }
+                used
+            });
             let first = pending
                 .iter()
                 .min_by_key(|(_, p)| p.deadline)
@@ -1557,6 +1576,11 @@ impl Supervisor {
                         }
                     }
                 }
+                Some(closed) = disconnects.join_next(), if !disconnects.is_empty() => {
+                    if let Ok(id) = closed && let Some(scope) = scopes.get_mut(&id) {
+                        scope.connected = Some(false);
+                    }
+                }
                 Some(source_id) = auth_changes.recv(), if initialized && stopping.is_none() => {
                     let _ = commands.send(PluginHostCommand::AuthChanged { source_id });
                 }
@@ -1575,7 +1599,7 @@ impl Supervisor {
                     };
                     let (api, event) = match event {
                         Some(PluginHostEvent::Scoped { call, event }) => {
-                            (scopes.get(&call).cloned(), Some(*event))
+                            (scopes.get(&call).map(|scope| Arc::clone(&scope.api)), Some(*event))
                         }
                         event => (Some(Arc::clone(&paseo_host)), event),
                     };
@@ -1922,9 +1946,28 @@ impl Supervisor {
                         }
                         _ => None,
                     };
+                    let scope = session.filter(|_| caller.is_some()).map(|session| {
+                        let shared = events.is_none();
+                        let known = scopes.iter().find(|(_, scope)| {
+                            shared && scope.connected == Some(true) && scope.api.is_of(&session)
+                        });
+                        if let Some((id, _)) = known {
+                            return *id;
+                        }
+                        if shared {
+                            let mut disconnect = session.disconnect_watch();
+                            disconnects.spawn(async move {
+                                let _ = disconnect.wait_for(|closed| *closed).await;
+                                request_id
+                            });
+                        }
+                        let api = Arc::new(paseo_host.for_caller(*session));
+                        scopes.insert(request_id, Scope { api, connected: shared.then_some(true) });
+                        request_id
+                    });
                     pending.insert(request_id, Pending {
                         cancellation,
-                        method, deadline, reports, reply,
+                        method, deadline, reports, reply, scope,
                     });
                     if let Some(events) = events {
                         // Install the route before sending. The session drains
@@ -1933,9 +1976,8 @@ impl Supervisor {
                     }
                     if let Some(caller) = caller {
                         let mut caller = serde_json::to_value(caller).unwrap_or_default();
-                        if let Some(session) = session {
-                            scopes.insert(request_id, Arc::new(paseo_host.for_caller(*session)));
-                            caller["scope"] = json!(request_id);
+                        if let Some(scope) = scope {
+                            caller["scope"] = json!(scope);
                         }
                         let _ = commands.send(PluginHostCommand::Caller { caller });
                     }

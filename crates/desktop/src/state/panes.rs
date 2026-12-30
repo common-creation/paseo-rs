@@ -113,7 +113,36 @@ impl Pane {
         self.selected = slot;
     }
 
-    pub(super) fn repair_selection(&mut self) {
+    /// The new tab that is alone in the pane. The next tab takes its place (upstream
+    /// `isSoleNewTabPane`).
+    pub(crate) fn sole_new_tab(&self) -> Option<u32> {
+        match self.slots.as_slice() {
+            [Slot::Other(WorkspaceTab::NewTab { id })] => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Puts a tab at the end.
+    pub(crate) fn add(&mut self, slot: Slot) {
+        let another = matches!(slot, Slot::Other(WorkspaceTab::NewTab { .. }));
+        if self.sole_new_tab().is_some() && !another {
+            self.replace(0, slot);
+        } else {
+            self.slots.push(slot);
+        }
+    }
+
+    /// Puts a tab in the place of another one.
+    pub(crate) fn replace(&mut self, index: usize, slot: Slot) {
+        let old = std::mem::replace(&mut self.slots[index], slot.clone());
+        for shown in self.selected.iter_mut().chain(&mut self.history) {
+            if *shown == old {
+                shown.clone_from(&slot);
+            }
+        }
+    }
+
+    pub(crate) fn repair_selection(&mut self) {
         self.history.retain(|s| self.slots.contains(s));
         if self
             .selected
@@ -690,9 +719,19 @@ impl State {
         // The new id may have belonged to a closed pane; do not inherit its density (#549).
         self.forget_pane_toolbar_density(&workspace, max + 1);
         self.focus_new_pane(max + 1);
-        open_new_agent_tab(self);
+        open_new_tab(self);
         self.notify_selected_agent();
         true
+    }
+
+    /// Splits the focused pane and opens a draft in the new one.
+    #[cfg(test)]
+    pub(crate) fn split_pane_with_draft(&mut self, direction: PaneDirection) -> bool {
+        let split = self.split_pane(direction);
+        if split {
+            open_new_agent_tab(self);
+        }
+        split
     }
 
     /// Leaves the focused pane for one that has no tab yet.
@@ -841,6 +880,68 @@ impl State {
         }
     }
 
+    /// The new tab that has the keys.
+    pub(crate) fn active_new_tab(&self) -> Option<u32> {
+        match self.active_tab {
+            ActiveTab::Other(WorkspaceTab::NewTab { id }) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Opens something from the page of a new tab, which gives way to it.
+    pub(crate) fn launch_from(&mut self, new_tab: u32, launch: impl FnOnce(&mut Self)) {
+        self.launching = Some(new_tab);
+        launch(self);
+        self.launching = None;
+    }
+
+    /// Puts a tab that was opened from a new tab's page in its place, wherever that is now and
+    /// without taking the keys. Whether the new tab was still there.
+    pub(crate) fn replace_new_tab(&mut self, workspace: &str, id: u32, tab: WorkspaceTab) -> bool {
+        let page = Slot::Other(WorkspaceTab::NewTab { id });
+        let Some(layout) = self.workspace_tabs.get_mut(workspace) else {
+            return false;
+        };
+        if !layout.panes().any(|(pane, _)| pane.slots.contains(&page)) {
+            return false;
+        }
+        let slot = Slot::Other(tab.clone());
+        let active = self.active_tab == ActiveTab::Other(tab.clone());
+        // It may have been listed, and so opened elsewhere, before.
+        let emptied = layout.update_panes(|pane| {
+            pane.slots.retain(|open| *open != slot);
+            if let Some(index) = pane.slots.iter().position(|open| *open == page) {
+                pane.replace(index, slot.clone());
+            }
+        });
+        for pane in emptied {
+            self.forget_pane_toolbar_density(workspace, pane);
+        }
+        self.layout.dirty = true;
+        if workspace == self.selected_workspace {
+            if self.active_new_tab() == Some(id) {
+                self.active_tab = ActiveTab::Other(tab);
+                self.sync_composer_owner();
+            } else if active {
+                self.pane_changed();
+            }
+        }
+        true
+    }
+
+    /// Closes a new tab after something that is open elsewhere was chosen from its page.
+    pub(super) fn drop_new_tab(&mut self, id: u32) {
+        let page = Slot::Other(WorkspaceTab::NewTab { id });
+        let workspace = self.selected_workspace.clone();
+        let Some(layout) = self.workspace_tabs.get_mut(&workspace) else {
+            return;
+        };
+        let emptied = layout.update_panes(|pane| pane.slots.retain(|slot| *slot != page));
+        for pane in emptied {
+            self.forget_pane_toolbar_density(&workspace, pane);
+        }
+    }
+
     pub fn focus_pane(&mut self, id: u64) -> bool {
         if self.chats.contains(id) {
             return self.focus_chat(id);
@@ -875,16 +976,6 @@ impl State {
             .is_some_and(|id| self.focus_pane(id))
     }
 
-    // A Rust new-agent tab can own real work. Only a pristine one stands in
-    // for upstream's disposable new_tab.
-    pub(super) fn placeholder(&self, workspace: &str, pane: &Pane) -> Option<ComposerDraftKey> {
-        let [Slot::Other(WorkspaceTab::NewAgent { id })] = pane.slots.as_slice() else {
-            return None;
-        };
-        let key = ComposerDraftKey::draft_tab(workspace, *id);
-        (self.pristine_draft(&key) && !self.compose.creating.contains_key(&key)).then_some(key)
-    }
-
     fn pristine_draft(&self, key: &ComposerDraftKey) -> bool {
         self.composer_is_empty(key)
             && self.compose.drafts.get(key).is_none_or(|d| {
@@ -915,35 +1006,8 @@ impl State {
             return false;
         };
         let (workspace, source) = (self.selected_workspace.clone(), layout.focused_pane_id);
-        if self.placeholder(&workspace, layout.focused()).is_some() {
-            return self.close_pane();
-        }
         self.move_slot(&workspace, source, index, target, None);
         true
-    }
-
-    /// Clears a pane whose only tab stands in for the one that comes now. The draft that it was
-    /// is let go once the pane shows the other one.
-    pub(super) fn take_placeholder(
-        &mut self,
-        workspace: &str,
-        pane: u64,
-    ) -> Option<ComposerDraftKey> {
-        let layout = self.workspace_tabs.get_mut(workspace)?;
-        let key = layout.pane(pane).cloned();
-        let key = self.placeholder(workspace, &key?)?;
-        let layout = self.workspace_tabs.get_mut(workspace)?;
-        let pane = layout.pane_mut(pane)?;
-        pane.slots.clear();
-        pane.history.clear();
-        pane.selected = None;
-        Some(key)
-    }
-
-    pub(super) fn forget_placeholder(&mut self, key: &ComposerDraftKey) {
-        self.compose.forget_draft(key);
-        self.parked_composers.remove(key);
-        self.compose.fullscreen_owners.remove(key);
     }
 
     /// Moves a tab to another pane and focuses it there, `before` one of its tabs or at the end.
@@ -955,10 +1019,16 @@ impl State {
         target: u64,
         before: Option<&Slot>,
     ) {
-        let layout = self.workspace_tabs.get(workspace).expect("source layout");
-        let pane = layout.pane(target);
-        let placeholder = pane.and_then(|pane| self.placeholder(workspace, pane));
-        let layout = self.workspace_tabs.get_mut(workspace).unwrap();
+        let layout = self.workspace_tabs.get_mut(workspace).expect("layout");
+        let pane = layout.pane_mut(source).expect("source pane");
+        if pane.sole_new_tab().is_some() && layout.remove_pane(source).is_some() {
+            // It has nothing to take there.
+            self.forget_pane_toolbar_density(workspace, source);
+            if workspace == self.selected_workspace {
+                self.pane_changed();
+            }
+            return;
+        }
         let pane = layout.pane_mut(source).expect("source pane");
         let slot = pane.detach(index);
         let emptied = pane.slots.is_empty();
@@ -967,11 +1037,8 @@ impl State {
         }
         layout.focus(target);
         let pane = layout.focused_mut();
-        if let Some(key) = placeholder {
+        if pane.sole_new_tab().is_some() {
             pane.slots.clear();
-            self.compose.forget_draft(&key);
-            self.parked_composers.remove(&key);
-            self.compose.fullscreen_owners.remove(&key);
         }
         let place = pane.slots.iter().position(|open| Some(open) == before);
         pane.slots
@@ -1017,8 +1084,8 @@ impl State {
         if matches!(layout.root, SplitNode::Pane(_)) {
             return false;
         }
-        let placeholder = self.placeholder(&self.selected_workspace, layout.focused());
-        if placeholder.is_none() && !layout.focused().slots.is_empty() {
+        let focused = layout.focused();
+        if focused.sole_new_tab().is_none() && !focused.slots.is_empty() {
             return crate::tab_menu::request_pane_close(self);
         }
         let workspace = self.selected_workspace.clone();
@@ -1029,15 +1096,7 @@ impl State {
         if let Some(pane) = removed {
             self.forget_pane_toolbar_density(&workspace, pane.id);
         }
-        if let Some(key) = &placeholder {
-            self.compose.forget_draft(key);
-        }
         self.pane_changed();
-        // Switching away from the closed pane parks its editor; release it after the sync.
-        if let Some(key) = placeholder {
-            self.parked_composers.remove(&key);
-            self.compose.fullscreen_owners.remove(&key);
-        }
         true
     }
 
@@ -1105,7 +1164,7 @@ mod tests {
         s.reconcile_workspace_tabs();
         s.selected_workspace = WS.into();
         assert!(s.layout.maximized_pane.is_none());
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         assert_eq!(focused(&s), id);
         assert!(s.maximized_pane().is_none());
     }
@@ -1198,7 +1257,7 @@ mod tests {
 
         s.toggle_pane_maximized(id);
         assert!(s.maximized_pane().is_some());
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         assert_ne!(focused(&s), id);
         assert!(s.layout.maximized_pane.is_none());
     }
@@ -1207,9 +1266,9 @@ mod tests {
     fn split_panes_maximize_clears_on_collapse_or_target_removal() {
         for remove_target in [false, true] {
             let mut s = State::default();
-            assert!(s.split_pane(Right));
+            assert!(s.split_pane_with_draft(Right));
             if remove_target {
-                assert!(s.split_pane(Down));
+                assert!(s.split_pane_with_draft(Down));
             }
             let id = focused(&s);
             s.toggle_pane_maximized(id);
@@ -1228,18 +1287,18 @@ mod tests {
     #[test]
     fn split_extends_wraps_and_limits_depth() {
         let mut s = State::default();
-        assert!(!s.split_pane(Left));
+        assert!(!s.split_pane_with_draft(Left));
         assert!(!s.close_pane());
-        assert!(s.split_pane(Right));
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
+        assert!(s.split_pane_with_draft(Right));
         assert_eq!(group(&s).1, &[0.5, 0.25, 0.25]);
         for d in [Down, Right, Down] {
-            assert!(s.split_pane(d));
+            assert!(s.split_pane_with_draft(d));
         }
         let before = s.workspace_tabs.clone();
-        assert!(!s.split_pane(Right));
+        assert!(!s.split_pane_with_draft(Right));
         assert_eq!(s.workspace_tabs, before);
-        assert!(s.split_pane(Down));
+        assert!(s.split_pane_with_draft(Down));
         assert_eq!(s.workspace_tabs[WS].panes().count(), 7);
     }
 
@@ -1248,7 +1307,7 @@ mod tests {
         let mut s = State::default();
         let left = focused(&s);
         s.selected_composer_mut().replace_text("left");
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let right = focused(&s);
         assert!(matches!(
             s.active_tab,
@@ -1280,7 +1339,7 @@ mod tests {
         let left = focused(&s);
         s.selected_composer_mut().insert("left");
         s.selected_composer_mut().set_caret(2);
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let right = focused(&s);
         assert_eq!(s.composer.text, "");
         s.selected_composer_mut().insert("right");
@@ -1300,7 +1359,7 @@ mod tests {
         let mut s = State::default();
         let left = focused(&s);
         s.compose.fullscreen = true;
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let right = focused(&s);
         assert!(!s.compose.fullscreen);
         assert!(s.focus_pane(left));
@@ -1315,7 +1374,7 @@ mod tests {
         let left = focused(&s);
         s.selected_composer_mut().insert("left");
         s.selected_composer_mut().set_caret(2);
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let left_key = ComposerDraftKey::new(WS, A);
         s.set_composer_text(&left_key, "x".to_owned());
         assert!(s.focus_pane(left));
@@ -1335,7 +1394,7 @@ mod tests {
         s.selected_composer_mut().insert("draft");
         s.selected_composer_mut().set_caret(2);
         s.compose.fullscreen = true;
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let new_key = match s.workspace_tabs[WS]
             .root
             .pane(left)
@@ -1360,9 +1419,9 @@ mod tests {
     }
 
     #[test]
-    fn discarded_placeholder_releases_parked_editor_and_fullscreen() {
+    fn closed_draft_pane_releases_parked_editor_and_fullscreen() {
         let mut s = State::default();
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         let right = focused(&s);
         let key = s.selected_composer_key().unwrap();
         assert!(key.is_draft());
@@ -1374,27 +1433,15 @@ mod tests {
         assert!(s.close_pane());
         assert!(!s.parked_composers.contains_key(&key));
         assert!(!s.compose.fullscreen_owners.contains(&key));
-
-        let mut s = State::default();
-        assert!(s.split_pane(Right));
-        let key = s.selected_composer_key().unwrap();
-        assert!(key.is_draft());
-        s.compose.fullscreen = true;
-        assert!(s.focus_adjacent_pane(Left));
-        assert!(s.parked_composers.contains_key(&key));
-        assert!(s.compose.fullscreen_owners.contains(&key));
-        assert!(s.move_active_tab_to_adjacent_pane(Right));
-        assert!(!s.parked_composers.contains_key(&key));
-        assert!(!s.compose.fullscreen_owners.contains(&key));
     }
 
     #[test]
     fn resize_changes_geometric_neighbour_and_clamps() {
         let mut s = State::default();
         let left = focused(&s);
-        s.split_pane(Right);
+        s.split_pane_with_draft(Right);
         let top = focused(&s);
-        s.split_pane(Down);
+        s.split_pane_with_draft(Down);
         let bottom = focused(&s);
         let SplitNode::Group { children, .. } = &s.workspace_tabs[WS].root else {
             panic!()
@@ -1454,6 +1501,57 @@ mod tests {
     }
 
     #[test]
+    fn moving_the_only_new_tab_closes_its_pane() {
+        let mut s = State::default();
+        let original = s.selected_workspace_tabs().to_vec();
+        assert!(s.split_pane(Right));
+        assert!(s.active_new_tab().is_some());
+        assert!(s.move_active_tab_to_adjacent_pane(Left));
+        assert!(!s.selected_workspace_layout().unwrap().is_split());
+        assert_eq!(s.selected_workspace_tabs(), original);
+    }
+
+    #[test]
+    fn a_tab_that_opens_or_moves_beside_the_only_new_tab_replaces_it() {
+        let mut s = two_agents();
+        let moved = s.active_slot().unwrap();
+        assert!(s.split_pane(Right));
+        assert!(s.focus_adjacent_pane(Left));
+        assert!(s.move_active_tab_to_adjacent_pane(Right));
+        assert_eq!(s.selected_workspace_tabs(), [moved]);
+
+        open_new_tab(&mut s);
+        open_new_tab(&mut s);
+        assert_eq!(s.selected_workspace_tabs().len(), 3);
+        assert!(s.split_pane(Down));
+        s.open_browser_tab(None);
+        assert!(matches!(
+            s.selected_workspace_tabs(),
+            [Slot::Other(WorkspaceTab::Browser { .. })]
+        ));
+        assert_eq!(
+            s.active_slot().as_ref(),
+            s.selected_workspace_tabs().first()
+        );
+    }
+
+    #[test]
+    fn a_new_agent_replaces_the_only_new_tab() {
+        let mut s = State::default();
+        assert!(s.split_pane(Right));
+        let mut agent = s.workspaces[0].agents[0].clone();
+        agent.id = "late".into();
+        let workspace = s.selected_workspace.clone();
+        let mut workspaces = s.workspaces.iter_mut();
+        let workspace = workspaces.find(|ws| ws.id == workspace).unwrap();
+        workspace.agents.push(agent);
+        s.reconcile_workspace_tabs();
+        assert_eq!(s.selected_workspace_tabs(), [Slot::Agent("late".into())]);
+        assert_eq!(s.active_tab, ActiveTab::Agent);
+        assert_eq!(s.selected_agent, "late");
+    }
+
+    #[test]
     fn close_pane_removes_placeholder_immediately_and_protects_last_pane() {
         let mut s = State::default();
         let original = s.selected_workspace_tabs().to_vec();
@@ -1472,7 +1570,7 @@ mod tests {
         assert!(s.close_active_tab());
         assert_eq!(s.workspace_tabs[WS].panes().count(), 1);
         assert_eq!(s.selected_agent, B);
-        s.split_pane(Down);
+        s.split_pane_with_draft(Down);
         assert!(s.close_active_tab());
         assert_eq!(s.workspace_tabs[WS].panes().count(), 1);
         assert_eq!(s.selected_agent, B);
@@ -1522,7 +1620,7 @@ mod tests {
         let draft = s.compose.drafts.entry(old.clone()).or_default();
         draft.model = Some("selected".into());
         draft.controls_model = Some(draft.model.clone());
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         assert!(s.focus_adjacent_pane(Left));
         let new = s.selected_composer_key().unwrap();
         assert_ne!(old, new);
@@ -1570,7 +1668,7 @@ mod tests {
             ComposerDraftKey::empty_workspace(WS),
             vec![attachment.clone()],
         );
-        assert!(s.split_pane(Right));
+        assert!(s.split_pane_with_draft(Right));
         assert!(s.focus_adjacent_pane(Left));
         let ActiveTab::Other(tab) = s.active_tab.clone() else {
             panic!()
@@ -1635,7 +1733,7 @@ mod tests {
     #[test]
     fn late_creation_replaces_an_unfocused_draft_in_place() {
         let mut s = State::default();
-        s.split_pane(Right);
+        s.split_pane_with_draft(Right);
         let right = focused(&s);
         let key = s.selected_composer_key().unwrap();
         s.focus_adjacent_pane(Left);

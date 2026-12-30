@@ -1572,7 +1572,7 @@ fn a_file_attaches_to_the_chat_beside_it() {
     let left = s.selected_workspace_layout().unwrap().focused_pane_id;
     let chat = |s: &State| s.file_chat().map(|(key, _)| key);
     assert_eq!(chat(&s), first);
-    assert!(s.split_pane(PaneDirection::Right));
+    assert!(s.split_pane_with_draft(PaneDirection::Right));
     open_workspace_tab(&mut s, WorkspaceTab::NewAgent { id: 8 });
     let second = s.selected_composer_key();
     assert_ne!(first, second);
@@ -1626,7 +1626,7 @@ fn a_file_dragged_onto_a_chat_attaches_to_it() {
     open_workspace_tab(&mut s, WorkspaceTab::NewAgent { id: 7 });
     let chat = s.selected_composer_key().unwrap();
     let left = s.focused_pane_id();
-    assert!(s.split_pane(PaneDirection::Right));
+    assert!(s.split_pane_with_draft(PaneDirection::Right));
     s.open_working_diff("");
     s.select_explorer_tab(ExplorerTab::Files);
     let mut rt = rune::Runtime::new(s, crate::view, (1600., 900.), rune::Env::new(true, 1.));
@@ -1685,7 +1685,7 @@ fn a_file_dragged_onto_a_chat_attaches_to_it() {
     assert!(file.fits(&rt.state, &chat));
     let form = rt.state.selected_composer_key().unwrap();
     assert!(!file.fits(&rt.state, &form));
-    assert!(rt.state.split_pane(PaneDirection::Right));
+    assert!(rt.state.split_pane_with_draft(PaneDirection::Right));
     assert!(!file.fits(&rt.state, &form));
     // Nor while the chat uploads another.
     let upload = crate::composer::ComposerAttachment {

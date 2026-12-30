@@ -2213,7 +2213,7 @@ fn create_paseo_api(context: &mut Context, scope: Option<u64>) -> JsObject {
 }
 
 /// `caller` is `{account, origin, scope}`. Without it, the daemon itself calls. The second object
-/// is the API of this call alone, to dispose of after the call.
+/// is the API that acts for the caller.
 pub(crate) fn create_handler_context(
     context: &mut Context,
     caller: Option<serde_json::Value>,

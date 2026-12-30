@@ -423,6 +423,7 @@ impl State {
                             tab.content(),
                             WorkspaceTab::Browser { .. }
                                 | WorkspaceTab::Setup
+                                | WorkspaceTab::NewTab { .. }
                                 | WorkspaceTab::NewWorkspace { .. }
                         )
                 }
@@ -574,12 +575,12 @@ impl State {
         };
         pane.detach(index);
         if pane.slots.is_empty() {
-            // The pane stays, and offers a new agent.
-            let id = self.next_draft_id;
-            self.next_draft_id += 1;
-            let draft = Slot::Other(WorkspaceTab::NewAgent { id });
-            pane.slots.push(draft.clone());
-            pane.select(Some(draft));
+            // The pane stays.
+            let id = self.next_new_tab_id;
+            self.next_new_tab_id += 1;
+            let page = Slot::Other(WorkspaceTab::NewTab { id });
+            pane.slots.push(page.clone());
+            pane.select(Some(page));
         }
         if shown {
             self.forget_panel_inputs(tab, "workspace");
@@ -1021,9 +1022,13 @@ mod tests {
             mods,
         });
         rt.frame(0.1);
-        assert!(rt.find("pane-0-new-tab-agent").is_some());
+        assert!(rt.find("pane-0-workspace-new-tab-agent").is_some());
+        let page = rt.state.active_slot();
+        rt.update(|s, _| {
+            s.close_active_tab();
+        });
+        assert_ne!(rt.state.active_slot(), page);
         assert_eq!(rt.state.selected_agent, "agent-claude");
-        crate::state::set_open_menu(&mut rt.state, None);
         rt.frame(1.);
         rt.click("explorer-pane");
         rt.frame(0.1);
@@ -1123,7 +1128,7 @@ mod tests {
         }
         assert!(matches!(
             s.selected_workspace_tabs(),
-            [Slot::Other(WorkspaceTab::NewAgent { .. })]
+            [Slot::Other(WorkspaceTab::NewTab { .. })]
         ));
         let slots = &s.selected_workspace_layout().unwrap().explorer.slots;
         assert_eq!(*slots, [agent("agent-claude"), agent("agent-review")]);
