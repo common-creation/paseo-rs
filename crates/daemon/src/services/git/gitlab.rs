@@ -871,6 +871,11 @@ pub(super) fn mr_write(
     host: &str,
     args: &[&str],
 ) -> Result<String, String> {
+    let command = if args[0] == "mr" {
+        format!("glab mr {}", args[1])
+    } else {
+        format!("glab {}", args[0])
+    };
     let output = run_bounded(
         program,
         args,
@@ -879,13 +884,9 @@ pub(super) fn mr_write(
         None,
         Duration::from_secs(120),
     )
-    .map_err(|e| format!("glab mr {} failed: {e}", args[1]))?;
+    .map_err(|e| format!("{command} failed: {e}"))?;
     if !output.success {
-        return Err(format!(
-            "glab mr {} failed: {}",
-            args[1],
-            output.stderr.trim()
-        ));
+        return Err(format!("{command} failed: {}", output.stderr.trim()));
     }
     Ok(output.stdout)
 }

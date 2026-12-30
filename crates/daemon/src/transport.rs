@@ -1391,6 +1391,8 @@ fn set_delivery_capabilities(
             .and_then(|caps| caps.extra.get("plugin_binary_payloads"))
             == Some(&Value::Bool(true)),
         background_agents: capabilities.and_then(|caps| caps.background_agents) == Some(true),
+        provider_subagent_archive: capabilities.and_then(|caps| caps.provider_subagent_archive)
+            == Some(true),
         workspace_waiting_status: capabilities
             .and_then(|caps| caps.extra.get("workspace_waiting_status"))
             == Some(&Value::Bool(true)),
@@ -1503,10 +1505,15 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("githubCheckDetails".to_owned(), Value::Bool(true)),
                 ("forgeCheckDetails".to_owned(), Value::Bool(true)),
                 ("forgeSearch".to_owned(), Value::Bool(true)),
+                ("checkoutForgeSetAutoMerge".to_owned(), Value::Bool(true)),
+                ("checkoutWorktreeList".to_owned(), Value::Bool(true)),
+                ("worktreeRefActions".to_owned(), Value::Bool(true)),
+                ("checkoutGithubSetAutoMerge".to_owned(), Value::Bool(true)),
                 ("daemonDiagnostics".to_owned(), Value::Bool(true)),
                 ("agentDetach".to_owned(), Value::Bool(true)),
                 ("providerSubagents".to_owned(), Value::Bool(true)),
                 ("providerSubagentNesting".to_owned(), Value::Bool(true)),
+                ("providerSubagentArchive".to_owned(), Value::Bool(true)),
                 ("agentBackgroundWork".to_owned(), Value::Bool(true)),
                 ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
                 ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
@@ -1561,6 +1568,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ),
                 ("pluginNotifications".to_owned(), Value::Bool(true)),
                 ("pluginSubscriptions".to_owned(), Value::Bool(true)),
+                ("workspaceMultiplicity".to_owned(), Value::Bool(true)),
                 ("projectSuggestions".to_owned(), Value::Bool(true)),
                 ("projectAdd".to_owned(), Value::Bool(true)),
                 ("stableProjectIdentity".to_owned(), Value::Bool(true)),

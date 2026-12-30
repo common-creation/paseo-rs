@@ -35,7 +35,7 @@ fn search(state: &State) -> Option<Search> {
     }
     let token = autocomplete::token(&edit.text, edit.focus)?;
     let owner = state.selected_composer_key()?;
-    if state.chats.plain(&owner) {
+    if state.plain_composer(&owner) {
         return None;
     }
     let cwd = search_cwd(state, &owner)?;
@@ -88,7 +88,7 @@ fn search_cwd(state: &State, owner: &ComposerDraftKey) -> Option<String> {
     }
     let draft = state.compose.drafts.get(owner);
     draft
-        .and_then(|draft| Some(&draft.fork.as_deref()?.cwd))
+        .and_then(|draft| Some(draft.fork.as_deref()?.working_directory()))
         .or_else(|| {
             state
                 .composer_agent()

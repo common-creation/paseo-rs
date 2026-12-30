@@ -207,7 +207,7 @@ fn fork_workspace_submits_source_checkout_and_selects_destination_in_either_orde
         assert!(rt.find("workspace-tabs").is_none());
         assert!(rt.find("composer-chat-history-attachment-pill").is_some());
         if listed_first {
-            rt.click("new-workspace-worktree");
+            choose_isolation(&mut rt, "new-workspace-worktree");
         }
         rt.update(|state, _| {
             state
@@ -304,7 +304,7 @@ fn an_added_project_opens_the_form_without_a_workspace() {
     assert!(rt.find("new-workspace-form").is_some());
     assert!(rt.find(view::COMPOSER_INPUT_KEY).is_some());
     // A plain directory has no worktrees to offer.
-    assert!(rt.find("new-workspace-worktree").is_none());
+    assert!(rt.find("new-workspace-isolation").is_none());
 
     // The next directory update leaves the form and its text alone.
     rt.update(|state, _| {
@@ -398,7 +398,7 @@ fn fork_workspace_retry_tracks_the_source_settings_and_history() {
     };
     let initial = attempt(&mut rt);
     assert_eq!(initial, attempt(&mut rt));
-    rt.click("new-workspace-worktree");
+    choose_isolation(&mut rt, "new-workspace-worktree");
     let worktree = attempt(&mut rt);
     assert_ne!(worktree, initial);
     assert_eq!(worktree, attempt(&mut rt));
@@ -566,6 +566,332 @@ fn workspace_picker_pr_source_and_attachment_follow_selection() {
 }
 
 #[test]
+fn an_existing_worktree_is_worked_in_as_a_directory() {
+    let worktree = |path: &str, branch: Option<&str>, day: u32, contains_cwd: bool| {
+        paseo_protocol::CheckoutWorktree {
+            path: path.into(),
+            branch_name: branch.map(str::to_owned).into(),
+            head: None.into(),
+            created_at: format!("2026-01-{day:02}T00:00:00.000Z"),
+            contains_cwd,
+        }
+    };
+    let (mut state, received) = live_state();
+    crate::sidebar_actions::new_workspace(&mut state);
+    let asked = |cwd: &str| {
+        let mut commands = received.try_iter();
+        commands.find_map(|command| match command {
+            BridgeCommand::Branch(BranchQuery::Worktrees { cwd: at, reply }) => {
+                assert_eq!(at, cwd);
+                Some(reply)
+            }
+            _ => None,
+        })
+    };
+    // A host that cannot list them is not asked, and the choice is not offered.
+    assert!(asked("").is_none());
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["checkoutWorktreeList".to_owned()].into(),
+        ..Default::default()
+    });
+    crate::sidebar_actions::new_workspace(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let project = workspace_form_mut(&mut state, &key)
+        .unwrap()
+        .project
+        .clone();
+    let reply = asked(&project.checkout).expect("the worktrees are asked for");
+    let mut listed = vec![
+        worktree(&project.checkout, Some("main"), 9, true),
+        worktree("/w/old", Some("topic"), 1, false),
+        worktree("/w/detached", None, 3, false),
+    ];
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("new-workspace-isolation");
+    rt.frame(0.016);
+    assert!(rt.find("new-workspace-worktree").is_some());
+    assert!(rt.find("new-workspace-existing").is_none());
+    rt.update(|state, _| crate::state::set_open_menu(state, None));
+    assert!(reply.set(Ok(listed.clone())).is_ok());
+    let source = |state: &mut State| {
+        let form = workspace_form_mut(state, &key).unwrap().clone();
+        serde_json::to_value(form.into_source()).unwrap()
+    };
+    let directory = |path: &str| {
+        let mut source = serde_json::json!({"kind": "directory", "path": path});
+        source["projectId"] = project.id.clone().into();
+        source
+    };
+    rt.update(|state, _| assert!(drain_picked_files(state)));
+    rt.frame(0.016);
+
+    // The newest one comes first, and the agent starts there.
+    choose_isolation(&mut rt, "new-workspace-existing");
+    rt.frame(0.016);
+    assert_eq!(source(&mut rt.state), directory("/w/detached"));
+    let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
+    assert_eq!(setup.working_directory(), "/w/detached");
+    rt.click("new-workspace-worktree-picker");
+    rt.frame(0.016);
+    let reload = asked(&project.checkout).expect("opening the list reloads it");
+    assert!(
+        rt.find(&format!("new-workspace-worktree-{}", project.checkout))
+            .is_none()
+    );
+    rt.click("new-workspace-worktree-/w/old");
+    rt.frame(0.016);
+    assert_eq!(source(&mut rt.state), directory("/w/old"));
+
+    // One that is gone is no choice.
+    listed.remove(1);
+    assert!(reload.set(Ok(listed.clone())).is_ok());
+    rt.update(|state, _| assert!(drain_picked_files(state)));
+    rt.frame(0.016);
+    assert_eq!(source(&mut rt.state), directory(&project.checkout));
+    assert!(rt.find("new-workspace-worktree-picker").is_none());
+
+    // Checking out a branch goes to where it already is.
+    let state = &mut rt.state;
+    state.compose.branches.get_mut(&key).unwrap().worktrees = vec![
+        worktree(&project.checkout, Some("main"), 9, true),
+        worktree("/w/old", Some("topic"), 1, false),
+    ];
+    choose_workspace_isolation(state, &key, WorkspaceIsolation::Worktree);
+    choose_checkout_branch(state, &key, "free");
+    assert_eq!(source(state)["action"], "checkout");
+    assert_eq!(source(state)["refName"], "free");
+    choose_checkout_branch(state, &key, "topic");
+    assert_eq!(source(state), directory("/w/old"));
+    choose_workspace_isolation(state, &key, WorkspaceIsolation::Worktree);
+    assert_eq!(source(state)["kind"], "worktree");
+    choose_checkout_branch(state, &key, "main");
+    assert_eq!(source(state), directory(&project.checkout));
+
+    // Another project has none of these.
+    choose_existing_worktree(state, &key, "/w/old");
+    state.projects.push(crate::sidebar_model::ProjectInfo {
+        id: "empty".into(),
+        name: "Empty".into(),
+        root_path: "/empty".into(),
+        view_key: String::new(),
+        non_git: false,
+    });
+    choose_project(state, &key, "empty");
+    assert_eq!(source(state)["kind"], "worktree", "as chosen last");
+    assert_eq!(source(state)["cwd"], "/empty");
+    assert!(asked("/empty").is_some());
+    assert!(state.compose.branches[&key].worktrees.is_empty());
+}
+
+/// Picks an entry of the form's isolation menu.
+fn choose_isolation(rt: &mut Runtime<State>, id: &str) {
+    rt.click("new-workspace-isolation");
+    rt.frame(0.016);
+    rt.click(id);
+    rt.frame(0.016);
+}
+
+/// Opens the form and picks an entry of its launch menu.
+fn form_starting(id: &str) -> (Runtime<State>, Receiver<BridgeCommand>, ComposerDraftKey) {
+    let (mut state, received) = live_state();
+    crate::sidebar_actions::new_workspace(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("new-workspace-launch");
+    rt.frame(0.016);
+    rt.click(id);
+    rt.frame(0.016);
+    drain(&received);
+    (rt, received, key)
+}
+
+fn form_request(received: &Receiver<BridgeCommand>) -> launch::NewWorkspaceRequest {
+    let mut commands = drain(received);
+    match commands.pop() {
+        Some(BridgeCommand::CreateFormWorkspace(request)) if commands.is_empty() => *request,
+        other => panic!("expected one workspace, got {commands:?} {other:?}"),
+    }
+}
+
+/// The host made the workspace and then lists it.
+fn list_created(rt: &mut Runtime<State>, key: &ComposerDraftKey, created: &str) {
+    let list = |state: &mut State| {
+        state.workspaces.push(crate::state::Workspace {
+            id: created.to_owned(),
+            path: format!("/w/{created}"),
+            ..Default::default()
+        });
+        crate::sidebar_actions::open_created_workspace_if_listed(state);
+    };
+    rt.update(|state, _| {
+        let result = Ok(created.to_owned());
+        launch::finished(state, &key.workspace_id, &key.agent_id, result);
+        list(state);
+    });
+    rt.frame(0.016);
+}
+
+#[test]
+fn an_empty_form_makes_a_workspace_without_an_agent() {
+    let (mut rt, received, key) = form_starting("new-workspace-launch-chat");
+    // The choice hands the keys back to the composer.
+    rt.update(|_, tx| assert!(tx.text_focused()));
+    assert!(can_send(&rt.state));
+    rt.click("send");
+    let request = form_request(&received);
+    assert_eq!(request.prompt, "");
+    assert!(!can_send(&rt.state), "it is made once");
+
+    // An unchanged form asks for the same workspace again.
+    rt.update(|state, _| {
+        let refused = Err("no".to_owned());
+        launch::finished(state, &key.workspace_id, &key.agent_id, refused);
+    });
+    assert!(rt.state.visible_error.take().is_some());
+    rt.update(submit);
+    let again = form_request(&received);
+    assert_eq!(again.creation_id, request.creation_id);
+
+    list_created(&mut rt, &key, "made");
+    assert_eq!(rt.state.selected_workspace, "made");
+    assert!(!rt.state.compose.drafts.contains_key(&key));
+    let terminals = drain(&received);
+    let terminal = |command: &BridgeCommand| {
+        matches!(
+            command,
+            BridgeCommand::Terminal(crate::bridge::TerminalCommand::Create { .. })
+        )
+    };
+    assert!(!terminals.iter().any(terminal));
+}
+
+#[test]
+fn a_form_starts_a_terminal_with_what_was_typed() {
+    use crate::bridge::{TerminalCommand, TerminalEvent};
+    for (id, command, args, input) in [
+        ("new-workspace-launch-blank", None, None, Some("npm test\r")),
+        (
+            "new-workspace-launch-profile-opencode",
+            Some("opencode"),
+            Some(vec!["--prompt=npm test ".to_owned()]),
+            None,
+        ),
+    ] {
+        let (mut rt, received, key) = form_starting(id);
+        assert!(rt.find("composer-attach").is_none(), "only a text box");
+        rt.update(|state, _| {
+            let composer = state.selected_composer_mut();
+            composer.replace_text("npm test ".to_owned());
+        });
+        rt.update(submit);
+        let request = form_request(&received);
+        assert_eq!(request.prompt, "npm test");
+        assert_eq!(rt.state.composer_text(&key), "npm test ", "kept until then");
+        list_created(&mut rt, &key, "made");
+        let created: Vec<_> = drain(&received)
+            .into_iter()
+            .filter_map(|sent| match sent {
+                BridgeCommand::Terminal(TerminalCommand::Create {
+                    workspace_id,
+                    cwd,
+                    command,
+                    args,
+                    ..
+                }) => Some((workspace_id, cwd, command, args)),
+                _ => None,
+            })
+            .collect();
+        let command = command.map(str::to_owned);
+        assert_eq!(created, [("made".into(), "/w/made".into(), command, args)]);
+        assert_eq!(rt.state.selected_workspace, "made");
+        let item = serde_json::json!({"id":"t","name":"T"});
+        rt.update(|state, tx| {
+            let event = TerminalEvent::Created {
+                workspace_id: "made".into(),
+                result: Ok(serde_json::from_value(item).unwrap()),
+            };
+            crate::terminal::apply(state, event, 0.0, tx);
+        });
+        let typed = drain(&received).into_iter().find_map(|sent| match sent {
+            BridgeCommand::Terminal(TerminalCommand::Input { data, .. }) => Some(data),
+            _ => None,
+        });
+        assert_eq!(typed.as_deref(), input);
+        let tab = WorkspaceTab::Terminal {
+            terminal_id: "t".into(),
+        };
+        assert_eq!(rt.state.active_tab, ActiveTab::Other(tab));
+
+        // The next form starts the same.
+        crate::sidebar_actions::new_workspace(&mut rt.state);
+        let next = rt.state.selected_composer_key().unwrap();
+        assert!(launch::is_terminal(&rt.state, &next));
+    }
+}
+
+#[test]
+fn a_profile_without_a_prompt_shows_its_command() {
+    let (mut state, received) = live_state();
+    let host = crate::state::displayed_host_id(&state);
+    let profiles = serde_json::json!({"terminalProfiles":[
+        {"id":"top","name":"Top","command":"htop","args":["-d","5"]}]});
+    crate::terminal::remember_config(&mut state, &host, &profiles);
+    let last = serde_json::json!({"kind":"terminal","profileId":"top"});
+    state.prefs.remember_workspace_choice("launchTarget", last);
+    crate::sidebar_actions::new_workspace(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    state.set_composer_text(&key, "typed before".to_owned());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.find("composer-command").is_some());
+    assert!(rt.find(&rt.state.composer_input_key(&key)).is_none());
+    drain(&received);
+    rt.click("send");
+    assert_eq!(form_request(&received).prompt, "");
+
+    // A profile that is gone makes it a chat.
+    let none = serde_json::json!({"terminalProfiles":[]});
+    crate::terminal::remember_config(&mut rt.state, &host, &none);
+    assert!(!launch::is_terminal(&rt.state, &key));
+}
+
+#[test]
+fn a_form_starts_with_the_last_isolation() {
+    let (mut state, _received) = live_state();
+    let isolation = |state: &mut State| {
+        let key = state.selected_composer_key().unwrap();
+        let form = workspace_form_mut(state, &key).unwrap();
+        (key, form.isolation)
+    };
+    crate::sidebar_actions::new_workspace(&mut state);
+    let (key, first) = isolation(&mut state);
+    assert_eq!(first, WorkspaceIsolation::Directory);
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+    // An existing worktree is not what the next form starts with.
+    choose_existing_worktree(&mut state, &key, "/w/old");
+    crate::sidebar_actions::new_workspace(&mut state);
+    let (key, next) = isolation(&mut state);
+    assert_eq!(next, WorkspaceIsolation::Worktree);
+    // A plain directory has no worktrees, and leaves the choice alone.
+    for (id, non_git, expected) in [
+        ("plain", true, WorkspaceIsolation::Directory),
+        ("repo", false, WorkspaceIsolation::Worktree),
+    ] {
+        state.projects.push(crate::sidebar_model::ProjectInfo {
+            id: id.into(),
+            name: id.into(),
+            root_path: format!("/{id}"),
+            view_key: String::new(),
+            non_git,
+        });
+        choose_project(&mut state, &key, id);
+        assert_eq!(isolation(&mut state).1, expected, "{id}");
+    }
+}
+
+#[test]
 fn workspace_picker_search_and_checkout_use_the_new_project() {
     let (mut state, received) = live_state();
     state.projects.push(crate::sidebar_model::ProjectInfo {
@@ -581,7 +907,7 @@ fn workspace_picker_search_and_checkout_use_the_new_project() {
     rt.frame(0.0);
     rt.click("new-workspace-project");
     rt.click("new-workspace-project-empty");
-    rt.click("new-workspace-worktree");
+    choose_isolation(&mut rt, "new-workspace-worktree");
     drain(&received);
     rt.click("new-workspace-ref");
     let suggestions = |expected: &str| {
@@ -642,7 +968,7 @@ fn workspace_form_starts_without_a_project() {
     });
     rt.frame(0.016);
     rt.click("new-workspace-no-project");
-    assert!(rt.find("new-workspace-worktree").is_none());
+    assert!(rt.find("new-workspace-isolation").is_none());
     drain(&received);
     rt.update(|state, tx| {
         state.selected_composer_mut().replace_text("start");
@@ -776,7 +1102,7 @@ fn fork_workspace_form_is_shared_with_sidebar_and_limits_non_git_sources() {
     rt.frame(0.0);
     rt.click("sidebar-new-workspace");
     assert!(rt.find("new-workspace-form").is_some());
-    assert!(rt.find("new-workspace-worktree").is_some());
+    assert!(rt.find("new-workspace-isolation").is_some());
     assert!(rt.find("composer-chat-history-attachment-pill").is_none());
     assert!(
         !drain(&received)
@@ -800,7 +1126,7 @@ fn fork_workspace_form_is_shared_with_sidebar_and_limits_non_git_sources() {
     });
     rt.frame(0.0);
     assert!(rt.find("new-workspace-form").is_some());
-    assert!(rt.find("new-workspace-worktree").is_none());
+    assert!(rt.find("new-workspace-isolation").is_none());
     let key = rt.state.selected_composer_key().unwrap();
     let setup = rt.state.compose.drafts[&key].fork.as_ref().unwrap();
     assert_eq!(
@@ -853,7 +1179,7 @@ fn fork_workspace_and_sidebar_worktree_drafts_leave_the_source_untouched() {
             }
             .as_str()
         );
-        rt.click("new-workspace-worktree");
+        choose_isolation(&mut rt, "new-workspace-worktree");
         rt.update(|state, _| {
             state
                 .selected_composer_mut()
@@ -884,7 +1210,6 @@ fn fork_history_can_be_removed_without_losing_the_workspace_destination() {
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.click("composer-chat-history-remove");
-    assert!(!can_send(&rt.state));
     rt.update(|state, _| {
         state
             .selected_composer_mut()

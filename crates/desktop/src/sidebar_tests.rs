@@ -786,7 +786,7 @@ fn new_workspace_shortcut_and_button_open_the_same_worktree_form() {
             rt.click("sidebar-new-workspace");
         }
         assert!(rt.find("new-workspace-form").is_some());
-        assert!(rt.find("new-workspace-worktree").is_some());
+        assert!(rt.find("new-workspace-isolation").is_some());
         assert!(rt.state.creating_workspace.is_none());
         assert!(
             !rx.try_iter()
@@ -1569,10 +1569,13 @@ fn git_success_caption_returns_to_the_label_after_a_second() {
 fn primary_git_action_follows_upstream_policy() {
     use crate::state::{GitSummary, Workspace};
     let primary = |git: Option<GitSummary>| {
-        sidebar_actions::primary_git_action(&Workspace {
-            git,
-            ..Workspace::default()
-        })
+        sidebar_actions::primary_git_action(
+            &Workspace {
+                git,
+                ..Workspace::default()
+            },
+            true,
+        )
     };
     let tracked = GitSummary {
         ahead: Some(0),
@@ -1653,10 +1656,13 @@ fn primary_git_action_follows_upstream_policy() {
 }
 
 fn git_primary_for(git: crate::state::GitSummary) -> Option<GitAction> {
-    sidebar_actions::primary_git_action(&crate::state::Workspace {
-        git: Some(git),
-        ..Default::default()
-    })
+    sidebar_actions::primary_git_action(
+        &crate::state::Workspace {
+            git: Some(git),
+            ..Default::default()
+        },
+        true,
+    )
 }
 
 #[test]
@@ -3272,6 +3278,115 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
     assert!(menu(&git).contains(&GitAction::MergePr(Merge)));
     git.behind = Some(1);
     assert!(!menu(&git).contains(&GitAction::MergePr(Rebase)));
+}
+
+#[test]
+fn git_auto_merge_actions_follow_the_pr_and_the_host() {
+    use crate::state::{GitPr, GitRequest, GitSummary, PrMethod::*};
+    let summary = |specific: serde_json::Value| {
+        let payload: paseo_protocol::forge::CheckoutPrStatusPayload =
+            serde_json::from_value(serde_json::json!({
+                "cwd":"/repo","githubFeaturesEnabled":true,"error":null,"requestId":"r",
+                "status":{"url":"https://example.org/pull/1","title":"Feature","state":"open",
+                    "headRefName":"feature","baseRefName":"main","isDraft":false,"isMerged":false,
+                    "mergeable":"MERGEABLE","forgeSpecific":specific}
+            }))
+            .unwrap();
+        GitSummary {
+            ahead_of_base: 1,
+            ahead: Some(0),
+            behind: Some(0),
+            pr: GitPr::from_status_with_writes(&payload, None),
+            ..Default::default()
+        }
+    };
+    let github = |auto: serde_json::Value, can_disable: bool| {
+        summary(serde_json::json!({
+            "forge":"github","mergeStateStatus":"BLOCKED","autoMergeRequest":auto,
+            "viewerCanEnableAutoMerge":true,"viewerCanDisableAutoMerge":can_disable,
+            "repository":{"autoMergeAllowed":true,"squashMergeAllowed":true,
+                "rebaseMergeAllowed":true,"viewerDefaultMergeMethod":"REBASE"}
+        }))
+    };
+    let menu = |state: &State, git: &GitSummary| {
+        sidebar_actions::secondary_git_actions(state, git)
+            .filter(|a| {
+                matches!(
+                    a,
+                    GitAction::EnableAutoMerge(_) | GitAction::DisableAutoMerge
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let old = git_workspace(&[]);
+    for feature in ["checkoutForgeSetAutoMerge", "checkoutGithubSetAutoMerge"] {
+        let mut state = git_workspace(&[feature]);
+        let blocked = github(serde_json::Value::Null, false);
+        assert!(menu(&old, &blocked).is_empty());
+        assert_eq!(
+            menu(&state, &blocked),
+            [
+                GitAction::EnableAutoMerge(Squash),
+                GitAction::EnableAutoMerge(Rebase)
+            ]
+        );
+        assert_eq!(
+            git_primary_for(blocked.clone()),
+            Some(GitAction::EnableAutoMerge(Rebase))
+        );
+
+        let locked = github(serde_json::json!({}), false);
+        assert_eq!(menu(&state, &locked), [GitAction::DisableAutoMerge]);
+        assert_eq!(git_primary_for(locked.clone()), Some(GitAction::ViewPr));
+        assert!(
+            sidebar_actions::git_action_unavailable(&locked, GitAction::DisableAutoMerge).is_some()
+        );
+        let enabled = github(serde_json::json!({}), true);
+        assert_eq!(
+            sidebar_actions::git_action_unavailable(&enabled, GitAction::DisableAutoMerge),
+            None
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        state.live_mode = true;
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "test".to_owned(),
+        };
+        let id = state.selected_workspace.clone();
+        for (git, action, method) in [
+            (blocked, GitAction::EnableAutoMerge(Squash), Some(Squash)),
+            (enabled, GitAction::DisableAutoMerge, None),
+        ] {
+            state.git_actions.clear();
+            state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == id)
+                .unwrap()
+                .git = Some(git);
+            sidebar_actions::run_git_action(&mut state, action);
+            let sent = rx.try_iter().find_map(|command| match command {
+                BridgeCommand::GitAction { request, .. } => Some(request),
+                _ => None,
+            });
+            let expected = GitRequest::SetAutoMerge {
+                method,
+                legacy: feature == "checkoutGithubSetAutoMerge",
+            };
+            assert_eq!(expected.action(), action);
+            assert_eq!(sent, Some(expected));
+        }
+    }
+    let gitlab = |scheduled: bool| {
+        summary(
+            serde_json::json!({"forge":"gitlab","pipelineStatus":"running",
+            "mergeWhenPipelineSucceeds":scheduled}),
+        )
+    };
+    let state = git_workspace(&["checkoutForgeSetAutoMerge"]);
+    assert_eq!(menu(&state, &gitlab(false)).len(), 3);
+    assert_eq!(menu(&state, &gitlab(true)), [GitAction::DisableAutoMerge]);
 }
 
 #[test]

@@ -161,6 +161,11 @@ impl AgentChats {
 }
 
 impl State {
+    /// Whether the composer of `owner` is only a text box and Send.
+    pub(crate) fn plain_composer(&self, owner: &ComposerDraftKey) -> bool {
+        self.chats.plain(owner) || crate::composer::launch::is_terminal(self, owner)
+    }
+
     /// The composer of the chat that owns the keys.
     pub(crate) fn chat_composer_key(&self) -> Option<ComposerDraftKey> {
         let (id, front) = self.chats.focus.as_ref()?;

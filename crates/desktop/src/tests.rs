@@ -1584,6 +1584,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "new-workspace-form-plugin-items",
             "new-workspace-form-hosts",
             "host-chooser",
+            "new-workspace-form-launch",
             "new-workspace-form-ref-picker",
             "setup-completed",
             "setup-failed",

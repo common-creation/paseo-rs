@@ -438,7 +438,10 @@ fn subagents(state: &State, pane: PillPane, t: &Theme, layer: &mut Vec<El>, pill
             }
         }
         for child in rows {
-            let actions = if child.provider { 0.0 } else { 60.0 };
+            let actions = match (child.provider, child.finished) {
+                (false, _) => 60.0,
+                (true, finished) => provider_actions(finished),
+            };
             let (title, facts) = (child.title.clone(), child.subtitle.clone());
             let meta = child
                 .meta
@@ -515,10 +518,20 @@ pub(super) fn nested(
                 .chain(facts.as_deref());
             let (parent, id) = (parent.to_owned(), child.id.clone());
             let open = move |state: &mut State| state.open_nested_child(&parent, &id);
-            list.push(child_row(state, child, open, t), lines, 22.0 + meta_icons);
+            let actions = provider_actions(child.finished);
+            list.push(
+                child_row(state, child, open, t),
+                lines,
+                22.0 + actions + meta_icons,
+            );
         }
         list
     }))
+}
+
+/// The width of a provider row's buttons: a finished one can be archived.
+fn provider_actions(finished: bool) -> f32 {
+    if finished { 30.0 } else { 0.0 }
 }
 
 const ARCHIVE_FINISHED: &str = "完了したサブエージェントをアーカイブ";
@@ -674,6 +687,22 @@ fn child_row(state: &State, child: ChildRow, open: impl Fn(&mut State) + 'static
             }),
         );
         line.push_child(actions);
+    }
+    if provider && child.finished {
+        let (parent, archive) = (child.parent.clone(), id.clone());
+        line.push_child(
+            row().center_y().group_opacity(0.0, 1.0).child(
+                row_action(
+                    format!("archive-{id}"),
+                    &icons::ARCHIVE,
+                    tr(lang, "サブエージェントをアーカイブ").to_owned(),
+                    t,
+                )
+                .on_press(move |state: &mut State| {
+                    state.archive_provider_child(&parent, &archive);
+                }),
+            ),
+        );
     }
     if !provider || state.tracks.features.timeline {
         line = line

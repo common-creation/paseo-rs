@@ -903,6 +903,68 @@ async fn commits_of_the_workspace_come_before_those_of_its_base() {
 }
 
 #[tokio::test]
+async fn every_usable_git_worktree_is_listed() {
+    let mut f = Fixture::new().await;
+    let at = |name: &str| f.root.path().join(name).to_str().unwrap().to_owned();
+    let (topic, detached, gone, locked) =
+        (at("topic tree"), at("detached"), at("gone"), at("locked"));
+    f.git(&["worktree", "add", "-q", "-b", "topic", &topic]);
+    f.git(&["worktree", "add", "-q", "--detach", &detached]);
+    f.git(&["worktree", "add", "-q", "-b", "gone", &gone]);
+    f.git(&["worktree", "add", "-q", "-b", "locked", &locked]);
+    f.git(&["worktree", "lock", &locked]);
+    for removed in [&gone, &locked] {
+        fs::remove_dir_all(removed).unwrap();
+    }
+    f.client = connect_as(&f.daemon, Some(json!(["workspace.read"])))
+        .await
+        .0;
+    let kind = "checkout.worktrees.list.request";
+    let rows = |listed: &Value| -> Vec<(String, Value, bool)> {
+        assert_eq!(listed["error"], Value::Null, "{listed}");
+        let rows = listed["worktrees"].as_array().unwrap().iter();
+        rows.map(|row| {
+            assert_eq!(row["head"].as_str().unwrap().len(), 40);
+            assert!(!row["createdAt"].as_str().unwrap().starts_with("1970"));
+            (
+                row["path"].as_str().unwrap().to_owned(),
+                row["branchName"].clone(),
+                row["containsCwd"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+    };
+    let real = |path: &str| fs::canonicalize(path).unwrap().to_str().unwrap().to_owned();
+    let main = f.repo.clone();
+    let branch = json!(f.git(&["branch", "--show-current"]));
+    let listed = f.action(kind, json!({})).await;
+    let mut found = rows(&listed);
+    assert_eq!(
+        found.remove(0),
+        (real(main.to_str().unwrap()), branch.clone(), true)
+    );
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        found,
+        [
+            (real(&detached), Value::Null, false),
+            (real(&topic), json!("topic"), false),
+        ]
+    );
+    // Asked from a directory inside one of them.
+    f.repo = std::path::Path::new(&topic).join("sub");
+    fs::create_dir(&f.repo).unwrap();
+    let listed = f.action(kind, json!({})).await;
+    let current: Vec<_> = rows(&listed).into_iter().filter(|row| row.2).collect();
+    assert_eq!(current, [(real(&topic), json!("topic"), true)]);
+    f.repo = f.root.path().to_owned();
+    let failed = f.action(kind, json!({})).await;
+    assert_eq!(failed["worktrees"], json!([]));
+    assert_eq!(failed["error"]["code"], "NOT_GIT_REPO");
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn commits_of_the_base_branch_are_bounded() {
     let mut f = Fixture::new().await;
     f.git(&["checkout", "-q", "main"]);

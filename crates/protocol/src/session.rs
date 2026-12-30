@@ -975,6 +975,13 @@ pub struct HelloCapabilities {
         skip_serializing_if = "Option::is_none"
     )]
     pub background_agents: Option<bool>,
+    /// Takes updates of archived subagents. Others are told that such a subagent is gone.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_subagent_archive: Option<bool>,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",
@@ -1577,6 +1584,8 @@ pub enum SessionInboundMessage {
     TerminalInput(Box<crate::TerminalInputPayload>),
     #[serde(rename = "kill_terminal_request")]
     KillTerminal(Box<crate::KillTerminalRequestPayload>),
+    #[serde(rename = "close_items_request")]
+    CloseItems(Box<crate::CloseItemsRequestPayload>),
     #[serde(rename = "capture_terminal_request")]
     CaptureTerminal(Box<crate::CaptureTerminalRequestPayload>),
     #[serde(rename = "paseo_worktree_list_request")]
@@ -1620,7 +1629,16 @@ pub enum SessionInboundMessage {
     ListProviderSubagents {
         request_id: String,
         parent_agent_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        include_archived: Option<bool>,
     },
+    /// Needs the feature `providerSubagentArchive`.
+    #[serde(rename = "agent.provider_subagents.archive.request")]
+    ArchiveProviderSubagents(Box<ProviderSubagentsArchiveRequestPayload>),
     #[serde(rename = "agent.provider_subagents.timeline.get.request")]
     FetchProviderSubagentTimeline {
         request_id: String,
@@ -1953,6 +1971,10 @@ pub enum SessionInboundMessage {
     CheckoutPrCreate(Box<CheckoutPrCreateRequestPayload>),
     #[serde(rename = "checkout_pr_merge_request")]
     CheckoutPrMerge(Box<CheckoutPrMergeRequestPayload>),
+    #[serde(rename = "checkout.forge.set_auto_merge.request")]
+    CheckoutForgeSetAutoMerge(Box<CheckoutSetAutoMergeRequestPayload>),
+    #[serde(rename = "checkout.github.set_auto_merge.request")]
+    CheckoutGithubSetAutoMerge(Box<CheckoutSetAutoMergeRequestPayload>),
     #[serde(rename = "checkout_commit_request")]
     CheckoutCommit(Box<CheckoutCommitRequestPayload>),
     #[serde(rename = "checkout.refresh.request")]
@@ -1977,6 +1999,8 @@ pub enum SessionInboundMessage {
     CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
     #[serde(rename = "checkout.commits.list.request")]
     CheckoutCommitsList(Box<CheckoutCommitsListRequestPayload>),
+    #[serde(rename = "checkout.worktrees.list.request")]
+    CheckoutWorktreesList(Box<CheckoutWorktreesListRequestPayload>),
     #[serde(rename = "checkout.commits.file_diff.request")]
     CheckoutCommitFileDiff(Box<CheckoutCommitFileDiffRequestPayload>),
     #[serde(rename = "subscribe_checkout_diff_request")]
@@ -2429,6 +2453,10 @@ pub enum SessionOutboundMessage {
     KillTerminalResponse {
         payload: Box<crate::KillTerminalResponsePayload>,
     },
+    #[serde(rename = "close_items_response")]
+    CloseItemsResponse {
+        payload: Box<crate::CloseItemsResponsePayload>,
+    },
     #[serde(rename = "capture_terminal_response")]
     CaptureTerminalResponse {
         payload: Box<crate::CaptureTerminalResponsePayload>,
@@ -2526,6 +2554,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "agent.provider_subagents.list.response")]
     ProviderSubagentListResponse {
         payload: Box<ProviderSubagentListResponsePayload>,
+    },
+    #[serde(rename = "agent.provider_subagents.archive.response")]
+    ProviderSubagentsArchiveResponse {
+        payload: Box<ProviderSubagentsArchiveResponsePayload>,
     },
     #[serde(rename = "agent.provider_subagents.timeline.get.response")]
     ProviderSubagentTimelineResponse {
@@ -2890,6 +2922,14 @@ pub enum SessionOutboundMessage {
     CheckoutPrMergeResponse {
         payload: Box<CheckoutMutationResponsePayload>,
     },
+    #[serde(rename = "checkout.forge.set_auto_merge.response")]
+    CheckoutForgeSetAutoMergeResponse {
+        payload: Box<CheckoutSetAutoMergeResponsePayload>,
+    },
+    #[serde(rename = "checkout.github.set_auto_merge.response")]
+    CheckoutGithubSetAutoMergeResponse {
+        payload: Box<CheckoutSetAutoMergeResponsePayload>,
+    },
     #[serde(rename = "checkout_commit_response")]
     CheckoutCommitResponse {
         payload: Box<CheckoutMutationResponsePayload>,
@@ -2937,6 +2977,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout.commits.list.response")]
     CheckoutCommitsListResponse {
         payload: Box<CheckoutCommitsListResponsePayload>,
+    },
+    #[serde(rename = "checkout.worktrees.list.response")]
+    CheckoutWorktreesListResponse {
+        payload: Box<CheckoutWorktreesListResponsePayload>,
     },
     #[serde(rename = "checkout.commits.file_diff.response")]
     CheckoutCommitFileDiffResponse {
@@ -4101,6 +4145,7 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "projectedSubagentTimeline"
             | "wholeTurnTimeline"
             | "providerSubagentNesting"
+            | "providerSubagentArchive"
             | "workspacePinning"
             | WORKSPACE_MARK_UNREAD_FEATURE
             | "hubRelationship"
@@ -5787,6 +5832,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "unsubscribe_terminal_request"
                         | "terminal_input"
                         | "kill_terminal_request"
+                        | "close_items_request"
                         | "capture_terminal_request"
                         | "paseo_worktree_list_request"
                         | "create_paseo_worktree_request"
@@ -5806,6 +5852,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "resume_agent_request"
                         | "refresh_agent_request"
                         | "agent.provider_subagents.list.request"
+                        | "agent.provider_subagents.archive.request"
                         | "agent.provider_subagents.timeline.get.request"
                         | "agent.detach.request"
                         | "agent.background_work.list.request"
@@ -5884,6 +5931,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_pr_status_request"
                         | "checkout_pr_create_request"
                         | "checkout_pr_merge_request"
+                        | "checkout.forge.set_auto_merge.request"
+                        | "checkout.github.set_auto_merge.request"
                         | "checkout_commit_request"
                         | "checkout.refresh.request"
                         | "checkout.discard_changes.request"
@@ -5896,6 +5945,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "workspace.base_branch.set.request"
                         | "checkout.diff.get.request"
                         | "checkout.commits.list.request"
+                        | "checkout.worktrees.list.request"
                         | "checkout.commits.file_diff.request"
                         | "subscribe_checkout_diff_request"
                         | "unsubscribe_checkout_diff_request"
@@ -6088,6 +6138,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "terminal.rename.response"
                     | "subscribe_terminal_response"
                     | "kill_terminal_response"
+                    | "close_items_response"
                     | "capture_terminal_response"
                     | "terminal_stream_exit"
                     | "paseo_worktree_list_response"
@@ -6115,6 +6166,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "set_agent_feature_response"
                     | "agent.config.apply.response"
                     | "agent.provider_subagents.list.response"
+                    | "agent.provider_subagents.archive.response"
                     | "agent.provider_subagents.timeline.get.response"
                     | "agent.background_work.list.response"
                     | "agent.background_work.stop.response"
@@ -6209,6 +6261,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_pr_status_response"
                     | "checkout_pr_create_response"
                     | "checkout_pr_merge_response"
+                    | "checkout.forge.set_auto_merge.response"
+                    | "checkout.github.set_auto_merge.response"
                     | "checkout_commit_response"
                     | "checkout.refresh.response"
                     | "checkout.discard_changes.response"
@@ -6221,6 +6275,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "workspace.base_branch.set.response"
                     | "checkout.diff.get.response"
                     | "checkout.commits.list.response"
+                    | "checkout.worktrees.list.response"
                     | "checkout.commits.file_diff.response"
                     | "subscribe_checkout_diff_response"
                     | "checkout_diff_update"
@@ -6575,6 +6630,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommitsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutWorktreesList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommitFileDiff(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::DiffSubscribe(payload) => Some(&payload.request_id),
@@ -6582,9 +6638,12 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::DiffUnsubscribe(_) => None,
         SessionInboundMessage::CheckoutPrCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutPrMerge(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutForgeSetAutoMerge(payload)
+        | SessionInboundMessage::CheckoutGithubSetAutoMerge(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ArchiveProviderSubagents(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
         | SessionInboundMessage::UnarchiveAgent { request_id, .. }
@@ -6653,6 +6712,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::RenameTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::SubscribeTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::KillTerminal(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CloseItems(payload) => Some(&payload.request_id),
         SessionInboundMessage::CaptureTerminal(payload) => Some(&payload.request_id),
         SessionInboundMessage::PaseoWorktreeList(payload) => Some(&payload.request_id),
         SessionInboundMessage::CreatePaseoWorktree(payload) => Some(&payload.request_id),

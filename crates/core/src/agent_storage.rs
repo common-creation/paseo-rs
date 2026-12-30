@@ -638,6 +638,9 @@ pub struct StoredAgentRecord {
     pub background: Option<bool>,
     #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
     pub archived_at: OptionalNullable<String>,
+    /// The provider's subagents that were archived, and when. Only their provider keeps the rest.
+    #[serde(default, skip_serializing_if = "StringRecord::is_empty")]
+    pub archived_subagents: StringRecord,
     #[serde(
         default,
         deserialize_with = "optional_nonnull",
@@ -710,6 +713,8 @@ struct RawStoredAgentRecord {
     background: Option<bool>,
     #[serde(default)]
     archived_at: OptionalNullable<String>,
+    #[serde(default)]
+    archived_subagents: StringRecord,
     #[serde(default, deserialize_with = "optional_nonnull")]
     owner: Option<AgentOwner>,
 }
@@ -764,6 +769,7 @@ impl<'de> Deserialize<'de> for StoredAgentRecord {
             internal: raw.internal,
             background: raw.background,
             archived_at: raw.archived_at,
+            archived_subagents: raw.archived_subagents,
             owner: raw.owner,
         })
     }
@@ -810,6 +816,7 @@ impl StoredAgentRecord {
             internal: None,
             background: None,
             archived_at: OptionalNullable::Missing,
+            archived_subagents: StringRecord::new(),
             owner: None,
         }
     }
@@ -1126,6 +1133,7 @@ fn snapshot_to_record(
         internal,
         background: snapshot.background.then_some(true),
         archived_at: OptionalNullable::Missing,
+        archived_subagents: StringRecord::new(),
         owner: snapshot.owner.clone(),
     }
 }
@@ -1166,6 +1174,9 @@ pub fn merge_stored_agent_snapshot(
     {
         record.archived_at = existing.archived_at.clone();
     }
+    record.archived_subagents = existing
+        .map(|record| record.archived_subagents.clone())
+        .unwrap_or_default();
     record.last_settled_turn_id = existing.and_then(|record| record.last_settled_turn_id.clone());
     if let Some(existing) = existing.filter(|existing| existing.provider == record.provider) {
         record.last_capabilities = existing.last_capabilities.clone();

@@ -188,6 +188,7 @@ pub(crate) fn composer(
     }
     if let Some(attachments) = state.compose.attachments.get(&key)
         && !attachments.is_empty()
+        && !composer::launch::is_terminal(state, &key)
     {
         boxed.push_child(attachment_tray(
             state,
@@ -398,6 +399,7 @@ pub(crate) fn inactive_composer(
     }
     if let Some(attachments) = state.compose.attachments.get(owner)
         && !attachments.is_empty()
+        && !composer::launch::is_terminal(state, owner)
     {
         boxed.push_child(attachment_tray(
             state,
@@ -1405,6 +1407,17 @@ fn placeholder_with_hint(
     }
 }
 
+/// What the text of a New workspace form's terminal is.
+fn terminal_placeholder(state: &State, owner: &ComposerDraftKey) -> Option<String> {
+    let lang = state.settings.lang();
+    composer::launch::is_terminal(state, owner).then(|| {
+        match composer::launch::profile(state, owner) {
+            Some(profile) => crate::i18n::trf(lang, "{0} へのプロンプト", &[&profile.name]),
+            None => tr(lang, "実行するコマンド。空のままなら端末だけを開きます").to_owned(),
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn text_surface(
     state: &State,
@@ -1418,6 +1431,23 @@ fn text_surface(
     live: bool,
 ) -> El {
     let lang = state.settings.lang();
+    if let Some(command) = composer::launch::fixed_command(state, owner) {
+        return row()
+            .key(keys.get("composer-command"))
+            .role("group")
+            .label(command.clone())
+            .w_full()
+            .min_h(46.0)
+            .items_start()
+            .child(
+                text(command)
+                    .font(type_scale::code())
+                    .color(t.foreground_muted)
+                    .selectable(true)
+                    .shrink()
+                    .min_w(0.0),
+            );
+    }
     let kit = theme::composer_kit(t.dark);
     let input_key = state.composer_input_key(owner);
     // The toolbar hangs into the box's padding on both sides; the text does not.
@@ -1437,6 +1467,7 @@ fn text_surface(
     );
     let placeholder = chat
         .and_then(|chat| chat.placeholder)
+        .or_else(|| terminal_placeholder(state, owner))
         .unwrap_or_else(|| placeholder.to_owned());
     let (min_rows, max_rows) = editor_rows.map_or((1, MAX_INPUT_ROWS), |rows| (rows, rows));
     let edit_owner = owner.clone();
@@ -1751,7 +1782,7 @@ fn toolbar(
     live: bool,
 ) -> El {
     let lang = state.settings.lang();
-    if state.chats.plain(owner) {
+    if state.plain_composer(owner) {
         let send = if live {
             primary_disc(state, t, keys.clone())
         } else {
@@ -2557,10 +2588,34 @@ fn primary_disc(state: &State, t: &Theme, keys: Keys) -> El {
             .on_press(interrupt_selected_agent);
     }
     let can_send = composer::can_send(state);
+    let key = state.selected_composer_key();
+    let form = key.as_ref().filter(|_| composer::form_host::shown(state));
+    let terminal = form.is_some_and(|key| composer::launch::is_terminal(state, key));
     let label = if running {
         tr(lang, "送信して指示を追加")
+    } else if terminal {
+        tr(lang, "起動")
+    } else if form.is_some() {
+        tr(lang, "作成")
     } else {
         tr(lang, "メッセージを送信")
+    };
+    // Nothing to type leaves the button as all there is to do, so it says what it does.
+    if form.is_some_and(|key| composer::launch::fixed_command(state, key).is_some()) {
+        return super::action_button(
+            keys.get("send"),
+            label,
+            label,
+            can_send,
+            t.accent,
+            t.accent_foreground,
+            composer::submit,
+        );
+    }
+    let glyph = if form.is_some() && !terminal {
+        &icons::CORNER_DOWN_LEFT
+    } else {
+        &icons::ARROW_UP
     };
     let disc = el()
         .key(keys.get("send"))
@@ -2574,7 +2629,7 @@ fn primary_disc(state: &State, t: &Theme, keys: Keys) -> El {
         .radius(DISC / 2.0)
         .fill(t.accent)
         .opacity(if can_send { 1.0 } else { 0.5 })
-        .child(icon(&icons::ARROW_UP, metrics::ICON_MD).color(t.accent_foreground));
+        .child(icon(glyph, metrics::ICON_MD).color(t.accent_foreground));
     if can_send {
         disc.on_press_tx(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
     } else {

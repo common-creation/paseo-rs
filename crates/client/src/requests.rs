@@ -559,7 +559,23 @@ pub fn list_provider_subagents_request(
     SessionInboundMessage::ListProviderSubagents {
         request_id: request_id.to_owned(),
         parent_agent_id: parent_agent_id.to_owned(),
+        include_archived: None,
     }
+}
+
+pub fn archive_provider_subagents_request(
+    request_id: &str,
+    parent_agent_id: &str,
+    subagent_ids: Vec<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::ArchiveProviderSubagents(Box::new(
+        paseo_protocol::ProviderSubagentsArchiveRequestPayload {
+            request_id: request_id.to_owned(),
+            parent_agent_id: parent_agent_id.to_owned(),
+            subagent_ids: Some(subagent_ids),
+            parent_subagent_id: paseo_protocol::OptionalNullable::Missing,
+        },
+    ))
 }
 
 pub fn agent_timeline_append_request(
@@ -991,6 +1007,15 @@ pub fn checkout_diff_get_request(
 pub fn checkout_commits_list_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
     SessionInboundMessage::CheckoutCommitsList(Box::new(
         paseo_protocol::CheckoutCommitsListRequestPayload {
+            cwd: cwd.to_owned(),
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+pub fn checkout_worktrees_list_request(request_id: &str, cwd: &str) -> SessionInboundMessage {
+    SessionInboundMessage::CheckoutWorktreesList(Box::new(
+        paseo_protocol::CheckoutWorktreesListRequestPayload {
             cwd: cwd.to_owned(),
             request_id: request_id.to_owned(),
         },
@@ -2118,6 +2143,10 @@ mod tests {
         assert_eq!(
             wire(checkout_commits_list_request("r", "/repo")),
             json!({"type":"checkout.commits.list.request","cwd":"/repo","requestId":"r"})
+        );
+        assert_eq!(
+            wire(checkout_worktrees_list_request("r", "/repo")),
+            json!({"type":"checkout.worktrees.list.request","cwd":"/repo","requestId":"r"})
         );
         assert_eq!(
             wire(checkout_commit_file_diff_request(

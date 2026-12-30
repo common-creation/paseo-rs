@@ -743,6 +743,69 @@ impl AgentService {
         }
     }
 
+    /// Upstream `handleCloseItemsRequest`: an agent that cannot be archived stops nothing else.
+    pub(crate) async fn close_items(
+        &self,
+        ctx: &SessionContext,
+        workspace: Arc<crate::services::workspace::WorkspaceService>,
+        request: paseo_protocol::CloseItemsRequestPayload,
+    ) {
+        use futures_util::StreamExt as _;
+        const AT_ONCE: usize = 5;
+
+        let service = self.clone();
+        let agent_ids = request.agent_ids;
+        let ids = agent_ids.clone();
+        // Disconnecting must not leave the rest of the agents open.
+        let archived = caller::spawn(async move {
+            futures_util::stream::iter(ids)
+                .map(|id| {
+                    let service = service.clone();
+                    async move {
+                        let outcome = service.archive_tree(&id, None).await?;
+                        outcome
+                            .archived_at
+                            .ok_or_else(|| format!("Unknown agent '{id}'"))
+                    }
+                })
+                .buffered(AT_ONCE)
+                .collect::<Vec<Result<String, String>>>()
+                .await
+        })
+        .await
+        .unwrap_or_else(|error| vec![Err(error.to_string()); agent_ids.len()]);
+        let (mut agents, mut failed_agents) = (Vec::new(), Vec::new());
+        for (agent_id, result) in agent_ids.into_iter().zip(archived) {
+            match result {
+                Ok(archived_at) => agents.push(paseo_protocol::ClosedAgent {
+                    agent_id,
+                    archived_at,
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, %agent_id, "Failed to archive agent during close_items batch");
+                    failed_agents.push(paseo_protocol::UnclosedAgent { agent_id, error });
+                }
+            }
+        }
+        let mut terminals = Vec::new();
+        for terminal_id in request.terminal_ids {
+            crate::services::terminal::close_terminal(ctx, &workspace, &terminal_id).await;
+            terminals.push(paseo_protocol::ClosedTerminal {
+                terminal_id,
+                success: true,
+            });
+        }
+        ctx.send_session(SessionOutboundMessage::CloseItemsResponse {
+            payload: Box::new(paseo_protocol::CloseItemsResponsePayload {
+                agents,
+                failed_agents,
+                terminals,
+                request_id: request.request_id,
+            }),
+        })
+        .await;
+    }
+
     /// Brings an archived agent back and loads nothing. Its session opens when something needs it.
     pub(crate) async fn unarchive_agent(
         &self,

@@ -1393,19 +1393,24 @@ pub(crate) fn terminal_input(
     }
 }
 
+/// Ends a terminal, and this connection's streams of it.
+pub(crate) async fn close_terminal(ctx: &SessionContext, workspace: &WorkspaceService, id: &str) {
+    workspace.terminals().kill(id).await;
+    // Upstream detaches this connection's streams before it kills, so their exit comes first.
+    let _ = tokio::time::timeout(STREAM_EXIT_WAIT, async {
+        while streams(ctx).streams_terminal(id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 pub(crate) async fn kill_terminal(
     ctx: &SessionContext,
     workspace: &WorkspaceService,
     request: KillTerminalRequestPayload,
 ) {
-    workspace.terminals().kill(&request.terminal_id).await;
-    // Upstream detaches this connection's streams before it kills, so their exit comes first.
-    let _ = tokio::time::timeout(STREAM_EXIT_WAIT, async {
-        while streams(ctx).streams_terminal(&request.terminal_id) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    close_terminal(ctx, workspace, &request.terminal_id).await;
     ctx.send_session(SessionOutboundMessage::KillTerminalResponse {
         payload: Box::new(KillTerminalResponsePayload {
             terminal_id: request.terminal_id,

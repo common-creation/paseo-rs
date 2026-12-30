@@ -630,6 +630,7 @@ impl SubscriptionRegistry {
 pub(crate) struct DeliveryCapabilities {
     pub(crate) plugin_binary_payloads: bool,
     pub(crate) background_agents: bool,
+    pub(crate) provider_subagent_archive: bool,
     pub(crate) agent_active_turn_behaviors: bool,
     pub(crate) selective_agent_timeline: bool,
     pub(crate) explicit_event_subscriptions: bool,
@@ -1566,6 +1567,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::ProjectGithubClone(_)
         | SessionInboundMessage::CreatePaseoWorktree(_)
         | SessionInboundMessage::PaseoWorktreeArchive(_)
+        | SessionInboundMessage::CloseItems(_)
         | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
@@ -1703,6 +1705,7 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutRefresh { .. }
         | SessionInboundMessage::CheckoutDiffGet(_)
         | SessionInboundMessage::CheckoutCommitsList(_)
+        | SessionInboundMessage::CheckoutWorktreesList(_)
         | SessionInboundMessage::CheckoutCommitFileDiff(_)
         | SessionInboundMessage::SubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
@@ -1792,8 +1795,11 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::RenameTerminal(_)
         | SessionInboundMessage::TerminalInput(_)
         | SessionInboundMessage::KillTerminal(_)
+        | SessionInboundMessage::ArchiveProviderSubagents(_)
         | SessionInboundMessage::CheckoutPrCreate(_)
         | SessionInboundMessage::CheckoutPrMerge(_)
+        | SessionInboundMessage::CheckoutForgeSetAutoMerge(_)
+        | SessionInboundMessage::CheckoutGithubSetAutoMerge(_)
         | SessionInboundMessage::CheckoutCommit(_)
         | SessionInboundMessage::CheckoutSwitchBranch(_)
         | SessionInboundMessage::StashSave(_)
@@ -1889,6 +1895,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::UnsubscribeTerminal(_) => "unsubscribe_terminal_request",
         SessionInboundMessage::TerminalInput(_) => "terminal_input",
         SessionInboundMessage::KillTerminal(_) => "kill_terminal_request",
+        SessionInboundMessage::CloseItems(_) => "close_items_request",
         SessionInboundMessage::CaptureTerminal(_) => "capture_terminal_request",
         SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
         SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
@@ -1921,6 +1928,9 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::SendAgentMessage(_) => "send_agent_message_request",
         SessionInboundMessage::ResumeAgent(_) => "resume_agent_request",
         SessionInboundMessage::RefreshAgent(_) => "refresh_agent_request",
+        SessionInboundMessage::ArchiveProviderSubagents(_) => {
+            "agent.provider_subagents.archive.request"
+        }
         SessionInboundMessage::ListProviderSubagents { .. } => {
             "agent.provider_subagents.list.request"
         }
@@ -2010,6 +2020,12 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::GithubSearch(_) => "github_search_request",
         SessionInboundMessage::CheckoutPrCreate(_) => "checkout_pr_create_request",
         SessionInboundMessage::CheckoutPrMerge(_) => "checkout_pr_merge_request",
+        SessionInboundMessage::CheckoutForgeSetAutoMerge(_) => {
+            "checkout.forge.set_auto_merge.request"
+        }
+        SessionInboundMessage::CheckoutGithubSetAutoMerge(_) => {
+            "checkout.github.set_auto_merge.request"
+        }
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
         SessionInboundMessage::CheckoutRefresh { .. } => "checkout.refresh.request",
         SessionInboundMessage::CheckoutSwitchBranch(_) => "checkout_switch_branch_request",
@@ -2022,6 +2038,7 @@ pub(crate) fn inbound_message_type(message: &SessionInboundMessage) -> &'static 
         SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
         SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
         SessionInboundMessage::CheckoutCommitsList(_) => "checkout.commits.list.request",
+        SessionInboundMessage::CheckoutWorktreesList(_) => "checkout.worktrees.list.request",
         SessionInboundMessage::CheckoutCommitFileDiff(_) => "checkout.commits.file_diff.request",
         SessionInboundMessage::SubscribeCheckoutDiffRequest(_) => "subscribe_checkout_diff_request",
         SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => {
@@ -2219,6 +2236,7 @@ pub(crate) fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str
         SessionInboundMessage::ImportAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ArchiveProviderSubagents(payload) => Some(&payload.request_id),
         SessionInboundMessage::DeleteAgent { request_id, .. }
         | SessionInboundMessage::ArchiveAgent { request_id, .. }
         | SessionInboundMessage::UnarchiveAgent { request_id, .. }
@@ -2758,6 +2776,12 @@ fn request_handler(
         SessionInboundMessage::KillTerminal(payload) => {
             crate::services::terminal::kill_terminal(&ctx, &services.workspace, *payload).await;
         }
+        SessionInboundMessage::CloseItems(payload) => {
+            services
+                .agent
+                .close_items(&ctx, services.workspace.clone(), *payload)
+                .await;
+        }
         SessionInboundMessage::CaptureTerminal(payload) => {
             crate::services::terminal::capture_terminal(&ctx, &services.workspace, *payload)
                 .await;
@@ -2766,6 +2790,12 @@ fn request_handler(
             services
                 .workspace
                 .handle_paseo_worktree_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CheckoutWorktreesList(payload) => {
+            services
+                .workspace
+                .handle_git_worktree_list(&ctx, *payload)
                 .await;
         }
         SessionInboundMessage::CreatePaseoWorktree(payload) => {
@@ -3415,6 +3445,18 @@ fn request_handler(
                 .handle_pr_merge(&ctx, payload)
                 .await;
         }
+        SessionInboundMessage::CheckoutForgeSetAutoMerge(payload) => {
+            let git = services.workspace.git();
+            let payload = git.handle_set_auto_merge(payload).await;
+            ctx.send_session(SessionOutboundMessage::CheckoutForgeSetAutoMergeResponse { payload })
+                .await;
+        }
+        SessionInboundMessage::CheckoutGithubSetAutoMerge(payload) => {
+            let git = services.workspace.git();
+            let payload = git.handle_set_auto_merge(payload).await;
+            ctx.send_session(SessionOutboundMessage::CheckoutGithubSetAutoMergeResponse { payload })
+                .await;
+        }
         SessionInboundMessage::CheckoutCommit(payload) => {
             let selection = services
                 .agent
@@ -3997,14 +4039,19 @@ fn request_handler(
         SessionInboundMessage::ListProviderSubagents {
             request_id,
             parent_agent_id,
+            include_archived,
         } => {
             ctx.send_session(
                 services
                     .agent
-                    .list_children(request_id, parent_agent_id)
+                    .list_children(request_id, parent_agent_id, include_archived == Some(true))
                     .await,
             )
             .await;
+        }
+        SessionInboundMessage::ArchiveProviderSubagents(payload) => {
+            ctx.send_session(services.agent.archive_children(*payload).await)
+                .await;
         }
         SessionInboundMessage::FetchProviderSubagentTimeline {
             request_id,
@@ -4380,6 +4427,7 @@ mod subscription_ownership_tests {
             SessionInboundMessage::ListProviderSubagents {
                 request_id: "list".into(),
                 parent_agent_id: "a".into(),
+                include_archived: None,
             },
             SessionInboundMessage::FetchProviderSubagentTimeline {
                 request_id: "timeline".into(),

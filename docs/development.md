@@ -260,7 +260,7 @@ The bundles are for local use: built for the host architecture, not notarized, a
 
 ### State home
 
-The desktop takes `--home <path>` or `--home=<path>` ahead of `PASEO_HOME` (including a value imported from the login shell). Both use the same resolver, expanding `~` and `~/` and resolving relative paths from the working directory. The default is `~/.paseo`, shared with upstream Paseo. The desktop connects to a daemon already running for that home or starts an in-process daemon there. Quit the app before launching it with a different home. For example, use either command:
+The desktop takes `--home <path>` or `--home=<path>` ahead of `PASEO_HOME` (including a value imported from the login shell). Both use the same resolver, expanding `~` and `~/` and resolving relative paths from the working directory. The default is `~/.paseo`, shared with upstream Paseo. The desktop connects to a daemon already running for that home or starts one there in a process of its own. Quit the app before launching it with a different home. For example, use either command:
 
 ```sh
 open -a Paseo.rs --args --home /tmp/paseo-rs-demo
@@ -298,7 +298,8 @@ The release bundle excludes the test-only tooling feature. Use the debug bundle 
 
 On macOS and Linux, the desktop app reads the login shell environment once before
 starting the live bridge. This lets the managed daemon find Claude on the shell's
-PATH when launched from Finder. Provider and launch overrides take precedence.
+PATH, and lets plugins find `node` and Git features find `gh`, when launched
+from Finder. Provider and launch overrides take precedence.
 The packaged macOS launcher exports `PASEO_SHELL_ENV_IMPORTED=1` after its
 probe, even on failure, so the desktop binary skips a second attempt. Direct
 launches without this marker run the probe in process.

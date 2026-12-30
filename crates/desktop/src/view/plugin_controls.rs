@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::composer::{PillParts, control_pill, labelled_width, palette, toolbar_button};
+use super::new_workspace::picker_trigger;
 use super::plugin_pills::component;
-use super::workspace::picker_trigger;
 use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::plugin_composer::OpenControl;

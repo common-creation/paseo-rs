@@ -1321,7 +1321,13 @@ fn project_avatar(key: &str, name: &str, size: f32) -> El {
 }
 
 /// A project's uploaded icon once the displayed host sent it, else its letter avatar.
-fn project_icon(state: &State, server_id: &str, id: &str, avatar_key: &str, name: &str) -> El {
+pub(super) fn project_icon(
+    state: &State,
+    server_id: &str,
+    id: &str,
+    avatar_key: &str,
+    name: &str,
+) -> El {
     sized_project_icon(state, server_id, id, avatar_key, name, 16.0)
 }
 

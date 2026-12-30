@@ -150,6 +150,7 @@ async fn a_scope_hides_the_rest_of_the_daemon() {
         json!({"type":"fetch_workspace_request","workspaceId":ids[1][1]}),
         json!({"type":"project.rename.request","projectId":ids[1][0],"customName":"x"}),
         json!({"type":"kill_terminal_request","terminalId":ids[1][2]}),
+        json!({"type":"close_items_request","terminalIds":[ids[0][2],ids[1][2]]}),
         json!({"type":"schedule/pause","scheduleId":ids[1][3]}),
         json!({"type":"workspace.create.request","source":{"kind":"directory","path":b}}),
         json!({"type":"workspace.create.request","source":{"kind":"managed_directory"}}),

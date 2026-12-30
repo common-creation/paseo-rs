@@ -34,9 +34,6 @@ const AUTO_SCROLL_INTERVAL: f64 = 0.05;
 /// After the terminal connection drops, the list is watched again this much later.
 const RETRY_DELAY: f64 = 3.0;
 
-/// Upstream `PROMPT_SENTINEL`.
-const PROMPT_SENTINEL: &str = "{{{prompt}}}";
-
 /// The element key of a terminal's view, which takes keyboard focus.
 pub(crate) fn view_key(terminal_id: &str) -> String {
     format!("terminal-view-{terminal_id}")
@@ -1269,6 +1266,8 @@ pub(crate) struct Profile {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    /// The provider whose icon it shows.
+    pub icon: Option<String>,
 }
 
 /// The host's profiles as JSON: the built-ins while `terminalProfiles` is absent, while `[]`
@@ -1279,14 +1278,26 @@ pub(crate) fn profile_values(config: Option<&Value>) -> Vec<Value> {
         .cloned()
         .unwrap_or_else(|| {
             [
-                ("claude", "Claude Code", PROMPT_SENTINEL.to_owned()),
-                ("codex", "Codex", PROMPT_SENTINEL.to_owned()),
+                (
+                    "claude",
+                    "Claude Code",
+                    crate::terminal_profiles::PROMPT_SENTINEL.to_owned(),
+                ),
+                (
+                    "codex",
+                    "Codex",
+                    crate::terminal_profiles::PROMPT_SENTINEL.to_owned(),
+                ),
                 (
                     "opencode",
                     "OpenCode",
-                    format!("--prompt={PROMPT_SENTINEL}"),
+                    format!("--prompt={}", crate::terminal_profiles::PROMPT_SENTINEL),
                 ),
-                ("pi", "Pi", PROMPT_SENTINEL.to_owned()),
+                (
+                    "pi",
+                    "Pi",
+                    crate::terminal_profiles::PROMPT_SENTINEL.to_owned(),
+                ),
             ]
             .into_iter()
             .map(|(id, name, arg)| {
@@ -1314,29 +1325,16 @@ pub(crate) fn profiles(config: Option<&Value>) -> Vec<Profile> {
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect(),
+                icon: text("icon"),
             })
         })
+        .map(crate::terminal_profiles::adopt_prompt)
         .collect()
 }
 
-/// What a profile spawns when launched with no prompt (upstream `resolveTerminalProfileLaunch`
-/// with `""`): prompt-only arguments are dropped and the sentinel elsewhere becomes empty.
+/// What a profile spawns when launched with no prompt.
 pub(crate) fn launch_args(profile: &Profile) -> (String, Vec<String>) {
-    let prompt_only = |arg: &str| {
-        arg == PROMPT_SENTINEL
-            || arg
-                .find('=')
-                .is_some_and(|at| at > 0 && &arg[at + 1..] == PROMPT_SENTINEL)
-    };
-    (
-        profile.command.replace(PROMPT_SENTINEL, ""),
-        profile
-            .args
-            .iter()
-            .filter(|arg| !prompt_only(arg))
-            .map(|arg| arg.replace(PROMPT_SENTINEL, ""))
-            .collect(),
-    )
+    crate::terminal_profiles::resolve(profile, "")
 }
 
 /// One search match in a terminal's buffer.
@@ -1459,6 +1457,10 @@ pub(crate) struct Terminals {
     focused: Option<String>,
     /// Workspaces with a creation in flight.
     creating: HashSet<String>,
+    /// What to start in workspaces that the New workspace form made, once they are listed.
+    launches: HashMap<String, Launch>,
+    /// What to type in such a terminal once it is there.
+    launch_inputs: HashMap<String, String>,
     /// Terminals whose tab was closed: a list that still has them does not reopen them.
     killed: HashSet<String>,
     retry_at: Option<f64>,
@@ -1728,6 +1730,67 @@ pub(crate) fn create(state: &mut State, profile: Option<&Profile>) {
         state.terminals.creating.insert(workspace_id);
     } else {
         crate::sidebar_archive::toast(state, tr(lang, "ホストが接続されていません"));
+    }
+}
+
+/// A terminal that a new workspace starts with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Launch {
+    pub name: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    /// A command line for the shell.
+    pub input: Option<String>,
+}
+
+/// Starts a terminal in `workspace_id` as soon as the directory lists it.
+pub(crate) fn launch(state: &mut State, workspace_id: &str, launch: Launch) {
+    let launches = &mut state.terminals.launches;
+    launches.insert(workspace_id.to_owned(), launch);
+    start_launches(state);
+}
+
+/// Creates the terminals of the workspaces listed by now, whether they are shown or not.
+pub(crate) fn start_launches(state: &mut State) {
+    if state.terminals.launches.is_empty() {
+        return;
+    }
+    let listed: Vec<_> = state
+        .workspaces
+        .iter()
+        .filter(|workspace| state.terminals.launches.contains_key(&workspace.id))
+        .map(|workspace| {
+            let server_id = (!workspace.server_id.is_empty()).then(|| workspace.server_id.clone());
+            (server_id, workspace.id.clone(), workspace.path.clone())
+        })
+        .collect();
+    for (server_id, workspace_id, cwd) in listed {
+        let Some(launch) = state.terminals.launches.remove(&workspace_id) else {
+            continue;
+        };
+        let sent = send(
+            state,
+            TerminalCommand::Create {
+                server_id,
+                workspace_id: workspace_id.clone(),
+                cwd,
+                name: launch.name,
+                command: launch.command,
+                args: launch.args,
+                default_colors: Some(theme_colors(state)),
+                size: None,
+            },
+        );
+        if !sent {
+            let message = tr(state.settings.lang(), "ホストが接続されていません");
+            crate::sidebar_archive::toast(state, message);
+            continue;
+        }
+        if let Some(input) = launch.input {
+            let inputs = &mut state.terminals.launch_inputs;
+            inputs.insert(workspace_id.clone(), input);
+        }
+        state.terminals.creating.insert(workspace_id);
     }
 }
 
@@ -2389,9 +2452,15 @@ pub(crate) fn apply(state: &mut State, event: TerminalEvent, now: f64, tx: &mut 
             result,
         } => {
             state.terminals.creating.remove(&workspace_id);
+            let input = state.terminals.launch_inputs.remove(&workspace_id);
             match result {
                 Ok(terminal) => {
                     let terminal_id = terminal.id.clone();
+                    if let Some(input) = input {
+                        let data = format!("{input}\r");
+                        let terminal_id = terminal_id.clone();
+                        send(state, TerminalCommand::Input { terminal_id, data });
+                    }
                     let list = state
                         .terminals
                         .lists
@@ -3869,6 +3938,7 @@ mod tests {
             name: "X".into(),
             command: "echo".into(),
             args: vec!["-n".into(), "say {{{prompt}}}".into()],
+            icon: None,
         };
         assert_eq!(
             launch_args(&custom),

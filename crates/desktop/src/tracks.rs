@@ -46,6 +46,8 @@ pub(crate) struct Features {
     pub timeline: bool,
     /// Children name the subagent that started them.
     nesting: bool,
+    /// The daemon keeps provider children archived.
+    archive: bool,
     pub stop: bool,
     pub detach: bool,
 }
@@ -58,16 +60,104 @@ struct Parent {
     // A present key with no error means the request is in flight.
     stops: HashMap<String, Option<String>>,
     detaches: HashMap<ChildKey, Option<String>>,
-    /// Finished provider children archived from the list. The provider keeps their record.
+    /// Finished provider children taken off the list of a daemon that cannot archive them.
     dismissed: HashSet<String>,
+    /// Provider children being archived, hidden until the daemon answers.
+    archiving: HashSet<String>,
     archive: Option<ArchiveFinished>,
 }
 
 impl Parent {
     /// A child that runs again comes back to the list it was archived from.
     fn show_running(&mut self, row: &ProviderSubagentDescriptor) {
-        if row.status == ProviderSubagentStatus::Running {
+        if row.archived_at.is_some() {
+            self.archiving.remove(&row.id);
+        } else if row.status == ProviderSubagentStatus::Running {
+            self.archiving.remove(&row.id);
             self.dismissed.remove(&row.id);
+        }
+    }
+
+    fn put_provider(&mut self, row: ProviderSubagentDescriptor) {
+        self.show_running(&row);
+        match self.providers.iter_mut().find(|old| old.id == row.id) {
+            Some(old) => *old = row,
+            None => self.providers.push(row),
+        }
+    }
+
+    /// Takes the active children of a daemon's list. It leaves out the archived ones, which an
+    /// open tab still names.
+    fn replace_providers(&mut self, rows: Vec<ProviderSubagentDescriptor>) {
+        let listed: HashSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+        let old = std::mem::take(&mut self.providers);
+        let (known, kept): (Vec<_>, Vec<_>) =
+            old.into_iter().partition(|row| listed.contains(&row.id));
+        self.providers = kept
+            .into_iter()
+            .filter(|row| row.archived_at.is_some() || self.archiving.contains(&row.id))
+            .collect();
+        for mut row in rows {
+            // A list read before the archive may arrive after it.
+            if let Some(old) = known.iter().find(|old| old.id == row.id)
+                && row.status != ProviderSubagentStatus::Running
+                && old.updated_at == row.updated_at
+            {
+                row.archived_at = row.archived_at.or_else(|| old.archived_at.clone());
+            }
+            self.put_provider(row);
+        }
+    }
+
+    /// Takes what a history page says of its child (upstream `mergeTimelineDescriptor`).
+    fn merge_provider(&mut self, row: ProviderSubagentDescriptor) {
+        use ProviderSubagentStatus::Running;
+        if let Some(old) = self.providers.iter().find(|old| old.id == row.id) {
+            let stale = match row.updated_at.cmp(&old.updated_at) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => match (&old.archived_at, &row.archived_at) {
+                    (None, Some(_)) => old.status == Running,
+                    (Some(_), None) => row.status != Running,
+                    _ => false,
+                },
+            };
+            if stale {
+                return;
+            }
+        }
+        self.put_provider(row);
+    }
+
+    /// Shows the children again that the daemon did not archive. `failed` counts them as
+    /// failures; otherwise they still run. True if a bulk archive asked for them.
+    fn settle_providers(&mut self, asked: &[String], failed: bool) -> bool {
+        for id in asked {
+            self.archiving.remove(id);
+        }
+        let Some(archive) = &mut self.archive else {
+            return false;
+        };
+        let before = archive.providers.len();
+        archive.providers.retain(|id| !asked.contains(id));
+        let settled = before - archive.providers.len();
+        if settled == 0 {
+            return false;
+        }
+        archive.failed += if failed { settled } else { 0 };
+        self.close_archive();
+        true
+    }
+
+    /// Ends a bulk archive that has nothing left to wait for, unless it has failures to retry.
+    fn close_archive(&mut self) {
+        if let Some(archive) = &mut self.archive
+            && !archive.running()
+        {
+            archive.total = archive.failed;
+            if archive.failed == 0 {
+                self.archive = None;
+            }
         }
     }
 }
@@ -90,15 +180,17 @@ pub(crate) struct ArchiveFinished {
     pub total: usize,
     pub failed: usize,
     pending: HashSet<ChildKey>,
+    /// The provider children among them.
+    providers: HashSet<String>,
 }
 
 impl ArchiveFinished {
     pub(crate) fn running(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.providers.is_empty()
     }
 
     pub(crate) fn completed(&self) -> usize {
-        self.total - self.pending.len()
+        self.total - self.pending.len() - self.providers.len()
     }
 }
 
@@ -170,6 +262,8 @@ impl ChildMeta {
 #[derive(Clone)]
 pub(crate) struct ChildRow {
     pub id: String,
+    /// The agent it belongs to.
+    pub parent: String,
     pub title: String,
     pub status: &'static str,
     pub provider: bool,
@@ -245,6 +339,7 @@ fn provider_row(lang: Lang, row: &ProviderSubagentDescriptor) -> ChildRow {
     let title = label(&row.title);
     ChildRow {
         id: row.id.clone(),
+        parent: row.parent_agent_id.clone(),
         title: description
             .or(title)
             .unwrap_or_else(|| tr(lang, "Claude サブエージェント"))
@@ -444,6 +539,7 @@ impl State {
                 let remote = !host.is_empty() && host != map_host;
                 ChildRow {
                     id: agent.id.clone(),
+                    parent: parent.id.clone(),
                     title: agent.title.clone(),
                     provider: false,
                     subtitle: self.child_facts(agent, remote),
@@ -476,9 +572,11 @@ impl State {
             .get(parent)
             .into_iter()
             .flat_map(|p| {
-                p.providers
-                    .iter()
-                    .filter(|row| !p.dismissed.contains(&row.id))
+                p.providers.iter().filter(|row| {
+                    row.archived_at.is_none()
+                        && !p.archiving.contains(&row.id)
+                        && !p.dismissed.contains(&row.id)
+                })
             })
             .filter(move |row| !nesting || row.parent_subagent_id.as_deref() == owner)
             .map(|row| provider_row(self.settings.lang(), row))
@@ -490,15 +588,41 @@ impl State {
             .filter(|_| self.tracks.features.nesting)
     }
 
-    /// Takes the finished children of a provider subagent off its list.
+    /// Archives provider children, hiding them at once. A daemon that cannot archive them only
+    /// has them taken off the list. False if the request could not be sent.
+    fn archive_providers(&mut self, parent: &str, children: Vec<String>) -> bool {
+        if children.is_empty() {
+            return true;
+        }
+        let archives = self.tracks.features.archive;
+        let sent = !archives
+            || self.send_track(TrackCommand::Archive {
+                parent: parent.to_owned(),
+                children: children.clone(),
+            });
+        let entry = self.tracks.parents.entry(parent.to_owned()).or_default();
+        if !archives {
+            entry.dismissed.extend(children);
+        } else if sent {
+            entry.archiving.extend(children);
+        }
+        sent
+    }
+
+    /// Archives one finished provider child.
+    pub(crate) fn archive_provider_child(&mut self, parent: &str, id: &str) {
+        self.archive_providers(parent, vec![id.to_owned()]);
+        self.reconcile_track_menu();
+    }
+
+    /// Archives the finished children of a provider subagent.
     pub(crate) fn archive_nested_children(&mut self, parent: &str, id: &str) {
         let finished: Vec<_> = self
             .nested_rows(parent, id)
             .filter(|row| row.finished)
             .map(|row| row.id)
             .collect();
-        let entry = self.tracks.parents.entry(parent.to_owned()).or_default();
-        entry.dismissed.extend(finished);
+        self.archive_providers(parent, finished);
         self.reconcile_track_menu();
     }
 
@@ -554,7 +678,7 @@ impl State {
             meta.checks = pull_request.checks;
         }
         if let Some(diff) = &workspace.diff_stat {
-            meta.diff = Some(diff.clone());
+            meta.diff = Some(*diff);
         }
         (!meta.is_empty()).then_some(meta)
     }
@@ -636,8 +760,8 @@ impl State {
         self.reconcile_track_menu();
     }
 
-    /// Archives every finished child on the displayed host: provider rows leave the list,
-    /// agents are archived one by one. Another host's children are archived individually,
+    /// Archives every finished child on the displayed host: provider rows in one request,
+    /// agents one by one. Another host's children are archived individually,
     /// because its cached directory is not live enough to bulk-archive safely.
     pub(crate) fn archive_finished_children(&mut self) {
         if self
@@ -661,13 +785,22 @@ impl State {
                     .is_ok()
             });
         let parent = self.selected_agent.clone();
+        let provider: Vec<String> = provider.into_iter().map(|row| row.id).collect();
+        let provider_sent = self.archive_providers(&parent, provider.clone());
+        let awaited = self.tracks.features.archive && !provider.is_empty();
+        let mut failed = if sent { 0 } else { local_ids.len() };
+        if !provider_sent {
+            failed += provider.len();
+        }
         let entry = self.tracks.parents.entry(parent).or_default();
-        entry
-            .dismissed
-            .extend(provider.into_iter().map(|row| row.id));
-        entry.archive = (!local_ids.is_empty()).then(|| ArchiveFinished {
+        entry.archive = (awaited || !local_ids.is_empty()).then(|| ArchiveFinished {
             total,
-            failed: if sent { 0 } else { local_ids.len() },
+            failed,
+            providers: if awaited && provider_sent {
+                provider.into_iter().collect()
+            } else {
+                HashSet::new()
+            },
             pending: if sent {
                 local_ids
                     .iter()
@@ -749,12 +882,7 @@ impl State {
             if archive.pending.remove(&key) {
                 bulk = true;
                 archive.failed += usize::from(error.is_some());
-                if archive.pending.is_empty() {
-                    archive.total = archive.failed;
-                    if archive.failed == 0 {
-                        parent.archive = None;
-                    }
-                }
+                parent.close_archive();
             }
         }
         match error {
@@ -1174,6 +1302,13 @@ impl State {
                 self.tracks.parents.entry(parent).or_default().work_error = error
             }
             TrackCommand::List(_) => {}
+            TrackCommand::Archive { parent, children } => {
+                let entry = self.tracks.parents.entry(parent).or_default();
+                let bulk = entry.settle_providers(&children, error.is_some());
+                if let Some(error) = error.filter(|_| !bulk) {
+                    crate::sidebar_archive::toast(self, error);
+                }
+            }
             TrackCommand::Timeline {
                 parent,
                 child,
@@ -1202,6 +1337,7 @@ impl State {
                 detach,
                 projected,
                 nesting,
+                archive,
             } => {
                 self.tracks.features = Features {
                     provider,
@@ -1210,32 +1346,45 @@ impl State {
                     stop: background && stop,
                     timeline: provider && projected,
                     nesting: provider && nesting,
+                    archive: provider && archive,
                 };
                 self.refresh_tracks();
             }
             TrackEvent::Providers { parent, rows } => {
                 let entry = self.tracks.parents.entry(parent.clone()).or_default();
-                for row in &rows {
-                    entry.show_running(row);
-                }
-                entry.providers = rows;
+                entry.replace_providers(rows);
                 self.update_children(&parent);
             }
-            TrackEvent::Upsert(row) => {
+            TrackEvent::Upsert(mut row) => {
                 let parent = row.parent_agent_id.clone();
                 let entry = self.tracks.parents.entry(parent.clone()).or_default();
-                entry.show_running(&row);
-                let rows = &mut entry.providers;
-                if let Some(old) = rows.iter_mut().find(|r| r.id == row.id) {
-                    *old = row;
-                } else {
-                    rows.push(row);
+                // Only running again brings an archived child back.
+                if row.status != ProviderSubagentStatus::Running
+                    && let Some(old) = entry.providers.iter().find(|old| old.id == row.id)
+                {
+                    row.archived_at = row.archived_at.or_else(|| old.archived_at.clone());
                 }
+                entry.put_provider(row);
                 self.update_children(&parent);
+            }
+            TrackEvent::Archived {
+                parent,
+                asked,
+                archived,
+            } => {
+                let entry = self.tracks.parents.entry(parent).or_default();
+                for done in archived {
+                    let mut rows = entry.providers.iter_mut();
+                    if let Some(row) = rows.find(|row| row.id == done.subagent_id) {
+                        row.archived_at = Some(done.archived_at);
+                    }
+                }
+                entry.settle_providers(&asked, false);
             }
             TrackEvent::Remove { parent, child } => {
                 if let Some(p) = self.tracks.parents.get_mut(&parent) {
                     p.providers.retain(|r| r.id != child);
+                    p.archiving.remove(&child);
                 }
                 self.update_children(&parent);
             }
@@ -1258,6 +1407,7 @@ impl State {
             TrackEvent::Page {
                 parent,
                 child,
+                descriptor,
                 before,
                 epoch,
                 first,
@@ -1266,6 +1416,11 @@ impl State {
                 reset,
                 entries,
             } => {
+                if let Some(row) = descriptor {
+                    let entry = self.tracks.parents.entry(parent.clone()).or_default();
+                    entry.merge_provider(*row);
+                    self.update_children(&parent);
+                }
                 let key = (parent, child);
                 let Some(c) = self
                     .tracks

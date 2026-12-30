@@ -216,6 +216,10 @@ pub struct GitPr {
     pub methods: Vec<PrMethod>,
     pub preferred: Option<PrMethod>,
     pub requires_sync: bool,
+    /// Methods auto-merge can be enabled with now, in menu order.
+    pub auto_merge_methods: Vec<PrMethod>,
+    pub auto_merge_enabled: bool,
+    pub can_disable_auto_merge: bool,
 }
 
 /// The git facts the header's git actions read from the descriptor and checkout status.
@@ -655,6 +659,9 @@ pub enum ShellMenu {
     WorkspaceProject,
     WorkspaceHost,
     WorkspaceRef,
+    WorkspaceWorktree,
+    WorkspaceIsolation,
+    WorkspaceLaunch,
     SidebarDisplay,
     /// The header's "…" workspace menu.
     Workspace,
@@ -731,6 +738,8 @@ pub enum GitAction {
     CreatePr,
     ViewPr,
     MergePr(PrMethod),
+    EnableAutoMerge(PrMethod),
+    DisableAutoMerge,
     Commit,
     Pull,
     Push,
@@ -751,6 +760,9 @@ pub enum GitRequest {
     StashPop(u32),
     CreatePr,
     MergePr(PrMethod),
+    /// Enables auto-merge with a method, or disables it without one. `legacy` uses the RPC of
+    /// hosts without `checkoutForgeSetAutoMerge`.
+    SetAutoMerge { method: Option<PrMethod>, legacy: bool },
     Commit,
     Pull,
     Push,
@@ -774,6 +786,9 @@ impl GitRequest {
             Self::StashPop(_) => GitAction::Branch(BranchStep::Pop),
             Self::CreatePr => GitAction::CreatePr,
             Self::MergePr(method) => GitAction::MergePr(*method),
+            Self::SetAutoMerge { method, .. } => {
+                method.map_or(GitAction::DisableAutoMerge, GitAction::EnableAutoMerge)
+            }
             Self::Commit => GitAction::Commit,
             Self::Pull => GitAction::Pull,
             Self::Push => GitAction::Push,
@@ -795,6 +810,10 @@ impl GitAction {
             Self::MergePr(PrMethod::Squash) => "merge-pr-squash",
             Self::MergePr(PrMethod::Merge) => "merge-pr-merge",
             Self::MergePr(PrMethod::Rebase) => "merge-pr-rebase",
+            Self::EnableAutoMerge(PrMethod::Squash) => "enable-pr-auto-merge-squash",
+            Self::EnableAutoMerge(PrMethod::Merge) => "enable-pr-auto-merge-merge",
+            Self::EnableAutoMerge(PrMethod::Rebase) => "enable-pr-auto-merge-rebase",
+            Self::DisableAutoMerge => "disable-pr-auto-merge",
             Self::Commit => "commit",
             Self::Pull => "pull",
             Self::Push => "push",
@@ -815,6 +834,11 @@ impl GitAction {
             Self::MergePr(PrMethod::Squash) => "PRをマージ（スカッシュ）",
             Self::MergePr(PrMethod::Merge) => "PRをマージ（マージ）",
             Self::MergePr(PrMethod::Rebase) => "PRをマージ（リベース）",
+            Self::EnableAutoMerge(PrMethod::Squash) => "自動マージ（スカッシュ）",
+            Self::EnableAutoMerge(PrMethod::Merge) => "自動マージ（マージ）",
+            Self::EnableAutoMerge(PrMethod::Rebase) => "自動マージ（リベース）",
+            // As upstream does, the action that turns auto-merge off is named after its state.
+            Self::DisableAutoMerge => "自動マージが有効になりました",
             Self::Commit => "コミット",
             Self::Pull => "プル",
             Self::Push => "プッシュ",
@@ -831,6 +855,8 @@ impl GitAction {
             Self::CreatePr => "PRを作成中...",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRをマージ中...",
+            Self::EnableAutoMerge(_) => "自動マージを有効にしています...",
+            Self::DisableAutoMerge => "自動マージを無効にしています...",
             Self::Commit => "コミット中...",
             Self::Pull => "プル中...",
             Self::Push => "プッシュ中...",
@@ -847,6 +873,8 @@ impl GitAction {
             Self::CreatePr => "PRが作成されました",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRがマージされました",
+            Self::EnableAutoMerge(_) => "自動マージが有効になりました",
+            Self::DisableAutoMerge => "自動マージが無効になりました",
             Self::Commit => "コミットしました",
             Self::Pull => "プルしました",
             Self::Push => "プッシュしました",
@@ -864,6 +892,8 @@ impl GitAction {
             Self::CreatePr => "PRの作成に失敗しました",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRのマージに失敗しました",
+            Self::EnableAutoMerge(_) => "自動マージの有効化に失敗しました",
+            Self::DisableAutoMerge => "自動マージの無効化に失敗しました",
             Self::Commit => "コミットに失敗しました",
             Self::Pull => "プルに失敗しました",
             Self::Push => "プッシュに失敗しました",

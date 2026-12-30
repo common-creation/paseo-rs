@@ -769,6 +769,21 @@ impl SidebarRequests {
                     merge_method,
                 },
             )),
+            GitRequest::SetAutoMerge { method, legacy } => {
+                let payload = Box::new(
+                    paseo_protocol::checkout::CheckoutSetAutoMergeRequestPayload {
+                        cwd: cwd.clone(),
+                        enabled: method.is_some(),
+                        merge_method: method,
+                        request_id: request_id.clone(),
+                    },
+                );
+                if legacy {
+                    SessionInboundMessage::CheckoutGithubSetAutoMerge(payload)
+                } else {
+                    SessionInboundMessage::CheckoutForgeSetAutoMerge(payload)
+                }
+            }
             GitRequest::Commit => checkout_commit_request(&request_id, &cwd, None, Some(true)),
             GitRequest::MergeLocally(base) => checkout_merge_request(
                 &request_id,
@@ -1091,6 +1106,31 @@ impl SidebarRequests {
                     workspace_id,
                     action,
                     error: payload.error.as_option().map(|e| e.message.clone()),
+                });
+            }
+            SessionOutboundMessage::CheckoutForgeSetAutoMergeResponse { payload }
+            | SessionOutboundMessage::CheckoutGithubSetAutoMergeResponse { payload } => {
+                let Pending::Git {
+                    workspace_id,
+                    action,
+                    cwd,
+                    ..
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                self.refresh_checkout = Some(cwd);
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    // An empty message shows the action's own failure text.
+                    error: (!payload.success).then(|| {
+                        payload
+                            .error
+                            .as_option()
+                            .map(|error| error.message.clone())
+                            .unwrap_or_default()
+                    }),
                 });
             }
             SessionOutboundMessage::StashSaveResponse { payload }
@@ -1543,13 +1583,6 @@ impl GitPr {
             return pr;
         };
         pr.url = (!status.url.is_empty()).then(|| status.url.clone());
-        if status.state != PullRequestState::Open
-            || status.is_draft
-            || status.is_merged
-            || status.mergeable == PullRequestMergeable::Conflicting
-        {
-            return pr;
-        }
         let facts = status.forge_specific.as_value();
         let forge = facts.and_then(|f| f["forge"].as_str());
         let github = match facts {
@@ -1559,21 +1592,45 @@ impl GitPr {
             Some(_) => None,
             None => status.github.clone(),
         };
+        if let Some(gh) = &github {
+            pr.auto_merge_enabled = gh.auto_merge_request.is_some();
+            pr.can_disable_auto_merge = gh.viewer_can_disable_auto_merge;
+        } else if let Some(facts) = facts.filter(|_| forge == Some("gitlab")) {
+            pr.auto_merge_enabled = facts["mergeWhenPipelineSucceeds"] == true;
+            pr.can_disable_auto_merge = pr.auto_merge_enabled;
+        }
+        if status.state != PullRequestState::Open
+            || status.is_draft
+            || status.is_merged
+            || status.mergeable == PullRequestMergeable::Conflicting
+        {
+            return pr;
+        }
         if let Some(gh) = github {
-            if matches!(
-                gh.merge_state_status.as_deref(),
-                Some("CLEAN" | "HAS_HOOKS")
-            ) && gh.auto_merge_request.is_none()
+            if gh.auto_merge_request.is_none()
                 && !gh.is_merge_queue_enabled
                 && !gh.is_in_merge_queue
             {
                 let repo = gh.repository;
-                pr.methods
-                    .extend(repo.squash_merge_allowed.then_some(Squash));
-                pr.methods
-                    .extend(repo.merge_commit_allowed.then_some(Merge));
-                pr.methods
-                    .extend(repo.rebase_merge_allowed.then_some(Rebase));
+                let allowed: Vec<_> = [
+                    repo.squash_merge_allowed.then_some(Squash),
+                    repo.merge_commit_allowed.then_some(Merge),
+                    repo.rebase_merge_allowed.then_some(Rebase),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                match gh.merge_state_status.as_deref() {
+                    Some("CLEAN" | "HAS_HOOKS") => pr.methods = allowed,
+                    Some("BLOCKED")
+                        if pr.enabled
+                            && repo.auto_merge_allowed
+                            && gh.viewer_can_enable_auto_merge =>
+                    {
+                        pr.auto_merge_methods = allowed;
+                    }
+                    _ => {}
+                }
                 pr.preferred = match repo.viewer_default_merge_method.as_deref() {
                     Some("SQUASH") => Some(Squash),
                     Some("MERGE") => Some(Merge),
@@ -1582,6 +1639,15 @@ impl GitPr {
                 };
             }
             return pr;
+        }
+        if let Some(facts) = facts.filter(|_| forge == Some("gitlab"))
+            && pr.enabled
+            && !pr.auto_merge_enabled
+            && facts["pipelineStatus"]
+                .as_str()
+                .is_some_and(paseo_protocol::forge::gitlab_pipeline_active)
+        {
+            pr.auto_merge_methods = vec![Squash, Merge, Rebase];
         }
         let ready = match (forge, facts) {
             (Some("gitlab"), Some(f)) => {

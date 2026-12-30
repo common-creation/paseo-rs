@@ -1,6 +1,8 @@
 use super::*;
 use paseo_protocol::{
-    AgentActionAck, AgentTimelineCursor, AgentTimelineDirection, ProviderSubagentUpdatePayload,
+    AgentActionAck, AgentTimelineCursor, AgentTimelineDirection, ArchivedProviderSubagent,
+    ProviderSubagentUpdatePayload, ProviderSubagentsArchiveRequestPayload,
+    ProviderSubagentsArchiveResponsePayload,
 };
 
 // Never wait for a replay while holding daemon-wide state.
@@ -9,6 +11,63 @@ async fn child_store(
 ) -> tokio::sync::OwnedMutexGuard<children::ChildStore> {
     let children = inner.state.lock().await.children.clone();
     children.lock_owned().await
+}
+
+/// The children, with what the agent's record says of archived ones.
+async fn stored_children(
+    inner: &AgentServiceInner,
+    id: &str,
+) -> tokio::sync::OwnedMutexGuard<children::ChildStore> {
+    let store = child_store(inner).await;
+    if store.knows_archived(id) {
+        return store;
+    }
+    drop(store);
+    let record = load_agent_record(inner, id).await;
+    let mut store = child_store(inner).await;
+    if let Ok(record) = record {
+        store.remember_archived(id, &record.archived_subagents);
+    }
+    store
+}
+
+async fn update_archived(
+    inner: &AgentServiceInner,
+    id: &str,
+    change: impl FnOnce(&mut std::collections::BTreeMap<String, String>) + Send + 'static,
+) -> Result<(), String> {
+    let (storage, id) = (inner.storage.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        storage
+            .update_with(&id, |record| change(&mut record.archived_subagents))
+            .map_err(io_error_message)?
+            .map(|_| ())
+            .ok_or_else(|| format!("Unknown agent '{id}'"))
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result)
+}
+
+async fn upsert_child(
+    inner: &AgentServiceInner,
+    id: &str,
+    provider: String,
+    child: paseo_protocol::ProviderSubagentState,
+) -> Vec<SessionOutboundMessage> {
+    let mut store = stored_children(inner, id).await;
+    if child.status == paseo_protocol::ProviderSubagentStatus::Running
+        && store.revive(id, &child.id)
+    {
+        let child = child.id.clone();
+        let forget = move |archived: &mut std::collections::BTreeMap<String, String>| {
+            archived.remove(&child);
+        };
+        if let Err(error) = update_archived(inner, id, forget).await {
+            eprintln!("Failed to unarchive a subagent of {id}: {error}");
+        }
+    }
+    store.upsert(id, provider, child)
 }
 
 impl AgentService {
@@ -22,11 +81,77 @@ impl AgentService {
         &self,
         request_id: String,
         parent: String,
+        include_archived: bool,
     ) -> SessionOutboundMessage {
         let known = self.known_parent(&parent).await;
         child_store(&self.inner)
             .await
-            .list(request_id, parent, known)
+            .list(request_id, parent, known, include_archived)
+    }
+
+    /// Upstream `archiveProviderSubagents`: puts the finished children away, for every client.
+    pub(crate) async fn archive_children(
+        &self,
+        request: ProviderSubagentsArchiveRequestPayload,
+    ) -> SessionOutboundMessage {
+        let service = self.clone();
+        let asked = request.clone();
+        // Disconnecting must not leave what is stored apart from what is shown.
+        let result = tokio::spawn(async move { service.archive_finished(&asked).await })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        let (archived, skipped_ids, error) = match result {
+            Ok((archived, running)) => (archived, running, None),
+            Err(error) => (Vec::new(), Vec::new(), Some(error)),
+        };
+        SessionOutboundMessage::ProviderSubagentsArchiveResponse {
+            payload: Box::new(ProviderSubagentsArchiveResponsePayload {
+                request_id: request.request_id,
+                parent_agent_id: request.parent_agent_id,
+                archived,
+                skipped_ids,
+                error: error.into(),
+            }),
+        }
+    }
+
+    async fn archive_finished(
+        &self,
+        request: &ProviderSubagentsArchiveRequestPayload,
+    ) -> Result<(Vec<ArchivedProviderSubagent>, Vec<String>), String> {
+        let parent = &request.parent_agent_id;
+        if !self.known_parent(parent).await {
+            return Err(format!("Unknown agent '{parent}'"));
+        }
+        let mut store = stored_children(&self.inner, parent).await;
+        let (finished, running) = store.finished(request);
+        let now = iso8601_utc_now();
+        let fresh: Vec<String> = finished
+            .iter()
+            .filter(|(_, at)| at.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !fresh.is_empty() {
+            let (ids, at) = (fresh.clone(), now.clone());
+            update_archived(&self.inner, parent, move |archived| {
+                archived.extend(ids.into_iter().map(|id| (id, at.clone())));
+            })
+            .await?;
+        }
+        let messages = store.archive(parent, &fresh, &now);
+        drop(store);
+        for message in messages {
+            deliver(&self.inner, parent, message).await;
+        }
+        let archived = finished.into_iter().map(|(subagent_id, at)| {
+            let archived_at = at.unwrap_or_else(|| now.clone());
+            ArchivedProviderSubagent {
+                subagent_id,
+                archived_at,
+            }
+        });
+        Ok((archived.collect(), running))
     }
 
     pub(crate) async fn child_timeline(
@@ -170,10 +295,9 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
             }
             (vec![], true)
         }
-        AgentStreamEvent::ProviderSubagentUpserted { provider, subagent } => (
-            child_store(&inner).await.upsert(id, provider, subagent),
-            false,
-        ),
+        AgentStreamEvent::ProviderSubagentUpserted { provider, subagent } => {
+            (upsert_child(&inner, id, provider, subagent).await, false)
+        }
         AgentStreamEvent::ProviderSubagentTimeline {
             provider,
             subagent_id,
@@ -247,7 +371,7 @@ pub(super) async fn apply_history(
     if record.internal == Some(true) {
         return;
     }
-    let mut store = child_store(inner).await;
+    let mut store = stored_children(inner, &record.id).await;
     let parent = record.id.clone();
     let messages =
         match tokio::task::spawn_blocking(move || store.apply_history(&parent, history)).await {
@@ -295,13 +419,26 @@ pub(super) async fn deliver(inner: &AgentServiceInner, id: &str, message: Sessio
         {
             continue;
         }
+        let archives = ctx.delivery_capabilities().provider_subagent_archive;
         for (sender, response_id) in ctx.event_deliveries(category) {
-            deliveries.push((sender, ctx.owned_frame_tag(&response_id)));
+            deliveries.push((sender, ctx.owned_frame_tag(&response_id), archives));
         }
     }
     drop(state);
-    for (sender, tag) in deliveries {
+    for (sender, tag, archives) in deliveries {
         let mut frame = message.clone();
+        if !archives
+            && let SessionOutboundMessage::ProviderSubagentUpdate { payload } = &mut frame
+            && let ProviderSubagentUpdatePayload::Upsert { subagent, .. } = payload.as_ref()
+            && subagent.archived_at.is_some()
+        {
+            // An older client would list it among the others.
+            **payload = ProviderSubagentUpdatePayload::Remove {
+                subscription_id: None,
+                parent_agent_id: subagent.parent_agent_id.clone(),
+                subagent_id: subagent.id.clone(),
+            };
+        }
         match &mut frame {
             SessionOutboundMessage::ProviderSubagentUpdate { payload } => match payload.as_mut() {
                 ProviderSubagentUpdatePayload::Upsert {

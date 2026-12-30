@@ -274,6 +274,12 @@ pub(crate) const SHOW_ARCHIVED: &str = if MAC {
 } else {
     "command-center-archived-ctrl-y-non-mac"
 };
+// Upstream retains the legacy agent-new id for paseo/project.open.
+pub(crate) const ADD_PROJECT: &str = if MAC {
+    "agent-new-cmd-shift-o-mac"
+} else {
+    "agent-new-ctrl-shift-o-non-mac"
+};
 pub(crate) const NEW_WORKSPACE: &str = if MAC {
     "workspace-new-cmd-n-mac"
 } else {
@@ -627,12 +633,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         Pin,
     );
     add(
-        if MAC {
-            // Upstream retains the legacy agent-new id for paseo/project.open.
-            "agent-new-cmd-shift-o-mac"
-        } else {
-            "agent-new-ctrl-shift-o-non-mac"
-        },
+        ADD_PROJECT,
         WORKSPACES,
         "プロジェクトを開く",
         "mod+o",
@@ -1068,10 +1069,10 @@ impl Binding {
             ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => true,
             ModelMenu if state.compose.fullscreen => false,
             ModelMenu | CycleThinking | CycleMode => {
-                state
-                    .selected_composer_key()
-                    .is_some_and(|owner| tx.focus_within(&state.composer_input_key(&owner)))
-                    && state.open_menu.is_none()
+                state.selected_composer_key().is_some_and(|owner| {
+                    !state.plain_composer(&owner)
+                        && tx.focus_within(&state.composer_input_key(&owner))
+                }) && state.open_menu.is_none()
             }
             // Vim scrolls with Ctrl+F.
             Find if !MAC

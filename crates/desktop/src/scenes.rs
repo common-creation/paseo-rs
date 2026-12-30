@@ -181,6 +181,7 @@ fn composer_tracks_scene(state: &mut State) {
         background: true,
         projected: true,
         nesting: true,
+        archive: true,
         stop: true,
     });
     let parent = state.selected_agent.clone();
@@ -2171,6 +2172,15 @@ fn new_workspace_form_plugin_items(state: &mut State) {
     });
 }
 
+/// The form starts a terminal, with the menu of what it can start open.
+fn new_workspace_form_launch(state: &mut State) {
+    new_workspace_form(state);
+    let key = state.selected_composer_key().expect("workspace draft");
+    let profile = composer::launch::LaunchTarget::Profile("codex".into());
+    composer::launch::choose(state, &key, profile);
+    state.open_menu = Some(ShellMenu::WorkspaceLaunch);
+}
+
 fn new_workspace_form_ref_picker(state: &mut State) {
     new_workspace_form(state);
     let key = state.selected_composer_key().expect("workspace draft");
@@ -2842,6 +2852,7 @@ pub(crate) static SCENES: SceneTable = &[
         state.open_menu = None;
         crate::open_project::scene(state);
     }),
+    ("new-workspace-form-launch", new_workspace_form_launch),
     (
         "new-workspace-form-ref-picker",
         new_workspace_form_ref_picker,

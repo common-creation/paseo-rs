@@ -1432,6 +1432,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     &agent_id,
                 );
             }
+            BridgeEvent::FormWorkspaceFinished {
+                workspace_id,
+                draft_id,
+                result,
+            } => {
+                composer::launch::finished(state, &workspace_id, &draft_id, result);
+                state.notify_plugin_workspace();
+            }
             BridgeEvent::AgentPermissionRequested { agent_id, request } => {
                 state.finish_thought(&agent_id);
                 state.upsert_live_permission(&agent_id, &request);
