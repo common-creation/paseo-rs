@@ -1081,7 +1081,8 @@ impl DaemonClient {
 
     /// Connect to the managing daemon, perform the ordinary hello, and open a host
     /// route to `server_id`. Returns the raw carrier once the route is open so a
-    /// network tunnel can send `tunnel_hello` as the route's first text frame.
+    /// network tunnel can send `tunnel_hello` as the route's first text frame. Like every
+    /// connection that carries a route, it has a session of its own (see `connect_target`).
     pub(crate) async fn open_route_carrier(
         listen: &str,
         client_home: &Path,
@@ -1091,10 +1092,9 @@ impl DaemonClient {
     ) -> Result<RouteCarrier, ClientError> {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
-        let client_id = get_or_create_client_id(client_home, identity)?;
         let mut client = Self::sign_in(
             &endpoint,
-            &client_id,
+            &new_client_id(),
             client_home,
             timeout_duration,
             identity,
@@ -1156,10 +1156,14 @@ impl DaemonClient {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
+        // An upstream manager closes the routes of a session when another connection says hello
+        // with its client id. A connection that carries a route gets a session of its own, and
+        // only the host at the other end learns which client this is.
+        let carrier_id = destination.map(|_| new_client_id());
         timeout(timeout_duration, async {
             let mut client = Self::sign_in(
                 &endpoint,
-                &client_id,
+                carrier_id.as_deref().unwrap_or(&client_id),
                 client_home,
                 timeout_duration,
                 identity,
@@ -3721,6 +3725,10 @@ fn subscribe_request_for(server_info: &ServerInfoStatusPayload) -> SubscribeRequ
     }
 }
 
+fn new_client_id() -> String {
+    format!("cid_{}", Uuid::new_v4().simple())
+}
+
 fn get_or_create_client_id(home: &Path, identity: &ClientIdentity) -> Result<String, ClientError> {
     let display_name_string = client_display_name(identity);
     let display_name = display_name_string.as_str();
@@ -3747,7 +3755,7 @@ fn get_or_create_client_id(home: &Path, identity: &ClientIdentity) -> Result<Str
         Err(_) => {}
     }
 
-    let generated = format!("cid_{}", Uuid::new_v4().simple());
+    let generated = new_client_id();
     match write_new_private_file_atomic(&path, generated.as_bytes()) {
         Ok(()) => Ok(generated),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -5040,6 +5048,126 @@ while (1) {
                 json!({"type":"hosts.route.close.request","routeId":"chosen"})
             );
         }
+    }
+
+    /// A manager with upstream's session rules: a hello with a client id it knows joins that
+    /// session, and joining closes every host route of the session. Returns its address and
+    /// the client ids of the hellos, those sent over a route in the second list.
+    async fn resuming_manager() -> (String, Arc<Mutex<[Vec<String>; 2]>>) {
+        use serde_json::json;
+        type Socket = tokio::sync::mpsc::UnboundedSender<String>;
+        const MANAGER: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"manager","features":{"connectedHosts":true}}}}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let hellos = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+        let seen = hellos.clone();
+        let sessions = Arc::new(Mutex::new(BTreeMap::<String, Vec<Socket>>::new()));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (seen, sessions) = (seen.clone(), sessions.clone());
+                tokio::spawn(async move {
+                    let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let (mut writer, mut reader) = socket.split();
+                    let (out, mut outbox) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    tokio::spawn(async move {
+                        while let Some(text) = outbox.recv().await {
+                            if writer.send(Message::text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let routed = |data: String| {
+                        session_frame(
+                            json!({"type":"hosts.route.frame","payload":{"subscriptionId":"route","data":data,"binary":false}}),
+                        )
+                    };
+                    while let Some(Ok(message)) = reader.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                        if frame["type"] == "hello" {
+                            let id = frame["clientId"].as_str().unwrap().to_owned();
+                            seen.lock().unwrap()[0].push(id.clone());
+                            let mut sessions = sessions.lock().unwrap();
+                            let sockets = sessions.entry(id).or_default();
+                            for socket in sockets.iter() {
+                                let _ = socket.send(session_frame(json!({"type":"hosts.route.closed","payload":{"subscriptionId":"route","code":"permission_denied","message":"Caller authority changed. Reconnecting with current grants."}})));
+                            }
+                            sockets.push(out.clone());
+                            out.send(MANAGER.to_owned()).unwrap();
+                            continue;
+                        }
+                        let (kind, id) = request_message(&frame);
+                        match kind {
+                            "hosts.route.open.request" => out
+                                .send(session_frame(json!({"type":"hosts.route.open.response","payload":{"requestId":id,"routeId":"route"}})))
+                                .unwrap(),
+                            "hosts.route.frame.request" => {
+                                let data = frame["message"]["data"].as_str().unwrap();
+                                let inner: Value = serde_json::from_str(data).unwrap();
+                                if inner["type"] == "hello" {
+                                    let id = inner["clientId"].as_str().unwrap().to_owned();
+                                    seen.lock().unwrap()[1].push(id);
+                                    out.send(routed(OWNED_SERVER_INFO_FRAME.to_owned())).unwrap();
+                                } else {
+                                    let (_, id) = request_message(&inner);
+                                    out.send(routed(session_frame(json!({"type":"pong","payload":{"requestId":id,"serverReceivedAt":0,"serverSentAt":0}}))))
+                                        .unwrap();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (listen, hellos)
+    }
+
+    #[tokio::test]
+    async fn a_host_route_outlives_other_connections_to_the_manager() {
+        let home = tempfile::tempdir().unwrap();
+        let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+        let (listen, hellos) = resuming_manager().await;
+        let route =
+            || DaemonClient::connect_routed(&listen, home.path(), TEST_TIMEOUT, &identity, "srv_1");
+        let manager = connect_fake(&listen, home.path()).await;
+        let mut first = route().await.unwrap();
+        let mut second = route().await.unwrap();
+        let mut tunnel = DaemonClient::open_route_carrier(
+            &listen,
+            home.path(),
+            TEST_TIMEOUT,
+            &identity,
+            "srv_1",
+        )
+        .await
+        .unwrap();
+        let later = connect_fake(&listen, home.path()).await;
+
+        for routed in [&mut first, &mut second] {
+            let request_id = new_request_id();
+            let ping = SessionInboundMessage::Ping {
+                request_id: request_id.clone(),
+                client_sent_at: None,
+            };
+            let reply = routed.request(ping, &request_id).await;
+            assert!(
+                matches!(reply, Ok(SessionOutboundMessage::Pong { .. })),
+                "{reply:?}"
+            );
+        }
+        let closed = timeout(Duration::from_millis(100), tunnel.reader.next()).await;
+        assert!(closed.is_err(), "{closed:?}");
+
+        // The host at the other end still knows this client by its own id.
+        let own = get_or_create_client_id(home.path(), &identity).unwrap();
+        let [carriers, routed] = hellos.lock().unwrap().clone();
+        assert_eq!(routed, [own.clone(), own.clone()]);
+        assert_eq!(carriers.iter().filter(|id| **id == own).count(), 2);
+        assert_eq!(carriers.iter().collect::<HashSet<_>>().len(), 4);
+        drop((manager, later));
     }
 
     #[test]

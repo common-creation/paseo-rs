@@ -553,6 +553,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
                 composer::update_profiles(state, &server_id, &config);
                 crate::terminal::remember_config(state, &server_id, &config);
+                state.remember_usage_checks(&server_id, &config);
                 if state.managed_host.is_none()
                     && state.settings_target_server_id() == Some(&server_id)
                 {
@@ -707,7 +708,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.daemon_config_changed(&server_id);
                     composer::update_profiles(state, &server_id, config);
                     crate::terminal::remember_config(state, &server_id, config);
+                    state.remember_usage_checks(&server_id, config);
                 }
+                state.usage_checks_answered(&server_id, result.as_ref().err());
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.daemon_config_saving = false;
@@ -753,6 +756,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if let Ok(config) = &config {
                     composer::update_profiles(state, &server_id, config);
                     crate::terminal::remember_config(state, &server_id, config);
+                    state.remember_usage_checks(&server_id, config);
                 }
                 if let Some(info) = &info
                     && info.server_id == server_id
@@ -964,6 +968,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.host_latency.clear();
                     state.remote_settings = Default::default();
                     state.mcp_disconnected();
+                    state.usage_host_disconnected();
                     state.remote_agent_disconnected();
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
@@ -1257,6 +1262,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::UsageFailed { message } => {
                 state.usage_error = Some(message);
                 state.usage_settled = true;
+            }
+            BridgeEvent::HostUsage { server_id, part } => {
+                state.apply_host_usage(&server_id, part);
             }
             BridgeEvent::AgentUsageReport {
                 agent,
@@ -1908,6 +1916,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.tick_access(tx);
     state.tick_mcp();
+    state.tick_usage_host();
     state.tick_authentication();
     if tick_running_elapsed(state, tx) {
         changed = true;

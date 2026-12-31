@@ -2981,18 +2981,15 @@ pub(crate) fn open_file_in(
 /// The footer's usage popover.
 pub(crate) fn toggle_usage_popover(state: &mut State) {
     let open = state.open_menu == Some(ShellMenu::Usage);
-    state.open_menu = (!open).then_some(ShellMenu::Usage);
+    crate::state::set_open_menu(state, (!open).then_some(ShellMenu::Usage));
     if !open && state.live_mode && state.is_connected() {
-        let _ = send(state, BridgeCommand::RefreshUsage { force: false });
+        state.read_usage(false);
     }
 }
 
 /// Re-reads usage now (the popover's refresh).
 pub(crate) fn refresh_usage(state: &mut State) {
-    if state.live_mode
-        && state.is_connected()
-        && !send(state, BridgeCommand::RefreshUsage { force: true })
-    {
+    if state.live_mode && state.is_connected() && !state.read_usage(true) {
         bridge_unavailable(state, "使用状況を更新できません");
     }
 }

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
 use paseo_desktop::state::{ConnectionStatus, ServerInfoRole};
+use paseo_desktop::test_support;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -194,4 +195,79 @@ async fn a_directory_longer_than_one_page_is_read_to_its_end() {
 
     assert!(bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT));
     bounded(daemon.shutdown()).await.expect("stop the daemon");
+}
+
+/// The sidebar asks once for the directory of a host that is not shown. When that read fails, the
+/// directory still arrives, and the log of the app names the failure once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connected_hosts_failed_directory_read_is_repeated_until_it_succeeds() {
+    let remote_home = tempfile::tempdir().expect("remote home");
+    let remote = start_test_daemon(&remote_home).await;
+    let address = remote.local_addr().to_string();
+    let workspace = create_workspace_at(&address, remote_home.path(), "kept").await;
+    bounded(remote.shutdown()).await.expect("stop the remote");
+    let projects = projects_file(remote_home.path());
+    let registry = std::fs::read(&projects).expect("project registry");
+    std::fs::write(&projects, b"{ not a registry").expect("write malformed project registry");
+    let remote = start_test_daemon(&remote_home).await;
+
+    let home = tempfile::tempdir().expect("manager home");
+    let log = test_support::start_app_log(home.path());
+    let manager = start_test_daemon(&home).await;
+    let bridge = spawn_test_bridge(&home);
+    let (info, _) = wait_connected_for(&bridge.events, |event| {
+        matches!(event, BridgeEvent::ServerInfo(_, ServerInfoRole::Manager))
+    });
+    let BridgeEvent::ServerInfo(info, _) = info else {
+        unreachable!("the predicate matched the server info");
+    };
+    let add = BridgeCommand::AddConnectedHost {
+        server_id: info.server_id,
+        connection: remote.local_addr().to_string(),
+        label: None,
+    };
+    bridge.commands.send(add).expect("add the remote");
+    let online = |event: &BridgeEvent| match event {
+        BridgeEvent::ConnectedHosts {
+            result: Ok(directory),
+            ..
+        } => directory
+            .hosts
+            .iter()
+            .find(|host| host.status == paseo_protocol::HostStatus::Online)
+            .and_then(|host| host.server_id.as_option().cloned()),
+        _ => None,
+    };
+    let (event, _) = wait_connected_for(&bridge.events, |event| online(event).is_some());
+    let remote_id = online(&event).expect("the predicate matched an online host");
+
+    let read = BridgeCommand::FetchHostWorkspaceDirectory {
+        server_id: remote_id.clone(),
+    };
+    bridge.commands.send(read).expect("read the directory");
+    for _ in 0..2 {
+        wait_connected_for(&bridge.events, |event| {
+            matches!(
+                event,
+                BridgeEvent::HostWorkspaceDirectory { server_id, result: Err(_) }
+                    if *server_id == remote_id
+            )
+        });
+    }
+    std::fs::write(&projects, registry).expect("repair project registry");
+    wait_connected_for(&bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if *server_id == remote_id
+                    && directory.workspaces.iter().any(|own| own.id == workspace)
+        )
+    });
+    let text = std::fs::read_to_string(log).expect("the log of the app");
+    let failure = format!("could not read the directory of host {remote_id}: ");
+    assert_eq!(text.matches(&failure).count(), 1, "{text}");
+
+    assert!(bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT));
+    bounded(manager.shutdown()).await.expect("stop the manager");
+    bounded(remote.shutdown()).await.expect("stop the remote");
 }

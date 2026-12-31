@@ -1797,6 +1797,32 @@ fn sidebar_display_menu(state: &mut State) {
     };
 }
 
+/// The settings of the usage popover on their sources, with a second host to choose.
+fn sidebar_usage_options(state: &mut State) {
+    use crate::state::{USAGE_SETTING, UsageMenu, UsagePage};
+    default_scene(state);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "manager".into(),
+        hostname: Some("studio".into()),
+        features: [USAGE_SETTING.to_owned()].into(),
+        ..Default::default()
+    });
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    state.remember_usage_checks("manager", &json!({}));
+    state.usage_reports[0].account_label = Some("me@example.com".into());
+    let mut inactive = state.usage_reports[1].clone();
+    inactive.id = "copilot:mock".into();
+    inactive.source_label = "GitHub Copilot".into();
+    inactive.glyph = crate::sidebar_model::UsageGlyph::Provider("copilot".into());
+    inactive.default_enabled = Some(false);
+    state.usage_reports.insert(0, inactive);
+    crate::state::set_open_menu(state, Some(ShellMenu::Usage));
+    state.usage_host.menu = UsageMenu {
+        open: true,
+        page: Some(UsagePage::Sources),
+    };
+}
+
 /// Coloured hosts, a waiting workspace and a plugin's row badge.
 fn sidebar_badges(state: &mut State) {
     default_scene(state);
@@ -2866,6 +2892,7 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-display-menu", sidebar_display_menu),
+    ("sidebar-usage-options", sidebar_usage_options),
     ("sidebar-badges", sidebar_badges),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),

@@ -7,7 +7,8 @@ use crate::state::{State, update_settings};
 use crate::theme::{Theme, type_scale};
 use rune::{Color, El, el, row, text};
 
-fn display_as(lang: Lang, current: UsageDisplay, t: &Theme) -> El {
+/// The choice between used and remaining percentages.
+pub(crate) fn display_as(lang: Lang, current: UsageDisplay, t: &Theme) -> El {
     let mut group = row()
         .key("usage-display-as")
         .role("radiogroup")

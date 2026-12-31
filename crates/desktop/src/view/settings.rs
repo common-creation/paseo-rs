@@ -26,7 +26,7 @@ pub(crate) mod shortcuts;
 pub(super) mod skills;
 pub(crate) mod terminals;
 mod tools;
-mod usage;
+pub(super) mod usage;
 mod workspaces;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};

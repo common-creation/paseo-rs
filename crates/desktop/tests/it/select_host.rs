@@ -27,12 +27,12 @@ use paseo_protocol::{
 };
 use rune::{Env, Runtime};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
 
-const OFFLINE_CONFIG: &str =
+pub(crate) const OFFLINE_CONFIG: &str =
     r#"{"daemon":{"listen":"0"},"agents":{"providers":{"claude":{"enabled":false}}}}"#;
 
-fn test_tokio() -> tokio::runtime::Runtime {
+pub(crate) fn test_tokio() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -40,7 +40,7 @@ fn test_tokio() -> tokio::runtime::Runtime {
         .expect("test tokio runtime")
 }
 
-async fn start_host(home: &Path) -> DaemonHandle {
+pub(crate) async fn start_host(home: &Path) -> DaemonHandle {
     start_host_on(home, "0").await
 }
 
@@ -60,7 +60,7 @@ async fn start_host_on(home: &Path, listen: &str) -> DaemonHandle {
     .expect("test daemon should start")
 }
 
-fn pump(rt: &mut Runtime<State>, started: Instant) {
+pub(crate) fn pump(rt: &mut Runtime<State>, started: Instant) {
     let seconds = started.elapsed().as_secs_f64();
     rt.update(|state, tx| {
         support::poll(state, seconds, tx);
@@ -68,7 +68,7 @@ fn pump(rt: &mut Runtime<State>, started: Instant) {
     rt.frame(1.0 / 60.0);
 }
 
-fn pump_until(
+pub(crate) fn pump_until(
     rt: &mut Runtime<State>,
     started: Instant,
     what: &str,
@@ -1601,7 +1601,7 @@ fn copy_plugin_directory(source: &Path, destination: &Path) {
     }
 }
 
-async fn shutdown_test_host(handle: DaemonHandle) {
+pub(crate) async fn shutdown_test_host(handle: DaemonHandle) {
     tokio::time::timeout(WAIT, handle.shutdown())
         .await
         .expect("daemon shutdown timed out")
