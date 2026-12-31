@@ -50,5 +50,6 @@ mod timeline_images;
 mod timeline_turn;
 mod unknown_frames;
 mod upstream_interop;
+mod upstream_manager;
 mod vertical_slice;
 mod workspace_actions;
