@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-struct Homes {
+/// A daemon home and the user home of its process.
+pub(crate) struct Homes {
     paseo: tempfile::TempDir,
-    user: tempfile::TempDir,
+    pub(crate) user: tempfile::TempDir,
 }
 
 impl Homes {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let homes = Self {
             paseo: tempfile::tempdir().unwrap(),
             user: tempfile::tempdir().unwrap(),
@@ -30,11 +31,11 @@ impl Homes {
         homes
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.paseo.path()
     }
 
-    fn options(&self) -> BridgeOptions {
+    pub(crate) fn options(&self) -> BridgeOptions {
         let user = |name: &str| self.user.path().join(name).to_string_lossy().into_owned();
         let env = [
             ("HOME", user("")),
@@ -53,7 +54,7 @@ impl Homes {
         }
     }
 
-    fn lock(&self) -> Option<PidLockInfo> {
+    pub(crate) fn lock(&self) -> Option<PidLockInfo> {
         read_running_lock(self.path()).ok()
     }
 
@@ -94,7 +95,7 @@ fn wait_for(bridge: &BridgeHandle, done: impl Fn(&ConnectionStatus) -> bool) {
     }
 }
 
-fn connect(options: BridgeOptions) -> BridgeHandle {
+pub(crate) fn connect(options: BridgeOptions) -> BridgeHandle {
     let bridge = spawn(options, Arc::new(|| {})).unwrap();
     wait_for(&bridge, |status| {
         matches!(status, ConnectionStatus::Connected { .. })

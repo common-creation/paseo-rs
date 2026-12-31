@@ -1,5 +1,7 @@
-//! The Add project dialog uses the events connection, including for registration-only actions.
+//! The Add project dialog uses the events connection for the displayed host, including for
+//! registration-only actions, and a client of its own for every other host.
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use paseo_protocol::{
     DirectorySuggestionKind, GithubSearchResult, ProjectGithubCloneProtocol, ProjectSuggestion,
@@ -7,6 +9,7 @@ use paseo_protocol::{
     WorkspaceProjectDescriptor,
 };
 
+use super::{ComposerConnector, connected_host_error, host_client, new_request_id};
 use crate::i18n::{Lang, tr};
 
 /// Hosts without project.add still need a directory workspace to register a project.
@@ -14,7 +17,7 @@ pub fn supports_project_add(features: &BTreeSet<String>) -> bool {
     features.contains("projectAdd")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AddProjectAction {
     Add(String),
     /// The folders one provider worked in, or every provider when it names none.
@@ -28,10 +31,27 @@ pub enum AddProjectAction {
     Clone {
         repo: String,
         target_directory: String,
+        protocol: Option<ProjectGithubCloneProtocol>,
     },
 }
 
 impl AddProjectAction {
+    /// How long a search may take. For GitHub the host runs two commands in turn, each limited to
+    /// 30 seconds.
+    pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// How long another host may take to answer. The host's own limits come first, so that
+    /// its error is the one shown.
+    fn timeout(&self) -> Duration {
+        match self {
+            Self::Add(_) | Self::Create { .. } => Duration::from_secs(60),
+            Self::Recent(_) => Duration::from_secs(120),
+            Self::Directories(_) | Self::Search(_) => Self::SEARCH_TIMEOUT,
+            // The host clones for 300 seconds.
+            Self::Clone { .. } => Duration::from_secs(330),
+        }
+    }
+
     pub(crate) fn request(self, id: &str) -> Result<SessionInboundMessage, String> {
         Ok(match self {
             Self::Add(path) => paseo_client::project_add_request(id, &path),
@@ -57,6 +77,7 @@ impl AddProjectAction {
             Self::Clone {
                 repo,
                 target_directory,
+                protocol,
             } => {
                 if repo.trim().encode_utf16().count() < 3 {
                     return Err("所有者名/リポジトリ名を入力してください".into());
@@ -64,8 +85,7 @@ impl AddProjectAction {
                 paseo_client::project_github_clone_request(
                     id,
                     &repo,
-                    (!repo.contains(':') && repo.matches('/').count() == 1)
-                        .then_some(ProjectGithubCloneProtocol::Https),
+                    protocol,
                     TrimmedNonEmptyString::new(target_directory)?,
                 )
             }
@@ -73,12 +93,19 @@ impl AddProjectAction {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepositoryMatch {
+    pub name_with_owner: String,
+    pub clone_url: String,
+    pub description: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AddProjectResult {
     Added(crate::sidebar_model::ProjectInfo),
     Recent(Vec<ProjectSuggestion>),
     Directories(Vec<String>),
-    Repositories(Vec<(String, String)>),
+    Repositories(Vec<RepositoryMatch>),
 }
 
 impl AddProjectResult {
@@ -102,7 +129,13 @@ impl AddProjectResult {
     ) -> Result<Self, String> {
         use SessionOutboundMessage::*;
         let (project, error) = match message {
-            ProjectAddResponse { payload } => (&payload.project, &payload.error),
+            ProjectAddResponse { payload } => {
+                if payload.error_code.as_value().map(String::as_str) == Some("directory_not_found")
+                {
+                    return Err(tr(lang, "フォルダが見つかりません").into());
+                }
+                (&payload.project, &payload.error)
+            }
             ProjectCreateDirectoryResponse { payload } => (&payload.project, &payload.error),
             ProjectGithubCloneResponse { payload } => (&payload.project, &payload.error),
             ProjectSuggestionsResponse { payload } => {
@@ -135,12 +168,22 @@ impl AddProjectResult {
                         payload
                             .repositories
                             .iter()
-                            .map(|repo| (repo.name_with_owner.clone(), repo.clone_url.clone()))
+                            .map(|repo| RepositoryMatch {
+                                name_with_owner: repo.name_with_owner.clone(),
+                                clone_url: repo.clone_url.clone(),
+                                description: repo.description.as_option().cloned(),
+                            })
                             .collect(),
                     )),
                     GithubSearchResult::Error { error, .. }
                     | GithubSearchResult::Unavailable { error, .. }
-                    | GithubSearchResult::Unauthenticated { error, .. } => Err(error.clone()),
+                    | GithubSearchResult::Unauthenticated { error, .. } => {
+                        Err(if error.trim().is_empty() {
+                            tr(lang, "GitHub 検索を利用できません").into()
+                        } else {
+                            error.clone()
+                        })
+                    }
                 };
             }
             _ => return Err(tr(lang, "プロジェクト追加への応答が不正です").into()),
@@ -163,6 +206,28 @@ impl AddProjectResult {
             non_git: project.project_kind != paseo_protocol::ProjectKind::Git,
         }))
     }
+}
+
+/// Runs an action on a host that is not displayed. Its project reaches the sidebar with the
+/// host's own directory.
+pub(super) async fn run(
+    connector: &ComposerConnector,
+    server_id: &str,
+    action: AddProjectAction,
+) -> Result<AddProjectResult, String> {
+    let lang = || connector.lang.get();
+    let id = new_request_id();
+    let timeout = action.timeout();
+    // Only locally built validation errors are translated here.
+    let request = action
+        .request(&id)
+        .map_err(|error| tr(lang(), &error).to_owned())?;
+    let mut client = host_client(connector, server_id).await?;
+    let message = client
+        .request_with_timeout(request, &id, timeout)
+        .await
+        .map_err(|error| connected_host_error(lang(), error))?;
+    AddProjectResult::response(&message, |_| {}, lang())
 }
 
 #[cfg(test)]
@@ -208,20 +273,123 @@ mod tests {
     }
 
     #[test]
-    fn add_project_github_clone_uses_the_selected_parent() {
-        let action = AddProjectAction::Clone {
-            repo: "owner/repo".into(),
-            target_directory: "/projects".into(),
+    fn add_project_github_clone_keeps_the_parent_and_the_protocol() {
+        for protocol in [
+            None,
+            Some(ProjectGithubCloneProtocol::Https),
+            Some(ProjectGithubCloneProtocol::Ssh),
+        ] {
+            let action = AddProjectAction::Clone {
+                repo: "owner/repo".into(),
+                target_directory: "/projects".into(),
+                protocol: protocol.clone(),
+            };
+            let SessionInboundMessage::ProjectGithubClone(request) =
+                action.request("clone").unwrap()
+            else {
+                panic!("missing clone request");
+            };
+            assert_eq!(request.repo, "owner/repo");
+            assert_eq!(request.clone_protocol, protocol);
+            assert_eq!(request.target_directory.as_str(), "/projects");
+        }
+    }
+
+    fn response(message: serde_json::Value, lang: Lang) -> Result<AddProjectResult, String> {
+        let message = serde_json::from_value(message).unwrap();
+        AddProjectResult::response(&message, |_| panic!("nothing to register"), lang)
+    }
+
+    #[test]
+    fn add_project_names_a_missing_folder() {
+        let failed = |code: Option<&str>| {
+            serde_json::json!({"type": "project.add.response", "payload": {
+                "requestId": "add",
+                "project": null,
+                "error": "Directory not found: /missing",
+                "errorCode": code,
+            }})
         };
-        let SessionInboundMessage::ProjectGithubClone(request) = action.request("clone").unwrap()
-        else {
-            panic!("missing clone request");
-        };
-        assert_eq!(request.repo, "owner/repo");
+        for (lang, expected) in [
+            (Lang::Ja, "フォルダが見つかりません"),
+            (Lang::En, "Folder not found"),
+        ] {
+            assert_eq!(
+                response(failed(Some("directory_not_found")), lang),
+                Err(expected.into())
+            );
+        }
         assert_eq!(
-            request.clone_protocol,
-            Some(ProjectGithubCloneProtocol::Https)
+            response(failed(None), Lang::En),
+            Err("Directory not found: /missing".into())
         );
-        assert_eq!(request.target_directory.as_str(), "/projects");
+    }
+
+    #[test]
+    fn add_project_repository_matches_keep_their_description() {
+        let repository = |name: &str, description: Option<&str>| {
+            serde_json::json!({
+                "id": name,
+                "name": name,
+                "nameWithOwner": format!("owner/{name}"),
+                "description": description,
+                "visibility": "public",
+                "updatedAt": "2027-01-01T00:00:00Z",
+                "cloneUrl": format!("https://github.com/owner/{name}.git"),
+            })
+        };
+        let found = response(
+            serde_json::json!({
+                "type": "workspace.github.search_repositories.response",
+                "payload": {
+                    "requestId": "search",
+                    "repositories": [repository("app", Some("An app")), repository("lib", None)],
+                    "status": "success",
+                    "available": true,
+                    "error": null,
+                },
+            }),
+            Lang::En,
+        );
+        let expected = |name: &str, description: Option<&str>| RepositoryMatch {
+            name_with_owner: format!("owner/{name}"),
+            clone_url: format!("https://github.com/owner/{name}.git"),
+            description: description.map(str::to_owned),
+        };
+        assert_eq!(
+            found,
+            Ok(AddProjectResult::Repositories(vec![
+                expected("app", Some("An app")),
+                expected("lib", None),
+            ]))
+        );
+    }
+
+    #[test]
+    fn add_project_github_errors_without_text_say_search_is_unavailable() {
+        let failed = |error: &str| {
+            serde_json::json!({
+                "type": "workspace.github.search_repositories.response",
+                "payload": {
+                    "requestId": "search",
+                    "repositories": [],
+                    "status": "error",
+                    "available": true,
+                    "error": error,
+                },
+            })
+        };
+        assert_eq!(
+            response(failed(""), Lang::Ja),
+            Err("GitHub 検索を利用できません".into())
+        );
+        assert_eq!(
+            response(failed(""), Lang::En),
+            Err("GitHub search is unavailable".into())
+        );
+        assert_eq!(
+            response(failed("rate limited"), Lang::En),
+            Err("rate limited".into())
+        );
     }
 }

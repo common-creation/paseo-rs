@@ -3,6 +3,7 @@ use crate::host_appearance::host_look;
 use crate::host_route::{Route, format_latency};
 use crate::state::{custom_host_label, host_display_label, open_add_host};
 use paseo_protocol::{ConnectedHost, HostStatus};
+use rune::Tx;
 use rune_kit::{Kit, Placement, Popover};
 
 pub(super) fn display_label(host: &ConnectedHost) -> &str {
@@ -119,6 +120,14 @@ pub(crate) fn matching(state: &State, query: &str) -> Vec<String> {
         .collect()
 }
 
+fn manager_status(state: &State) -> HostStatus {
+    match state.connection {
+        ConnectionStatus::Connected { .. } => HostStatus::Online,
+        ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
+        ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
+    }
+}
+
 /// The hosts whose name or id has `query`. `current` is the one in use, if any stands out; `select`
 /// gets no id for the manager.
 pub(crate) fn options(
@@ -128,11 +137,6 @@ pub(crate) fn options(
     current: Option<&str>,
     select: impl Fn(&mut State, Option<String>) + Clone + 'static,
 ) -> Vec<El> {
-    let status = match state.connection {
-        ConnectionStatus::Connected { .. } => HostStatus::Online,
-        ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
-        ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
-    };
     let others = state.connected_hosts.iter();
     let others = others.filter(|host| !host.server_id.is_null()).map(Some);
     std::iter::once(None)
@@ -141,23 +145,70 @@ pub(crate) fn options(
             let id = host.and_then(|host| host.server_id.0.as_deref());
             let id = id.or_else(|| crate::state::host_id(state));
             let selected = current.is_some() && id == current;
-            option(state, host, status, t, query, selected, select.clone())
+            let select = select.clone();
+            option(state, host, t, query, selected, move |state, id, _| {
+                select(state, id)
+            })
         })
         .collect()
+}
+
+/// How a host is registered with the manager, or nothing for the manager itself. A host with
+/// several registrations goes by one that is online.
+fn registration<'a>(state: &'a State, server_id: &str) -> Option<&'a ConnectedHost> {
+    let hosts = || {
+        let hosts = state.connected_hosts.iter();
+        hosts.filter(|host| host.server_id.0.as_deref() == Some(server_id))
+    };
+    if crate::state::host_id(state) == Some(server_id) {
+        return None;
+    }
+    hosts()
+        .find(|host| host.status == HostStatus::Online)
+        .or_else(|| hosts().next())
+}
+
+fn key_of(host: Option<&ConnectedHost>) -> String {
+    let id = host.map_or("self", |host| host.registration_id.as_str());
+    format!("settings-host-option-{id}")
+}
+
+/// The key of a host's row.
+pub(in crate::view) fn option_key(state: &State, server_id: &str) -> String {
+    key_of(registration(state, server_id))
+}
+
+/// The rows of a menu that picks one of `ids`, with a check on the current one.
+pub(in crate::view) fn choices(
+    state: &State,
+    t: &Theme,
+    ids: &[&str],
+    current: &str,
+    select: impl Fn(&mut State, &str, &mut Tx) + Clone + 'static,
+) -> Vec<El> {
+    let row = |id: &&str| {
+        let (select, server_id, selected) = (select.clone(), id.to_string(), *id == current);
+        let host = registration(state, id);
+        let row = option(state, host, t, "", selected, move |state, _, tx| {
+            select(state, &server_id, tx)
+        })?;
+        let check = icon(&icons::CHECK, 14.).color(t.foreground_muted);
+        Some(row.press_on_return().children(selected.then_some(check)))
+    };
+    ids.iter().filter_map(row).collect()
 }
 
 fn option(
     state: &State,
     host: Option<&ConnectedHost>,
-    local_status: HostStatus,
     t: &Theme,
     query: &str,
     selected: bool,
-    select: impl Fn(&mut State, Option<String>) + 'static,
+    select: impl Fn(&mut State, Option<String>, &mut Tx) + 'static,
 ) -> Option<El> {
     let lang = state.settings.lang();
     let id = host.and_then(|h| h.server_id.0.clone());
-    let status = host.map_or(local_status, |h| h.status);
+    let status = host.map_or_else(|| manager_status(state), |h| h.status);
     let label = host.map_or_else(
         || host_display_label(state),
         |h| remote_label(state, h).to_owned(),
@@ -193,7 +244,7 @@ fn option(
         .join(" · ");
     let down = matches!(status, HostStatus::Offline | HostStatus::Error);
     let mut item = picker_row(t)
-        .key(format!("settings-host-option-{key}"))
+        .key(key_of(host))
         .label(spoken)
         .child(
             el().w(16.)
@@ -245,16 +296,12 @@ fn option(
                 .color(t.foreground_extra_muted),
         );
     }
-    Some(item.on_press(move |s: &mut State| select(s, id.clone())))
+    Some(item.on_press_tx(move |s: &mut State, tx: &mut Tx| select(s, id.clone(), tx)))
 }
 
 pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    let local_status = match state.connection {
-        ConnectionStatus::Connected { .. } => HostStatus::Online,
-        ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
-        ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
-    };
+    let local_status = manager_status(state);
     let remote = state.selected_remote();
     let (label, status, version) = match remote {
         Some(h) => (

@@ -32,6 +32,7 @@ use crate::sidebar_model::{
 use crate::timeline;
 
 mod add_host;
+pub(crate) mod add_project;
 mod browser_events;
 mod browser_host;
 mod browser_routing;
@@ -769,14 +770,20 @@ pub enum GitAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRequest {
     Branches(crate::bridge::BranchReply<Vec<String>>),
-    SwitchBranch { branch: String, retry: bool },
+    SwitchBranch {
+        branch: String,
+        retry: bool,
+    },
     StashSave(String),
     StashPop(u32),
     CreatePr,
     MergePr(PrMethod),
     /// Enables auto-merge with a method, or disables it without one. `legacy` uses the RPC of
     /// hosts without `checkoutForgeSetAutoMerge`.
-    SetAutoMerge { method: Option<PrMethod>, legacy: bool },
+    SetAutoMerge {
+        method: Option<PrMethod>,
+        legacy: bool,
+    },
     Commit,
     Pull,
     Push,
@@ -2932,6 +2939,8 @@ pub struct State {
     pub merge_toast: Option<(String, Option<f64>)>,
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
+    /// Where the last clone or new folder of each host went, until the app quits.
+    pub(crate) add_project_locations: BTreeMap<String, String>,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
     pub setup: SetupState,
@@ -3482,6 +3491,7 @@ impl Default for State {
             merge_toast: None,
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
+            add_project_locations: BTreeMap::new(),
             editors: mock_editors(),
             setup: SetupState::default(),
             server_info: None,
@@ -9219,6 +9229,7 @@ pub(crate) fn finish_host_switch(
     state.active_host = pending.previous_active_host;
     state.close_remote_agent();
     if !pending.saved_directory {
+        composer::form_host::place(state);
         return;
     }
     let previous = displayed_host_id(state);

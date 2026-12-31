@@ -441,7 +441,7 @@ fn project_list(state: &State, t: &Theme) -> El {
             true,
             t.surface2,
             t.foreground,
-            |state, _| crate::sidebar_actions::add_project(state),
+            |state, _| crate::sidebar_actions::add_project_here(state),
         ))
         .children(
             state

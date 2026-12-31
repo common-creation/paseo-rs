@@ -178,6 +178,20 @@ impl ServerInfoView {
 }
 
 impl State {
+    /// The features of any host, or None until one of its handshakes or settings told them.
+    pub(crate) fn host_features(&self, server_id: &str) -> Option<&BTreeSet<String>> {
+        [
+            &self.server_info,
+            &self.manager_server_info,
+            &self.remote_settings.info,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|info| info.server_id == server_id)
+        .map(|info| &info.features)
+        .or_else(|| self.remote_host_features.get(server_id))
+    }
+
     pub(crate) fn host_config_bool(&self, pointer: &str) -> Option<bool> {
         self.remote_settings
             .daemon_config

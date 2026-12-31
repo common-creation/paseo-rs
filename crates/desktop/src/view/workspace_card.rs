@@ -308,7 +308,7 @@ fn checks_line(
 }
 
 /// Upstream `shortenPath`: `~` for the home directory of whoever runs the host.
-pub(super) fn shorten_path(path: &str) -> String {
+pub(crate) fn shorten_path(path: &str) -> String {
     let rest = ["/Users/", "/home/"]
         .into_iter()
         .find_map(|homes| path.strip_prefix(homes))

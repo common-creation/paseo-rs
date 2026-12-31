@@ -1,9 +1,13 @@
 //! Creates the New workspace form's workspace on another host: the form and what is typed in it
 //! move there.
 use super::{ComposerDraftKey, ForkProject, set_form_project, workspace_form_mut};
-use crate::sidebar_actions::{new_workspace_in, no_project, supports_no_project};
+use crate::bridge::BridgeCommand;
+use crate::sidebar_actions::{new_workspace_in, new_workspace_on, no_project, supports_no_project};
 use crate::sidebar_model::ProjectInfo;
-use crate::state::{ActiveTab, Page, State, WorkspaceTab, displayed_host_id, select_host};
+use crate::state::{
+    ActiveTab, Onboarding, Page, State, WorkspaceTab, displayed_host_id, select_host,
+    send_host_command,
+};
 
 /// A form whose project the new host has yet to name.
 #[derive(Debug)]
@@ -13,6 +17,8 @@ pub(crate) struct Unplaced {
     project: (String, String),
     /// The user wants none, although that host had some.
     without: bool,
+    /// The project it moves for, and the host that has it.
+    added: Option<(String, ProjectInfo)>,
 }
 
 /// The New workspace form in use.
@@ -31,6 +37,15 @@ pub(crate) fn is_unplaced(state: &State, key: &ComposerDraftKey) -> bool {
 }
 
 pub(crate) fn choose_host(state: &mut State, key: &ComposerDraftKey, server_id: &str) {
+    move_form(state, key, server_id, None);
+}
+
+fn move_form(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    server_id: &str,
+    added: Option<ProjectInfo>,
+) {
     if displayed_host_id(state) == server_id || state.compose.creating.contains_key(key) {
         return;
     }
@@ -78,6 +93,7 @@ pub(crate) fn choose_host(state: &mut State, key: &ComposerDraftKey, server_id: 
         key,
         project,
         without,
+        added: added.map(|project| (server_id.to_owned(), project)),
     });
     place(state);
 }
@@ -88,7 +104,10 @@ pub(crate) fn place(state: &mut State) {
     if !state.projects_loaded {
         return;
     }
-    let Some(unplaced) = state.compose.unplaced.take() else {
+    // Until the switch is confirmed, the projects may still be those of the host it left.
+    let switching = state.pending_host_switch.is_some();
+    let ready = |unplaced: &mut Unplaced| !switching || unplaced.added.is_none();
+    let Some(unplaced) = state.compose.unplaced.take_if(ready) else {
         return;
     };
     let key = unplaced.key.clone();
@@ -98,8 +117,15 @@ pub(crate) fn place(state: &mut State) {
     let (id, shared) = &unplaced.project;
     let none = supports_no_project(state).then(no_project);
     let known = || state.projects.iter();
+    // The form is back on the host it left if the switch failed.
+    let displayed = displayed_host_id(state);
+    let added = unplaced.added.as_ref();
+    let added = added.filter(|(server_id, _)| *server_id == displayed);
+    let id = added.map_or(id, |(_, project)| &project.id);
     let same = known()
         .find(|p| p.id == *id)
+        // The host may have yet to list what was just added to it.
+        .or(added.map(|(_, project)| project))
         .or_else(|| known().find(|p| !shared.is_empty() && p.view_key == *shared));
     let found = match same {
         None if unplaced.without && none.is_some() => none,
@@ -111,11 +137,15 @@ pub(crate) fn place(state: &mut State) {
     }
 }
 
+/// The form in use, unless it is creating its workspace already.
+fn in_use(state: &State) -> Option<ComposerDraftKey> {
+    let key = state.workspace_composer_key().filter(|_| shown(state))?;
+    (!state.compose.creating.contains_key(&key)).then_some(key)
+}
+
 /// Goes on with a project that was just added: in the form in use, else in one of its own.
 pub(crate) fn project_added(state: &mut State, project: ProjectInfo) {
-    let creating = |key: &ComposerDraftKey| state.compose.creating.contains_key(key);
-    let key = state.workspace_composer_key().filter(|key| !creating(key));
-    match key.filter(|_| shown(state)) {
+    match in_use(state) {
         Some(key) => {
             state.compose.unplaced.take_if(|old| old.key == key);
             set_form_project(state, &key, &project);
@@ -124,16 +154,36 @@ pub(crate) fn project_added(state: &mut State, project: ProjectInfo) {
     }
 }
 
+/// [`project_added`] on a host that is not displayed, which it switches to.
+pub(crate) fn project_added_on(state: &mut State, server_id: &str, project: ProjectInfo) {
+    let command = BridgeCommand::FetchHostWorkspaceDirectory {
+        server_id: server_id.to_owned(),
+    };
+    send_host_command(state, command);
+    let id = project.id.clone();
+    match in_use(state) {
+        Some(key) => move_form(state, &key, server_id, Some(project)),
+        None => new_workspace_on(state, server_id, project),
+    }
+    if displayed_host_id(state) == server_id {
+        state.expanded_groups.insert(id);
+        // Setup is about the host that was left, and covers the form.
+        if !matches!(state.onboarding, Onboarding::Pending | Onboarding::Hidden) {
+            state.complete_onboarding();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::BridgeCommand;
+    use crate::bridge::{BridgeEvent, ConnectListen};
     use crate::state::{
-        ConnectionStatus, ServerInfoRole, ServerInfoView, ShellMenu, Workspace, apply_server_info,
-        finish_host_switch, sample_connected_hosts,
+        ConnectionStatus, ServerInfoRole, ServerInfoView, ShellMenu, Workspace, WorkspaceTabSlot,
+        apply_server_info, finish_host_switch, open_workspace_tab, sample_connected_hosts,
     };
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
-    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     fn project(id: &str, view_key: &str) -> ProjectInfo {
         ProjectInfo {
@@ -245,6 +295,82 @@ mod tests {
     }
 
     #[test]
+    fn the_form_moves_to_the_host_of_an_added_project() {
+        let (mut rt, received, peer) = form();
+        let server_id = peer.clone();
+        rt.update(move |state, _| project_added_on(state, &server_id, project("new", "n")));
+        rt.frame(0.016);
+        let commands: Vec<_> = received.try_iter().collect();
+        assert!(commands.iter().any(|command| matches!(command,
+            BridgeCommand::FetchHostWorkspaceDirectory { server_id } if *server_id == peer)));
+        assert_eq!(displayed_host_id(&rt.state), peer);
+        let request = commands.iter().find_map(|command| match command {
+            BridgeCommand::SelectHost { request_id, .. } => Some(*request_id),
+            _ => None,
+        });
+        rt.update(move |state, _| finish_host_switch(state, request.unwrap(), true, Some(peer)));
+        // The host has yet to list the project.
+        projects_arrive(&mut rt, &[project("x", "x")]);
+        rt.frame(0.016);
+        assert_eq!(chosen(&rt.state).id, "new");
+        assert_eq!(rt.state.composer.text, "Fix it");
+        assert!(rt.state.expanded_groups.contains("new"));
+    }
+
+    /// The projects of the displayed host arrive.
+    fn projects_arrive(rt: &mut Runtime<State>, projects: &[ProjectInfo]) {
+        let projects = projects.to_vec();
+        rt.update(move |state, _| {
+            state.projects = projects;
+            state.projects_loaded = true;
+            place(state);
+        });
+    }
+
+    /// The form, on its way to the host of an added project, and the request to switch.
+    fn following() -> (Runtime<State>, u64) {
+        let (mut rt, received, peer) = form();
+        rt.update(move |state, _| project_added_on(state, &peer, project("new", "n")));
+        let request = received.try_iter().find_map(|command| match command {
+            BridgeCommand::SelectHost { request_id, .. } => Some(request_id),
+            _ => None,
+        });
+        (rt, request.unwrap())
+    }
+
+    #[test]
+    fn a_form_that_could_not_follow_an_added_project_keeps_its_own() {
+        // The host it leaves may still report its projects.
+        for late in [false, true] {
+            let (mut rt, request) = following();
+            if late {
+                let own = [project("other", "o"), project("app", "remote:app")];
+                projects_arrive(&mut rt, &own);
+                assert!(rt.state.compose.unplaced.is_some());
+            }
+            rt.update(move |state, _| finish_host_switch(state, request, false, None));
+            rt.frame(0.016);
+            assert_eq!(displayed_host_id(&rt.state), "manager");
+            assert!(rt.state.compose.unplaced.is_none());
+            assert_eq!(chosen(&rt.state).id, "app");
+            assert_eq!(rt.state.composer.text, "Fix it");
+        }
+    }
+
+    #[test]
+    fn an_added_project_is_placed_once_its_host_is_confirmed() {
+        let (mut rt, request) = following();
+        projects_arrive(&mut rt, &[project("app", "remote:app")]);
+        let peer = Some(displayed_host_id(&rt.state));
+        rt.update(move |state, _| finish_host_switch(state, request, true, peer));
+        projects_arrive(&mut rt, &[project("x", "x")]);
+        rt.frame(0.016);
+        assert!(rt.state.compose.unplaced.is_none());
+        assert_eq!(chosen(&rt.state).id, "new");
+        assert_eq!(rt.state.composer.text, "Fix it");
+    }
+
+    #[test]
     fn the_shortcut_for_a_new_workspace_chooses_the_project_of_the_form() {
         let (mut rt, _received, _) = form();
         let key = rt.state.workspace_composer_key();
@@ -313,5 +439,242 @@ mod tests {
         rt.frame(0.016);
         rt.click("new-workspace-host-add");
         assert_eq!(rt.state.page, Page::Settings);
+    }
+
+    /// A [`form`] whose tabs are saved, fed the events of the bridge.
+    struct Session {
+        rt: Runtime<State>,
+        events: Sender<BridgeEvent>,
+        received: Receiver<BridgeCommand>,
+        peer: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Session {
+        fn new() -> Self {
+            let (mut rt, received, peer) = form();
+            let (events, incoming) = channel();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("desktop-layout.json");
+            rt.update(move |state, _| {
+                state.bridge_events = Some(incoming);
+                state.set_layout_store_path(path);
+                state.connect_layout("manager", "test");
+            });
+            let mut session = Self {
+                rt,
+                events,
+                received,
+                peer,
+                _dir: dir,
+            };
+            session.lists("ws", &own_projects(), false);
+            assert_eq!(session.rt.state.composer.text, "Fix it");
+            session
+        }
+
+        fn deliver(&mut self, event: BridgeEvent) {
+            self.events.send(event).unwrap();
+            self.rt.update(|state, tx| {
+                crate::live::poll(state, 0., tx);
+            });
+            self.rt.frame(0.016);
+        }
+
+        fn lists(&mut self, workspace: &str, projects: &[ProjectInfo], projects_first: bool) {
+            let workspaces = vec![Workspace {
+                id: workspace.into(),
+                ..Default::default()
+            }];
+            let mut events = [
+                BridgeEvent::Directory { workspaces },
+                BridgeEvent::Projects {
+                    projects: projects.to_vec(),
+                },
+            ];
+            if projects_first {
+                events.reverse();
+            }
+            for event in events {
+                self.deliver(event);
+            }
+        }
+
+        /// The bridge leaves the host it was on, and reports whether it reached the next one.
+        fn switched(&mut self, reached: bool) {
+            let request = self.received.try_iter().find_map(|command| match command {
+                BridgeCommand::SelectHost { request_id, .. } => Some(request_id),
+                _ => None,
+            });
+            self.deliver(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Disconnected {
+                    reason: "switching".into(),
+                },
+            ));
+            self.deliver(BridgeEvent::SelectHostFinished {
+                request_id: request.unwrap(),
+                result: reached.then_some(()).ok_or_else(|| "unreachable".into()),
+                active_host: reached.then(|| self.peer.clone()),
+            });
+        }
+
+        /// The handshake of a host, up to its directory.
+        fn connected(&mut self, server_id: &str) {
+            let (role, features) = if server_id == "manager" {
+                let features = ["connectedHosts".to_owned()].into();
+                (ServerInfoRole::Manager, features)
+            } else {
+                (ServerInfoRole::Routed(server_id.into()), Default::default())
+            };
+            let info = ServerInfoView {
+                server_id: server_id.into(),
+                features,
+                ..Default::default()
+            };
+            self.deliver(BridgeEvent::ServerInfo(info, role));
+            self.deliver(BridgeEvent::ConnectionChanged(
+                ConnectionStatus::Connected {
+                    endpoint: "test".into(),
+                },
+            ));
+            self.deliver(BridgeEvent::ServerIdentity {
+                supports_rewind: false,
+                agent_history_search: false,
+                archived_agents_filter: false,
+                server_id: server_id.into(),
+                endpoint: "test".into(),
+                connect_listen: ConnectListen::new("test"),
+                local_daemon: false,
+                home: std::env::temp_dir(),
+            });
+        }
+
+        /// Goes to the peer: for a project added there, else by the form's own choice.
+        fn leave(&mut self, added: bool) {
+            let peer = self.peer.clone();
+            self.rt.update(move |state, _| {
+                if added {
+                    project_added_on(state, &peer, project("new", "n"));
+                } else {
+                    let key = state.workspace_composer_key().unwrap();
+                    choose_host(state, &key, &peer);
+                }
+            });
+            self.rt.frame(0.016);
+            assert_eq!(displayed_host_id(&self.rt.state), self.peer);
+        }
+
+        /// The form shows on its own, with the project and the text.
+        fn assert_form(&self, project: &str, text: &str) {
+            let state = &self.rt.state;
+            assert!(state.standalone_form());
+            assert!(self.rt.find("new-workspace-host").is_some());
+            assert_eq!(chosen(state).id, project);
+            assert_eq!(state.composer.text, text);
+            let ActiveTab::Other(tab) = &state.active_tab else {
+                panic!("the form is not shown");
+            };
+            assert_eq!(
+                state.selected_workspace_tabs(),
+                [WorkspaceTabSlot::Other(tab.clone())]
+            );
+        }
+    }
+
+    fn own_projects() -> [ProjectInfo; 2] {
+        [project("other", "o"), project("app", "remote:app")]
+    }
+
+    #[test]
+    fn the_form_outlives_the_handshake_of_the_host_it_moves_to() {
+        for (added, placed) in [(true, "new"), (false, "p1")] {
+            for text in ["Fix it", ""] {
+                for projects_first in [false, true] {
+                    let mut session = Session::new();
+                    session.rt.update(move |state, _| {
+                        state.selected_composer_mut().replace_text(text);
+                    });
+                    session.leave(added);
+                    session.switched(true);
+                    let peer = session.peer.clone();
+                    session.connected(&peer);
+                    let theirs = [project("x", "x"), project("p1", "remote:app")];
+                    session.lists("theirs", &theirs, projects_first);
+                    session.assert_form(placed, text);
+                    // The host lists its workspaces again whenever they change.
+                    session.lists("theirs", &theirs, projects_first);
+                    session.assert_form(placed, text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_form_returns_to_its_host_when_the_other_is_not_reached() {
+        for added in [false, true] {
+            for text in ["Fix it", ""] {
+                let mut session = Session::new();
+                session.rt.update(move |state, _| {
+                    state.selected_composer_mut().replace_text(text);
+                });
+                session.leave(added);
+                session.switched(false);
+                assert_eq!(displayed_host_id(&session.rt.state), "manager");
+                session.assert_form("app", text);
+                session.connected("manager");
+                session.lists("ws", &own_projects(), false);
+                session.assert_form("app", text);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_moved_form_follows_to_another_host() {
+        for added in [false, true] {
+            let mut session = Session::new();
+            session.rt.update(|state, _| {
+                // Tabs of the workspace, and two forms outside of it.
+                let path = "/ws/a.rs".to_owned();
+                open_workspace_tab(state, WorkspaceTab::File { path });
+                state.open_browser_tab(Some("https://example.com/".into()));
+                assert_eq!(state.browsers.len(), 1);
+                state.leave_workspace();
+                new_workspace_in(state, project("other", "o"));
+                state.selected_composer_mut().replace_text("Stays behind");
+                new_workspace_in(state, project("app", "remote:app"));
+                state.selected_composer_mut().replace_text("Goes along");
+                assert_eq!(state.selected_workspace_tabs().len(), 2);
+            });
+            session.leave(added);
+            session.switched(true);
+            let peer = session.peer.clone();
+            session.connected(&peer);
+            let state = &session.rt.state;
+            assert!(state.workspace_tabs.keys().all(String::is_empty));
+            assert!(state.files.is_empty() && state.browsers.is_empty());
+            session.lists("theirs", &[project("p1", "remote:app")], false);
+            session.assert_form(if added { "new" } else { "p1" }, "Goes along");
+        }
+    }
+
+    #[test]
+    fn an_added_project_opens_a_form_on_its_host_when_none_is_in_use() {
+        for projects_first in [false, true] {
+            let mut session = Session::new();
+            session.rt.update(|state, _| {
+                state.active_tab = ActiveTab::Agent;
+                assert!(in_use(state).is_none());
+            });
+            session.leave(true);
+            session.switched(true);
+            let peer = session.peer.clone();
+            session.connected(&peer);
+            session.lists("theirs", &[project("x", "x")], projects_first);
+            let state = &session.rt.state;
+            assert!(shown(state));
+            assert_eq!(chosen(state).id, "new");
+            assert_eq!(state.composer.text, "");
+            assert!(session.rt.find("new-workspace-host").is_some());
+        }
     }
 }

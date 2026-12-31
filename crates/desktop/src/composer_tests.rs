@@ -276,16 +276,17 @@ fn an_added_project_opens_the_form_without_a_workspace() {
     state.projects.clear();
     state.compose.catalog_key = Some(selected_catalog(&state));
     state.server_info = Some(crate::state::ServerInfoView {
-        features: std::collections::BTreeSet::from(["projectAdd".to_owned()]),
+        server_id: "manager".to_owned(),
+        features: ["projectAdd".to_owned(), "stableProjectIdentity".to_owned()].into(),
         ..Default::default()
     });
     let mut rt = runtime(state);
-    rt.update(|state, _| crate::view::add_project::open(state));
+    rt.update(|state, _| crate::view::add_project::open(state, None));
     rt.update(|state, _| crate::view::add_project::submit_path(state, "/repo"));
     let reply = drain(&received)
         .into_iter()
         .find_map(|command| match command {
-            BridgeCommand::AddProject { reply, .. } => Some(reply),
+            BridgeCommand::HostAddProject { reply, .. } => Some(reply),
             _ => None,
         })
         .expect("the project is added");

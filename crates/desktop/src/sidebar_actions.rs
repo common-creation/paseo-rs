@@ -345,8 +345,18 @@ pub(crate) fn new_workspace_on(state: &mut State, server_id: &str, project: Proj
     });
 }
 
-/// Open the host's Add project flow without creating a workspace.
+/// Opens the Add project dialog, which goes on to the New workspace form.
 pub(crate) fn add_project(state: &mut State) {
+    add_project_on(state, None);
+}
+
+/// [`add_project`] from a screen of the displayed host.
+pub(crate) fn add_project_here(state: &mut State) {
+    let displayed = crate::state::displayed_host_id(state);
+    add_project_on(state, Some(&displayed));
+}
+
+fn add_project_on(state: &mut State, preferred: Option<&str>) {
     state.row_menu = None;
     state.open_menu = None;
     if !state.live_mode {
@@ -358,11 +368,7 @@ pub(crate) fn add_project(state: &mut State) {
     if state.creating_workspace.is_some() || state.add_project_dialog.is_some() {
         return;
     }
-    if !state.is_connected() || state.bridge_commands.is_none() {
-        bridge_unavailable(state, "プロジェクトを追加できません");
-        return;
-    }
-    crate::view::add_project::open(state);
+    crate::view::add_project::open(state, preferred);
 }
 
 /// Upstream's new-workspace flow with its default "local" isolation: a directory workspace in
