@@ -167,7 +167,7 @@ if [[ $profile == live ]]; then
     fi
 elif (($# == 0)); then
     run_live=true
-    set -- upstream_interop:: composer_interop:: cli_interop:: hosts_interop:: relay:: upstream_manager::
+    set -- upstream_interop:: composer_interop:: cli_interop:: hosts_interop:: relay:: upstream_manager:: usage_host::
 fi
 for filter in "$@"; do
     [[ -n $filter ]] || usage

@@ -80,6 +80,12 @@ mod setup;
 mod skills;
 pub(crate) use skills::{SkillsConfirm, SkillsDraft};
 pub(crate) mod turn_overlay;
+mod usage_host;
+#[doc(hidden)]
+pub use usage_host::HostUsagePart;
+pub(crate) use usage_host::{
+    ShownUsage, USAGE_SETTING, UsageHost, UsageMenu, UsagePage, UsageStanding,
+};
 mod workspace_layout;
 #[cfg(test)]
 pub(crate) use fork::fork_turn;
@@ -2910,6 +2916,8 @@ pub struct State {
     pub(crate) usage_settled: bool,
     /// How many lines the sidebar's usage had last.
     pub(crate) usage_lines: u8,
+    /// The usage of a picked host that is not the shown one, and the menu that picks it.
+    pub(crate) usage_host: UsageHost,
     /// The scripts in the menu of a compact header.
     pub(crate) header_scripts_open: bool,
     /// The usage of each agent's account, read while its context window details are open.
@@ -3462,6 +3470,7 @@ impl Default for State {
             // The usage above is all there is until a host has its own.
             usage_settled: true,
             usage_lines: 1,
+            usage_host: UsageHost::default(),
             header_scripts_open: false,
             agent_usage: Default::default(),
             branch_switch: None,
@@ -8906,6 +8915,7 @@ pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
         state.compose.picker = Default::default();
         state.compose.menu_owner = None;
         state.sidebar_menu = Default::default();
+        state.usage_host.menu = Default::default();
     }
     state.open_menu = menu;
 }

@@ -30,11 +30,13 @@ use crate::sidebar_model::{
     effective_status, format_pct, identity_color_index, pinned_usage, project_initial,
     usage_reset_text,
 };
-use crate::sidebar_model::{UsageLayout, compact_period, effective_pins, usage_layout};
+use crate::sidebar_model::{
+    UsageLayout, arranged_reports, compact_period, effective_pins, usage_layout,
+};
 use crate::sidebar_project_menu as project_menu;
 use crate::state::{
-    ConnectionStatus, Page, ShellMenu, State, Workspace, WorkspaceKind, open_settings,
-    set_open_menu, toggle_sidebar,
+    ConnectionStatus, Page, ShellMenu, ShownUsage, State, UsageMenu, UsagePage, UsageStanding,
+    Workspace, WorkspaceKind, host_label_for, open_settings, set_open_menu, toggle_sidebar,
 };
 use crate::state::{split_host_plugin, update_settings};
 use crate::theme::{Theme, metrics, type_scale};
@@ -2356,6 +2358,7 @@ fn footer_layout(sources: &[PinnedUsageSource], available: f32) -> UsageLayout {
 fn push_usage_source(
     line: &mut El,
     state: &State,
+    host: &str,
     first: bool,
     source: &PinnedUsageSource,
     layout: UsageLayout,
@@ -2369,7 +2372,7 @@ fn push_usage_source(
             state,
             &source.glyph,
             source.icon.as_deref(),
-            crate::state::displayed_host(state),
+            Some(host),
             metrics::ICON_SM,
             t.foreground_muted,
         ));
@@ -2425,7 +2428,8 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
     if !state.settings.usage_in_sidebar() {
         return None;
     }
-    let sources = pinned_usage(&state.usage_reports, &state.settings.usage, lang);
+    let usage = state.sidebar_usage();
+    let sources = pinned_usage(usage.reports, &state.settings.usage, lang);
     let line = || {
         row()
             .key("sidebar-usage-row")
@@ -2441,7 +2445,7 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
             .hover_fill(t.surface_sidebar_hover)
             .on_press(toggle_usage_popover)
     };
-    if state.usage_pending() {
+    if usage.standing == UsageStanding::Loading {
         // As many lines as the item had last, so its values land without moving the footer.
         let lines = (0..state.usage_lines).map(|_| usage_skeleton(t));
         return Some(
@@ -2497,13 +2501,13 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
             .clip_rounded(0.);
         for source in &sources {
             let mut group = row().h(16.).center_y();
-            push_usage_source(&mut group, state, true, source, layout, t);
+            push_usage_source(&mut group, state, usage.host, true, source, layout, t);
             groups.push_child(group);
         }
         return Some(line.child(groups));
     }
     for (index, source) in sources.iter().enumerate() {
-        push_usage_source(&mut line, state, index == 0, source, layout, t);
+        push_usage_source(&mut line, state, usage.host, index == 0, source, layout, t);
     }
     Some(line)
 }
@@ -2551,7 +2555,7 @@ fn usage_pin_button(lang: Lang, key: String, pin: UsagePin, pins: &[UsagePin], t
         t,
     )
     .on_press(move |state: &mut State| {
-        let mut current = effective_pins(&state.usage_reports, &state.settings.usage);
+        let mut current = effective_pins(state.popover_usage().reports, &state.settings.usage);
         if current.contains(&pin) {
             current.retain(|p| p != &pin)
         } else {
@@ -2610,13 +2614,14 @@ fn usage_metric(
 
 fn usage_report_detail(
     state: &State,
-    lang: Lang,
+    host: &str,
     report: &UsageReportView,
-    display: UsageDisplay,
     pins: &[UsagePin],
     now_ms: i64,
     t: &Theme,
 ) -> El {
+    let lang = state.settings.lang();
+    let display = state.settings.usage.display_as;
     let mut title = row()
         .gap(6.0)
         .center_y()
@@ -2624,7 +2629,7 @@ fn usage_report_detail(
             state,
             &report.glyph,
             report.icon.as_deref(),
-            crate::state::displayed_host(state),
+            Some(host),
             metrics::ICON_SM,
             t.foreground_muted,
         ))
@@ -2736,81 +2741,239 @@ fn usage_report_detail(
     detail
 }
 
-fn usage_options(state: &State, t: &Theme) -> El {
+/// The settings of the usage popover (upstream `UsageOptions`): the host and the sources to show
+/// a level down, then what is switched right here.
+fn usage_options(
+    state: &State,
+    usage: ShownUsage,
+    hosts: &[(String, String)],
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let label = tr(state.settings.lang(), "設定");
+    let open = state.usage_host.menu.open;
+    let trigger = icon_button(
+        "usage-options-menu",
+        &icons::SETTINGS,
+        label,
+        24.0,
+        metrics::ICON_SM,
+        t.foreground_muted,
+        t,
+    )
+    .expanded(open)
+    .on_press(move |state: &mut State| {
+        state.usage_host.menu = UsageMenu {
+            open: !open,
+            page: None,
+        }
+    });
+    let mut menu = Menu::new("usage-options-surface")
+        .label(label)
+        .trigger(trigger)
+        .open(open)
+        // Beside the popover, past its padding: the reports show what a change does.
+        .placement(Placement::RightStart)
+        .gutter(18.0)
+        .min_width(USAGE_OPTIONS_WIDTH)
+        .max_width(USAGE_OPTIONS_WIDTH);
+    if open {
+        menu = usage_options_root(state, usage, hosts, t, menu);
+    }
+    menu.on_close(|state: &mut State| state.usage_host.menu = UsageMenu::default())
+        .build(kit, layer)
+}
+
+/// The width of upstream's usage settings.
+const USAGE_OPTIONS_WIDTH: f32 = 340.0;
+
+fn usage_options_root(
+    state: &State,
+    usage: ShownUsage,
+    hosts: &[(String, String)],
+    t: &Theme,
+    mut menu: Menu,
+) -> Menu {
     let lang = state.settings.lang();
-    let mut options = row().w_full().center_y().gap(6.).child(
-        text(tr(lang, "割合"))
-            .font(type_scale::sm())
-            .color(t.foreground)
-            .grow(1.),
-    );
-    for (key, label, mode) in [
-        ("usage-used", tr(lang, "使用済み"), UsageDisplay::Used),
-        ("usage-remaining", tr(lang, "残り"), UsageDisplay::Remaining),
-    ] {
-        let selected = state.settings.usage.display_as == mode;
-        options.push_child(
-            row()
-                .key(key)
-                .role("radio")
-                .label(label)
-                .checked(selected)
-                .focusable(true)
-                .px(8.)
-                .py(4.)
-                .radius(6.)
-                .hover_fill(t.surface_sidebar_hover)
-                .child(
-                    text(label)
-                        .font(type_scale::sm_medium())
-                        .color(if selected {
-                            t.accent
-                        } else {
-                            t.foreground_muted
-                        }),
-                )
-                .on_press(move |state: &mut State| {
-                    update_settings(state, |s| s.usage.display_as = mode)
-                }),
+    let page = |page: UsagePage, key: &str, label: &str, entries: &dyn Fn() -> Vec<MenuEntry>| {
+        let open = state.usage_host.menu.page == Some(page);
+        MenuItem::new(label)
+            .key(key)
+            .submenu(if open { entries() } else { Vec::new() }, open)
+            .submenu_min_width(220.)
+            .on_select(move |state: &mut State| state.usage_host.menu.set(page, true))
+            .on_submenu(move |state: &mut State, open| state.usage_host.menu.set(page, open))
+    };
+    if hosts.len() > 1 {
+        let entries = || usage_host_page(state, usage.host, hosts, t);
+        let label = tr(lang, "ホスト");
+        menu = menu.item(
+            page(UsagePage::Host, "usage-options-host", label, &entries)
+                .shortcut(host_label_for(state, usage.host)),
         );
     }
-    let visible = state.settings.usage_in_sidebar();
+    if !usage.reports.is_empty() {
+        let entries = || usage_sources_page(state, usage, t);
+        let label = tr_en(lang, "ソース", "Sources");
+        let shown = usage.reports.iter();
+        let shown = shown.filter(|report| report.is_visible(&state.settings.usage));
+        let (shown, total) = (shown.count(), usage.reports.len());
+        menu = menu.item(
+            page(UsagePage::Sources, "usage-options-sources", label, &entries).shortcut(
+                match lang {
+                    Lang::Ja => format!("{shown} / {total}"),
+                    Lang::En => format!("{shown} of {total}"),
+                },
+            ),
+        );
+    }
+    let mut fields = Vec::new();
+    if state.has_usage_setting(usage.host) {
+        let host = usage.host;
+        let checks = state.usage_checks(host);
+        let label = tr(lang, "使用状況を確認");
+        let hint = trf(
+            lang,
+            "すべてのデバイスで {0} に適用",
+            &[&host_label_for(state, host)],
+        );
+        let on = checks == Some(true);
+        let toggle = super::settings::switch("usage-check", label, on, checks.is_none(), t, {
+            move |state| state.set_usage_checks(!on)
+        });
+        let mut field = usage_option(label, Some(&hint), toggle, t);
+        if let Some(error) = state.usage_checks_error(host) {
+            field = col()
+                .w_full()
+                .child(
+                    text(error.to_owned())
+                        .key("usage-check-error")
+                        .font(type_scale::sm())
+                        .color(t.status_danger)
+                        .w_full()
+                        .wrap()
+                        .px(12.)
+                        .pt(10.),
+                )
+                .child(field);
+        }
+        fields.push(field);
+    }
     let label = tr(lang, "サイドバーに概要を表示");
-    col().w_full().gap(6.).child(options).child(
-        row()
-            .key("usage-show-sidebar")
-            .role("switch")
-            .label(label)
-            .checked(visible)
-            .focusable(true)
+    let hint = tr(lang, "ピン留めした期間をサイドバーの下部に表示します");
+    let toggle = super::settings::switch(
+        "usage-show-in-sidebar",
+        label,
+        state.settings.usage_in_sidebar(),
+        false,
+        t,
+        |state| {
+            // The popover opens from the summary, or without it from the icon: its trigger goes.
+            set_open_menu(state, None);
+            update_settings(state, |s| s.set_usage_in_sidebar(!s.usage_in_sidebar()));
+        },
+    );
+    fields.push(usage_option(label, Some(hint), toggle, t));
+    let display = super::settings::usage::display_as(lang, state.settings.usage.display_as, t);
+    fields.push(usage_option(tr(lang, "割合"), None, display, t));
+    for (index, field) in fields.into_iter().enumerate() {
+        if index > 0 || hosts.len() > 1 || !usage.reports.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.custom(field);
+    }
+    menu
+}
+
+/// One setting of the menu (upstream `SettingsRow` in `MenuSettingsRows`).
+fn usage_option(title: &str, hint: Option<&str>, control: El, t: &Theme) -> El {
+    let mut texts = col().grow(1.).shrink().min_w(0.).gap(2.).child(
+        text(title.to_owned())
+            .font(type_scale::base())
+            .color(t.foreground)
             .w_full()
-            .center_y()
-            .child(
-                text(label)
-                    .font(type_scale::sm())
-                    .color(t.foreground)
-                    .grow(1.),
+            .wrap(),
+    );
+    if let Some(hint) = hint {
+        texts.push_child(
+            text(hint.to_owned())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+    row()
+        .w_full()
+        .px(12.)
+        .py(8.)
+        .gap(12.)
+        .center_y()
+        .child(texts)
+        .child(control)
+}
+
+fn usage_host_page(
+    state: &State,
+    shown: &str,
+    hosts: &[(String, String)],
+    t: &Theme,
+) -> Vec<MenuEntry> {
+    hosts
+        .iter()
+        .map(|(server_id, label)| {
+            let id = server_id.clone();
+            MenuEntry::item(
+                MenuItem::new(label)
+                    .key(format!("usage-options-host-{server_id}"))
+                    .lead(host_status_icon(state, server_id, t))
+                    .checked(server_id == shown)
+                    .on_select(move |state: &mut State| state.pick_usage_host(&id)),
             )
-            .child(
-                row()
-                    .w(36.)
-                    .h(20.)
-                    .padding(2.)
-                    .radius(10.)
-                    .fill(if visible { t.accent } else { t.surface3 })
-                    .child(
-                        el().size(16., 16.)
-                            .radius(8.)
-                            .fill(Color::WHITE)
-                            .ml(if visible { 16. } else { 0. }),
-                    ),
-            )
-            .on_press(|state: &mut State| {
-                // Hiding the summary removes the popover's trigger with it.
-                set_open_menu(state, None);
-                update_settings(state, |s| s.set_usage_in_sidebar(!s.usage_in_sidebar()))
-            }),
-    )
+        })
+        .collect()
+}
+
+fn usage_sources_page(state: &State, usage: ShownUsage, t: &Theme) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
+    let prefs = &state.settings.usage;
+    arranged_reports(usage.reports, prefs)
+        .into_iter()
+        .map(|report| {
+            let id = report.id.clone();
+            let on = report.is_visible(prefs);
+            let inactive = !on && report.default_enabled == Some(false);
+            let description = report
+                .account_label
+                .as_deref()
+                .into_iter()
+                .chain(inactive.then(|| tr(lang, "プロバイダー無効")))
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let mut item = MenuItem::new(&report.source_label)
+                .key(format!("usage-source-toggle-{id}"))
+                .lead(usage_source_glyph(
+                    state,
+                    &report.glyph,
+                    report.icon.as_deref(),
+                    Some(usage.host),
+                    metrics::ICON_SM,
+                    t.foreground_muted,
+                ))
+                .checked(on)
+                .on_select(move |state: &mut State| {
+                    update_settings(state, |s| {
+                        s.usage.card_visibility.insert(id.clone(), !on);
+                    });
+                });
+            if !description.is_empty() {
+                item = item.description(description);
+            }
+            MenuEntry::item(item)
+        })
+        .collect()
 }
 
 /// The usage row as the trigger of the usage popover.
@@ -2827,16 +2990,23 @@ fn usage_popover(state: &State, trigger: El, t: &Theme, kit: &Kit, layer: &mut V
         .open(open)
         .placement(Placement::TopStart)
         .width(320.0);
+    // The settings open over the popover, so they go to the layer after it.
+    let mut menus = Vec::new();
     if open {
-        usage = usage.child(usage_details(state, t));
+        usage = usage.child(usage_details(state, t, kit, &mut menus));
     }
-    usage
+    let trigger = usage
         .on_close(|state: &mut State| set_open_menu(state, None))
-        .build(kit, layer)
+        .build(kit, layer);
+    layer.extend(menus);
+    trigger
 }
 
-fn usage_details(state: &State, t: &Theme) -> El {
+fn usage_details(state: &State, t: &Theme, kit: &Kit, menus: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
+    let usage = state.popover_usage();
+    let hosts = state.usage_host_choices();
+    let host = host_label_for(state, usage.host);
     // Leave room above the trigger for the surface padding, gutter and screen edge.
     let trigger = if state.settings.usage_in_sidebar() {
         "sidebar-usage-row"
@@ -2844,77 +3014,125 @@ fn usage_details(state: &State, t: &Theme) -> El {
         "sidebar-usage-icon"
     };
     let available = rune::memo::layout_with(trigger, |r| r[1]).unwrap_or(520.);
+    let mut title = col().grow(1.0).shrink().min_w(0.).child(
+        text(tr(lang, "使用状況"))
+            .font(type_scale::base_medium())
+            .color(t.foreground),
+    );
+    if hosts.len() > 1 {
+        title.push_child(
+            text(host.clone())
+                .key("usage-popover-host")
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .truncate(),
+        );
+    }
+    let mut head = row().w_full().center_y().gap(4.).child(title);
+    let readable = !matches!(
+        usage.standing,
+        UsageStanding::Off | UsageStanding::Unsupported
+    );
+    if readable {
+        head.push_child(
+            icon_button(
+                "usage-refresh",
+                &icons::ROTATE_CW,
+                tr(lang, "更新"),
+                24.0,
+                metrics::ICON_SM,
+                t.foreground_muted,
+                t,
+            )
+            .on_press(sidebar_actions::refresh_usage),
+        );
+    }
+    // A host without usage has nothing to set but the choice of another one.
+    if usage.standing != UsageStanding::Unsupported || hosts.len() > 1 {
+        head.push_child(usage_options(state, usage, &hosts, t, kit, menus));
+    }
     let mut body = col()
         .max_h((available - 48.).max(0.))
         .key("usage-details")
         .w_full()
         .gap(14.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text(tr(lang, "使用状況"))
-                        .font(type_scale::base_medium())
-                        .color(t.foreground)
-                        .grow(1.0),
-                )
-                .child(
-                    icon_button(
-                        "usage-refresh",
-                        &icons::ROTATE_CW,
-                        tr(lang, "更新"),
-                        24.0,
-                        metrics::ICON_SM,
-                        t.foreground_muted,
-                        t,
-                    )
-                    .on_press(sidebar_actions::refresh_usage),
-                ),
-        );
-    body.push_child(usage_options(state, t));
-    if let Some(error) = &state.usage_error {
-        body.push_child(
-            text(trf(lang, "使用状況を更新できません: {0}", &[error]))
-                .key("usage-error")
-                .font(type_scale::sm())
-                .color(t.status_danger)
-                .w_full()
-                .wrap(),
-        );
+        .child(head);
+    let note = |note: String| {
+        text(note)
+            .font(type_scale::sm())
+            .color(t.foreground_muted)
+            .w_full()
+            .wrap()
+    };
+    let error = |key: &str, error: String| {
+        text(error)
+            .key(key)
+            .font(type_scale::sm())
+            .color(t.status_danger)
+            .w_full()
+            .wrap()
+    };
+    let button = |key: &str, label: &str, press: fn(&mut State)| {
+        super::action_button(key, label, label, true, t.surface3, t.foreground, {
+            move |state, _| press(state)
+        })
+    };
+    match usage.standing {
+        UsageStanding::Unsupported => {
+            let old = "{0} を更新してプロバイダーの使用状況を確認してください";
+            return body.child(note(trf(lang, old, &[&host])));
+        }
+        UsageStanding::Off => {
+            body.push_child(note(trf(lang, "{0} の使用状況確認はオフです。", &[&host])));
+            if let Some(refused) = state.usage_checks_error(usage.host) {
+                body.push_child(error("usage-turn-on-error", refused.to_owned()));
+            }
+            return body.child(button(
+                "usage-turn-on",
+                tr(lang, "オンにする"),
+                |state| state.set_usage_checks(true),
+            ));
+        }
+        UsageStanding::Ready | UsageStanding::Loading => {}
     }
-    let mut reports = state
-        .usage_reports
+    if let Some(reason) = usage.error {
+        let reason = trf(lang, "使用状況を更新できません: {0}", &[reason]);
+        body.push_child(error("usage-error", reason));
+    }
+    let mut reports = usage
+        .reports
         .iter()
         .filter(|report| report.is_visible(&state.settings.usage))
         .peekable();
+    if usage.reports.is_empty() {
+        let loading = usage.standing == UsageStanding::Loading;
+        let empty = if loading {
+            "使用状況を読み込み中..."
+        } else {
+            "使用状況データがありません"
+        };
+        return body.child(note(tr(lang, empty).to_owned()));
+    }
     if reports.peek().is_none() {
-        body.push_child(
-            text(if state.usage_reports.is_empty() {
-                tr(lang, "使用状況データがありません")
-            } else {
-                tr(lang, "表示中の使用量ソースはありません")
-            })
-            .font(type_scale::sm())
-            .color(t.foreground_muted),
-        );
+        let hidden = tr(lang, "表示中の使用量ソースはありません").to_owned();
+        return body
+            .child(note(hidden).key("usage-all-hidden"))
+            .child(button(
+                "usage-choose-sources",
+                tr(lang, "ソースを選択"),
+                |state| state.usage_host.menu.open = true,
+            ));
     }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
         });
-    let pins = effective_pins(&state.usage_reports, &state.settings.usage);
+    let pins = effective_pins(usage.reports, &state.settings.usage);
     let mut list = col().w_full().gap(14.);
     for report in reports {
         list.push_child(usage_report_detail(
-            state,
-            lang,
-            report,
-            state.settings.usage.display_as,
-            &pins,
-            now_ms,
-            t,
+            state, usage.host, report, &pins, now_ms, t,
         ));
     }
     body.child(

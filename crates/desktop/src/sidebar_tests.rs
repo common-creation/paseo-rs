@@ -2430,7 +2430,8 @@ fn usage_popover_pin_snapshots_defaults_and_changes_display() {
     assert_eq!(pins[1].source_id, "codex");
     rt.click("usage-pin-claude:mock-weekly_model_fable");
     assert_eq!(rt.state.settings.usage.pins.as_ref().unwrap().len(), 3);
-    rt.click("usage-remaining");
+    rt.click("usage-options-menu");
+    rt.click("usage-display-remaining");
     let sources = crate::sidebar_model::pinned_usage(
         &rt.state.usage_reports,
         &rt.state.settings.usage,
@@ -2449,7 +2450,8 @@ fn sidebar_usage_row_hides_with_its_popover_and_returns_from_settings() {
     let popover = rt.presented("usage-details").unwrap().0;
     let row = rt.presented("sidebar-usage-row").unwrap().0;
     assert!(popover[1] >= 0.0 && popover[1] + popover[3] <= row[1]);
-    rt.click("usage-show-sidebar");
+    rt.click("usage-options-menu");
+    rt.click("usage-show-in-sidebar");
     assert!(!rt.state.settings.usage_in_sidebar());
     assert!(rt.find("sidebar-usage-row").is_none());
     assert!(rt.state.open_menu.is_none());
@@ -2536,7 +2538,7 @@ fn usage_pin_edit_preserves_hidden_report_defaults() {
 }
 
 #[test]
-fn usage_long_report_list_scrolls_below_options() {
+fn usage_long_report_list_scrolls_below_the_title() {
     let mut state = State::default();
     let template = state.usage_reports[0].clone();
     for i in 0..12 {
@@ -2550,14 +2552,198 @@ fn usage_long_report_list_scrolls_below_options() {
     // Finish the popover entrance before comparing screen positions.
     rt.settle_all();
     rt.frame(0.0);
-    let options = rt.find("usage-remaining").unwrap();
+    let options = rt.find("usage-options-menu").unwrap();
     let (x, y) = rt.find("usage-report-scroll").unwrap();
     assert!(y > options.1);
     assert_eq!(rt.scroll_at_bottom("usage-report-scroll"), Some(false));
     rt.wheel(x, y, -10000.);
     rt.frame(0.0);
     assert_eq!(rt.scroll_at_bottom("usage-report-scroll"), Some(true));
-    assert_eq!(rt.find("usage-remaining"), Some(options));
+    assert_eq!(rt.find("usage-options-menu"), Some(options));
+}
+
+/// A window that shows the usage of one of two online hosts.
+fn usage_of_two_hosts() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+    let (mut state, received) = live_state();
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "local".into(),
+        hostname: Some("studio".into()),
+        ..Default::default()
+    });
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    (state, received)
+}
+
+fn shows(rt: &Runtime<State>, wanted: &str) -> bool {
+    let elements = rt.elements();
+    elements.iter().any(|el| el.text.as_deref() == Some(wanted))
+}
+
+#[test]
+fn the_usage_settings_pick_the_host() {
+    use crate::state::HostUsagePart;
+    const BUILD: &str = "c72436db-3060-4b9b-94fe-f8f9c3e33388";
+    let (state, _received) = usage_of_two_hosts();
+    let mut rt = runtime(state);
+    let host = |rt: &Runtime<State>| rt.state.popover_usage().host.to_owned();
+    rt.click("sidebar-usage-row");
+    assert!(shows(&rt, "studio"));
+    rt.click("usage-options-menu");
+    rt.click("usage-options-host");
+    assert!(rt.find("usage-options-host-local").is_some());
+    let offline = "usage-options-host-fe04c228-48f3-470b-96a8-77075faee917";
+    assert!(rt.find(offline).is_none());
+    rt.click(&format!("usage-options-host-{BUILD}"));
+    // The menu is done, the popover shows what was picked.
+    assert!(rt.find("usage-options-sources").is_none());
+    assert!(rt.find("usage-popover-host").is_some());
+    assert_eq!(host(&rt), BUILD);
+    assert_eq!(rt.state.settings.usage.server_id.as_deref(), Some(BUILD));
+    assert!(shows(&rt, "Build server"));
+    assert!(shows(&rt, "使用状況を読み込み中..."));
+    assert!(rt.find("sidebar-usage-skeleton").is_some());
+
+    let mut report = rt.state.usage_reports[0].clone();
+    report.id = "claude:build".into();
+    rt.update(|state, _| {
+        let found = HostUsagePart::Found {
+            supported: true,
+            setting: false,
+        };
+        state.apply_host_usage(BUILD, found);
+        let reports = vec![report];
+        let complete = true;
+        state.apply_host_usage(BUILD, HostUsagePart::Reports { reports, complete });
+    });
+    rt.frame(0.0);
+    assert!(rt.find("usage-report-claude:build").is_some());
+    assert!(rt.find("usage-report-claude:mock").is_none());
+    assert!(rt.find("sidebar-usage-skeleton").is_none());
+    assert_eq!(rt.state.usage_reports[0].id, "claude:mock");
+
+    // One that cannot tell its usage can only be left again.
+    rt.update(|state, _| {
+        let found = HostUsagePart::Found {
+            supported: false,
+            setting: false,
+        };
+        state.apply_host_usage(BUILD, found);
+    });
+    rt.frame(0.0);
+    let old = "Build server を更新してプロバイダーの使用状況を確認してください";
+    assert!(shows(&rt, old));
+    assert!(rt.find("usage-refresh").is_none());
+    rt.click("usage-options-menu");
+    rt.click("usage-options-host");
+    rt.click("usage-options-host-local");
+    assert_eq!(host(&rt), "local");
+    assert!(rt.find("usage-report-claude:mock").is_some());
+}
+
+#[test]
+fn the_usage_settings_pick_the_sources() {
+    let (mut state, _received) = usage_of_two_hosts();
+    // The host is no choice while it is the only one.
+    state.connected_hosts.clear();
+    let mut copilot = state.usage_reports[1].clone();
+    copilot.id = "copilot:mock".into();
+    copilot.source_label = "GitHub Copilot".into();
+    copilot.account_label = Some("me@example.com".into());
+    copilot.default_enabled = Some(false);
+    state.usage_reports.insert(0, copilot);
+    let mut rt = runtime(state);
+    rt.click("sidebar-usage-row");
+    assert!(rt.find("usage-popover-host").is_none());
+    rt.click("usage-options-menu");
+    assert!(rt.find("usage-options-host").is_none());
+    assert!(shows(&rt, "2 / 3"));
+    rt.click("usage-options-sources");
+    rt.settle_all();
+    rt.frame(0.0);
+    let sources = ["claude:mock", "codex:mock", "copilot:mock"];
+    let toggle = |id: &str| format!("usage-source-toggle-{id}");
+    let tops = sources.map(|id| rt.presented(&toggle(id)).unwrap().0[1]);
+    assert!(tops.is_sorted(), "by their names: {tops:?}");
+    assert!(shows(&rt, "me@example.com · プロバイダー無効"));
+
+    // Several can be switched in a row.
+    for id in sources {
+        rt.click(&toggle(id));
+    }
+    assert!(shows(&rt, "me@example.com"));
+    assert!(shows(&rt, "1 / 3"));
+    assert!(rt.find("usage-report-copilot:mock").is_some());
+    assert!(rt.find("usage-report-claude:mock").is_none());
+    rt.click(&toggle("copilot:mock"));
+    press(&mut rt, Key::Escape);
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("usage-options-sources").is_none());
+    assert!(rt.find("usage-all-hidden").is_some());
+    rt.click("usage-choose-sources");
+    rt.click("usage-options-sources");
+    rt.click(&toggle("codex:mock"));
+    assert!(rt.find("usage-report-codex:mock").is_some());
+    assert!(rt.find("usage-all-hidden").is_none());
+}
+
+#[test]
+fn the_usage_settings_turn_the_checks_of_a_host_off_and_on() {
+    let (state, received) = usage_of_two_hosts();
+    let mut rt = runtime(state);
+    rt.click("sidebar-usage-row");
+    rt.click("usage-options-menu");
+    assert!(rt.find("usage-check").is_none(), "the host cannot do it");
+    rt.update(|state, _| {
+        let info = state.server_info.as_mut().unwrap();
+        info.features.insert(crate::state::USAGE_SETTING.into());
+    });
+    rt.frame(0.0);
+    let changes = || {
+        let sent = received.try_iter().filter_map(|command| match command {
+            BridgeCommand::SetHostDaemonConfig { server_id, patch } => Some((server_id, patch)),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let change = |on: bool| {
+        let patch = serde_json::json!({"usage": {"enabled": on}});
+        ("local".to_owned(), patch)
+    };
+    let answer = |rt: &mut Runtime<State>, on: bool| {
+        rt.update(|state, _| {
+            let config = serde_json::json!({"usage": {"enabled": on}});
+            state.remember_usage_checks("local", &config);
+            state.usage_checks_answered("local", None);
+        });
+        rt.frame(0.0);
+    };
+    rt.click("usage-check");
+    assert_eq!(changes(), [], "it is not known yet how it is set");
+    rt.update(|state, _| state.remember_usage_checks("local", &serde_json::json!({})));
+    rt.frame(0.0);
+    rt.click("usage-check");
+    assert_eq!(changes(), [change(false)]);
+    assert!(rt.find("usage-report-claude:mock").is_some());
+    answer(&mut rt, false);
+    assert!(rt.find("usage-report-claude:mock").is_none());
+    assert!(rt.find("usage-refresh").is_none());
+    assert!(shows(&rt, "studio の使用状況確認はオフです。"));
+
+    press(&mut rt, Key::Escape);
+    rt.click("usage-turn-on");
+    assert_eq!(changes(), [change(true)]);
+    let refused = "read-only".to_owned();
+    rt.update(|state, _| state.usage_checks_answered("local", Some(&refused)));
+    rt.frame(0.0);
+    assert!(rt.find("usage-turn-on-error").is_some());
+    rt.click("usage-options-menu");
+    assert!(rt.find("usage-check-error").is_some());
+    rt.click("usage-check");
+    assert_eq!(changes(), [change(true)]);
+    answer(&mut rt, true);
+    assert!(rt.find("usage-check-error").is_none());
+    assert!(rt.find("usage-turn-on").is_none());
+    assert!(rt.find("usage-refresh").is_some());
 }
 
 #[test]

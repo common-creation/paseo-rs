@@ -13,6 +13,7 @@ use crate::i18n::{Lang, tr, trf};
 use crate::locale_time::format_reset_time;
 use crate::preferences::{UsageDisplay, UsagePin, UsagePrefs};
 use crate::state::{AgentSession, AgentStatus, Workspace};
+use paseo_core::workspace_provisioning::fixed_locale_compare;
 
 /// Rows a project group shows before "さらに表示" (upstream `selectSidebarGroupVisibility`).
 pub const WORKSPACE_GROUP_LIMIT: usize = 7;
@@ -1281,6 +1282,30 @@ pub fn effective_pins(reports: &[UsageReportView], prefs: &UsagePrefs) -> Vec<Us
         }
     }
     pins
+}
+
+/// Upstream `arrangeUsageReports`: the reports the user arranged in their order, then the rest by
+/// source, account and id.
+pub(crate) fn arranged_reports<'a>(
+    reports: &'a [UsageReportView],
+    prefs: &UsagePrefs,
+) -> Vec<&'a UsageReportView> {
+    let rank = |report: &UsageReportView| {
+        let place = prefs.card_order.iter().position(|id| *id == report.id);
+        place.unwrap_or(usize::MAX)
+    };
+    fn account(report: &UsageReportView) -> &str {
+        report.account_label.as_deref().unwrap_or_default()
+    }
+    let mut arranged: Vec<_> = reports.iter().collect();
+    arranged.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| fixed_locale_compare(&a.source_label, &b.source_label))
+            .then_with(|| fixed_locale_compare(account(a), account(b)))
+            .then_with(|| fixed_locale_compare(&a.id, &b.id))
+    });
+    arranged
 }
 
 impl UsageReportView {

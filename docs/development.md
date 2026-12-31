@@ -202,7 +202,8 @@ The default run without filters proceeds in this order.
 4. `relay.rs` connects the upstream CLI to this daemon, and the Rust client to an upstream daemon it starts itself, through a relay that runs inside the test. It needs only `PASEO_RS_UPSTREAM_BIN`.
 5. `hosts_interop.rs` checks connected host routing in both directions, typed host and tunnel RPCs, and a ticket-based TCP echo over loopback. Run it alone with `scripts/test_upstream_interop.sh run -- hosts_interop::`.
 6. `upstream_manager.rs` checks that a host route through an upstream manager survives the desktop app’s other connections to that manager, and that the connected host’s workspaces stay in the sidebar.
-7. The launcher uses `daemon stop --home <isolated-home> --keep-terminals` to request shutdown over RPC, waits up to 20 seconds from the start of shutdown for the recorded PID to exit, then runs `run --profile live` with a fresh temporary home. `live_e2e_tests.rs` exercises the desktop flow above, including interruption, recorded launch arguments, controls, prompts and attachments, and Markdown rendering. The reply must match `crates/desktop/tests/fixtures/live_markdown_reply.md` including its final newline.
+7. `usage_host.rs` turns the usage checks of an upstream manager off in the settings of the usage popover, then picks a connected host there and checks that its usage is shown.
+8. The launcher uses `daemon stop --home <isolated-home> --keep-terminals` to request shutdown over RPC, waits up to 20 seconds from the start of shutdown for the recorded PID to exit, then runs `run --profile live` with a fresh temporary home. `live_e2e_tests.rs` exercises the desktop flow above, including interruption, recorded launch arguments, controls, prompts and attachments, and Markdown rendering. The reply must match `crates/desktop/tests/fixtures/live_markdown_reply.md` including its final newline.
 
 ```sh
 scripts/test_upstream_interop.sh run -- composer_interop:: cli_interop::

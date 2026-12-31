@@ -129,6 +129,9 @@ pub use terminals::{TerminalCommand, TerminalEvent};
 mod tracks;
 pub use tracks::{TrackCommand, TrackEvent};
 mod recovery;
+mod usage_host;
+#[doc(hidden)]
+pub use usage_host::UsageWatch;
 mod workspace_actions;
 mod workspace_labels;
 pub use workspace_actions::{CatalogEvent, LabelOperation, WorkspaceAction, WorkspaceActionEvent};
@@ -1038,6 +1041,8 @@ pub enum BridgeCommand {
     LeaveHostDevices,
     /// Follows the MCP Servers of exactly these hosts, besides the shown one.
     WatchMcpServers(Vec<String>),
+    /// Follows the usage of a host that is not shown.
+    WatchUsage(UsageWatch),
     McpServer {
         server_id: String,
         request_id: String,
@@ -1792,6 +1797,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
             Self::LeaveHostDevices => formatter.write_str("LeaveHostDevices"),
             Self::WatchMcpServers(_) => formatter.write_str("WatchMcpServers"),
+            Self::WatchUsage(watch) => formatter.debug_tuple("WatchUsage").field(watch).finish(),
             Self::McpServer { .. } => formatter.write_str("McpServer"),
             Self::Authentication(_) => formatter.write_str("Authentication"),
             Self::SaveHostProfile { .. } => formatter.write_str("SaveHostProfile"),
@@ -3401,6 +3407,11 @@ pub enum BridgeEvent {
         server_id: String,
         request_id: String,
         result: Result<crate::state::McpServerAnswer, String>,
+    },
+    /// The usage of the host `WatchUsage` follows.
+    HostUsage {
+        server_id: String,
+        part: crate::state::HostUsagePart,
     },
     /// What happened in the account section `view` opened.
     Authentication {
@@ -6207,6 +6218,7 @@ struct ReconnectState {
     /// Reports the devices of the host the settings page shows.
     device_watch: Option<tokio::task::AbortHandle>,
     mcp_watches: mcp_server::Watches,
+    usage_watch: usage_host::Watch,
     account: authentication::Account,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
@@ -7442,6 +7454,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::LeaveHostDevices)
             // Every connection starts with none.
             | Ok(BridgeCommand::WatchMcpServers(_) | BridgeCommand::Authentication(_))
+            | Ok(BridgeCommand::WatchUsage(_))
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshAgent { .. })
@@ -8777,6 +8790,13 @@ async fn run_connected(
     let accounts_request = supports("daemonAccounts").then(new_request_id);
     cache.mcp_watches.set(
         Vec::new(),
+        &mut cache.host_tasks,
+        &checkout_connector,
+        events,
+        waker,
+    );
+    cache.usage_watch.set(
+        UsageWatch::Host(None),
         &mut cache.host_tasks,
         &checkout_connector,
         events,
@@ -11174,6 +11194,11 @@ async fn run_connected(
                                 }
                                 Ok(BridgeCommand::WatchMcpServers(hosts)) => {
                                     cache.mcp_watches.set(hosts, &mut cache.host_tasks, &checkout_connector, events, waker);
+                                }
+                                Ok(BridgeCommand::WatchUsage(watch)) => {
+                                    if usage_reports {
+                                        cache.usage_watch.set(watch, &mut cache.host_tasks, &checkout_connector, events, waker);
+                                    }
                                 }
                                 Ok(BridgeCommand::Authentication(command)) => {
                                     cache.account.handle(command, &mut cache.host_tasks, &checkout_connector, events, waker);

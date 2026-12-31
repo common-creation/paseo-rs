@@ -22,14 +22,14 @@ use paseo_protocol::{HostStatus, HostsAddInput};
 use rune::{Env, Runtime};
 
 /// Another connection of the desktop app to its manager.
-async fn connect_as_the_app(manager: &str, home: &Path) -> DaemonClient {
+pub(crate) async fn connect_as_the_app(manager: &str, home: &Path) -> DaemonClient {
     DaemonClient::connect(manager, home, WAIT, &support::desktop_identity())
         .await
         .expect("connect to the manager")
 }
 
 /// Connects `address` to the manager. Returns its registration and server id.
-async fn register(admin: &mut DaemonClient, address: &str) -> (String, String) {
+pub(crate) async fn register(admin: &mut DaemonClient, address: &str) -> (String, String) {
     let input = HostsAddInput {
         connection: address.to_owned(),
         label: None,

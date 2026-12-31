@@ -1575,6 +1575,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "git-menu",
             "sidebar-row-menu",
             "sidebar-display-menu",
+            "sidebar-usage-options",
             "sidebar-badges",
             "sidebar-label-create",
             "sidebar-selection",
