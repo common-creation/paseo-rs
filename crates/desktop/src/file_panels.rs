@@ -420,7 +420,7 @@ impl State {
             return None;
         };
         // Only a native web view renders a page.
-        if preview == Preview::Html && !self.browser_webview_available {
+        if preview == Preview::Html && !self.shows_documents() {
             return None;
         }
         Some((preview, !self.file_tab(path)?.panel.source))

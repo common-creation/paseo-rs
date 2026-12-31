@@ -55,9 +55,10 @@ impl Live {
         }
         let bounds = fixed.map(|size| fixed_bounds(pane, size)).or(pane);
         if let Some(next) = bounds
-            && self
+            && (self
                 .bounds
                 .is_none_or(|old| old.into_iter().zip(next).any(|(a, b)| (a - b).abs() > 0.5))
+                || self.view.bounds_outdated())
         {
             self.view.set_bounds(next)?;
             self.bounds = bounds;
@@ -76,6 +77,7 @@ struct DocumentView {
     scrolls: bool,
     /// Where all of the document is, from what shows of it.
     whole: [f32; 4],
+    behind: Option<[u8; 3]>,
     /// None when no view of it could be made.
     live: Option<Live>,
 }
@@ -85,6 +87,13 @@ impl DocumentView {
         let Some(live) = &mut self.live else {
             return Ok(());
         };
+        if let Some(color) = frame.behind
+            && self.behind != frame.behind
+            && self.content.talks()
+        {
+            live.view.set_behind(color)?;
+            self.behind = frame.behind;
+        }
         live.display(frame.rect, None)?;
         let moved = self.whole.iter().zip(frame.whole);
         if frame.rect.is_some() && moved.into_iter().any(|(a, b)| (a - b).abs() > 0.5) {
@@ -309,6 +318,7 @@ impl BrowserTabs {
                     content: frame.content.clone(),
                     scrolls: frame.scrolls,
                     whole: [0., 0., rect[2], rect[3]],
+                    behind: None,
                     live,
                 };
                 self.documents.insert(frame.id.clone(), document);
@@ -619,7 +629,7 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
         state
     });
     let app = {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let shared = controller.clone();
         let handle = handle.clone();
         app.on_window(move |_window| {
@@ -627,9 +637,16 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
             shared.borrow_mut().set_factory(Some(Box::new(
                 crate::browser_webview::WryWebviewFactory::new(_window.clone()),
             )));
+            #[cfg(windows)]
+            shared.borrow_mut().set_factory(Some(Box::new(
+                crate::browser_webview::WryWebviewFactory::new(
+                    _window.clone(),
+                    crate::bridge::default_home().join("desktop"),
+                ),
+            )));
             handle.update(|state, _| {
                 crate::windows::created(state);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 {
                     state.browser_webview_available = true;
                     crate::live::sync_browser_host(state);

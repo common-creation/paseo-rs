@@ -13,6 +13,7 @@ async fn access(home: &TempDir, args: &[&str]) -> Output {
     let run = Command::new(binary::paseo_rs())
         .env("HOME", home.path())
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_PASSWORD")
         .args(["--json", "--home"])

@@ -40,6 +40,7 @@ async fn auth(home: &Path, args: &[&str], stdin: &str, exit: i32) -> (String, St
         .args(args)
         .current_dir(home)
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

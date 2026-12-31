@@ -405,7 +405,7 @@ fn an_html_frame_lives_as_long_as_its_component_and_talks_to_its_plugin() {
         };
         let frame = json!({"height": 5000});
         let frame = element(HostComponentKind::HtmlFrame, props, frame, Vec::new());
-        let list = json!({"flex": 1});
+        let list = json!({"flex": 1, "backgroundColor": "#204060"});
         let root = element(
             HostComponentKind::View,
             json!({"scrollEnabled": true}),
@@ -452,6 +452,8 @@ fn an_html_frame_lives_as_long_as_its_component_and_talks_to_its_plugin() {
     else {
         panic!("{calls:?}");
     };
+    let behind = crate::document_frame::frames(&rt)[0].behind;
+    assert_eq!(behind, Some([0x20, 0x40, 0x60]));
     let html = String::from_utf8(document.bytes.clone()).unwrap();
     assert!(document.scripts);
     let policy = "script-src 'unsafe-inline' 'unsafe-eval' blob: https://cdn.example.com; ";

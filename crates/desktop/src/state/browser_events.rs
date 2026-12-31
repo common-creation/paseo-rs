@@ -43,6 +43,11 @@ impl State {
         self.pending_browser_proxy_feature_requests.clear();
     }
 
+    /// Whether native views can show local documents.
+    pub(crate) fn shows_documents(&self) -> bool {
+        self.browser_webview_available
+    }
+
     pub(crate) fn browser_webviews_obscured(&self) -> bool {
         // The shared Rune layer includes dialogs, context menus, popovers, the
         // command center and lightboxes. Drag feedback can be outside that layer.

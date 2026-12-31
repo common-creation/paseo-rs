@@ -17,6 +17,7 @@ async fn hub(home: &Path, args: &[&str], exit: i32) -> (String, String) {
         .args(args)
         .current_dir(home)
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_HUB_URL")
         .env_remove("PASEO_HUB_API_KEY")
@@ -256,6 +257,7 @@ impl Terminal {
         command.cwd(project);
         for name in [
             "PASEO_HOME",
+            "PASEO_RS_HOME",
             "PASEO_HOST",
             "PASEO_HUB_URL",
             "PASEO_HUB_API_KEY",

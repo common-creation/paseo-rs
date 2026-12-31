@@ -28,6 +28,7 @@ fn cli_command(home: &Path) -> Command {
         .arg(home)
         .current_dir(home)
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_AGENT_ID")
         .env_remove("PASEO_WORKSPACE_ID")

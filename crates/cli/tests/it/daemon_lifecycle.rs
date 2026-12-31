@@ -38,7 +38,8 @@ impl Home {
         let mut command = Command::new(binary::paseo_rs());
         command
             .env("HOME", self.1.path())
-            .env("PASEO_HOME", self.0.path());
+            .env("PASEO_HOME", self.0.path())
+            .env_remove("PASEO_RS_HOME");
         for name in [
             "PASEO_HOST",
             "PASEO_DESKTOP_MANAGED",

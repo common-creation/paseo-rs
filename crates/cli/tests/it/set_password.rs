@@ -18,6 +18,7 @@ fn cli(home: &TempDir, host: Option<&str>) -> Command {
     let mut cmd = Command::new(binary::paseo_rs());
     cmd.env("HOME", home.path())
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_PASSWORD")
         .arg("--json");

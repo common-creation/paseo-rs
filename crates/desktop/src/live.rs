@@ -130,7 +130,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
 }
 
 pub(crate) fn sync_browser_host(state: &mut State) {
-    if cfg!(target_os = "macos")
+    if cfg!(any(target_os = "macos", windows))
         && state.live_mode
         && let Some(commands) = &state.bridge_commands
     {
@@ -190,7 +190,7 @@ fn refresh_browser_proxy(state: &mut State) {
     state.browser_tabs.borrow_mut().set_proxy(&server_id, route);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn browser_host_availability_is_per_window() {
     let window = || {

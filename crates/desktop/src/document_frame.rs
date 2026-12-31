@@ -9,7 +9,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use paseo_plugin_ui::{HtmlFrameEvent, NeutralNode, NeutralUiTree};
-use rune::{El, Runtime, el, text};
+use rune::{El, ElementInfo, Runtime, el, text};
 use serde_json::Value;
 
 use crate::State;
@@ -207,6 +207,8 @@ pub(crate) struct Frame {
     pub(crate) rect: Option<[f32; 4]>,
     /// Where all of it is, from there: a list it scrolls in may cut it off.
     pub(crate) whole: [f32; 4],
+    /// The color the app draws below it, in sRGB. None while its element is not there.
+    pub(crate) behind: Option<[u8; 3]>,
 }
 
 impl Frame {
@@ -300,7 +302,7 @@ pub(crate) fn element(
     let Some(state) = state else {
         return el().key(id);
     };
-    if state.browser_webview_available {
+    if state.shows_documents() {
         state.document_frames.show(&id, tree, plugin_id, url);
         return el().key(id);
     }
@@ -340,7 +342,7 @@ pub(crate) fn html_frame(
     let Some(state) = state else {
         return el().key(id);
     };
-    if !state.browser_webview_available {
+    if !state.shows_documents() {
         return unavailable(state, id, "HTML", t);
     }
     let owner = Owner::Frame {
@@ -451,6 +453,18 @@ fn holds_frame(node: &NeutralNode, frame: &str, token: &str) -> bool {
             .any(|child| holds_frame(child, frame, token))
 }
 
+/// What the element at `path` and those around it fill it with.
+fn behind(elements: &[ElementInfo], path: &str) -> [u8; 3] {
+    let around = elements.iter().filter(|el| {
+        let inner = path.strip_prefix(el.path.as_str());
+        !el.exiting && inner.is_some_and(|inner| inner.is_empty() || inner.starts_with('/'))
+    });
+    let [r, g, b, _] = around.fold([0., 0., 0., 1.], |below, el| {
+        rune::color::over(el.fill.premul_srgb(1.), below)
+    });
+    [r, g, b].map(|channel| (channel * 255.).round() as u8)
+}
+
 /// The frames whose views live on. A hidden tab keeps its view, and with it the place the user
 /// scrolled to, until its panel draws something else.
 pub(crate) fn frames(rt: &Runtime<State>) -> Vec<Frame> {
@@ -471,14 +485,15 @@ pub(crate) fn frames(rt: &Runtime<State>) -> Vec<Frame> {
         .filter(|el| el.key.as_deref() != Some("paseo-root"))
         .map(|el| format!("{}/", el.path));
     let obscured = state.browser_webviews_obscured();
-    for el in elements {
+    for el in &elements {
         if !el.exiting
-            && let Some(key) = el.key
-            && sources.contains_key(&key)
+            && let Some(key) = &el.key
+            && sources.contains_key(key)
         {
             let over = overlay.as_ref().is_some_and(|top| el.path.starts_with(top));
             let covered = obscured && !(over && state.browser_window_visible);
-            rects.insert(key, (el.visible, el.rect, covered));
+            let behind = Some(behind(&elements, &el.path));
+            rects.insert(key.clone(), (el.visible, el.rect, covered, behind));
         }
     }
     sources.retain(|id, source| {
@@ -489,7 +504,7 @@ pub(crate) fn frames(rt: &Runtime<State>) -> Vec<Frame> {
         lives
     });
     let frames = sources.iter().map(|(id, source)| {
-        let (rect, whole, covered) = rects.get(id).copied().unwrap_or_default();
+        let (rect, whole, covered, behind) = rects.get(id).copied().unwrap_or_default();
         let visible = !covered && rect[2] > 0. && rect[3] > 0.;
         Frame {
             id: id.clone(),
@@ -497,6 +512,7 @@ pub(crate) fn frames(rt: &Runtime<State>) -> Vec<Frame> {
             scrolls: source.scrolls,
             rect: visible.then_some(rect),
             whole: [whole[0] - rect[0], whole[1] - rect[1], whole[2], whole[3]],
+            behind,
         }
     });
     frames.collect()

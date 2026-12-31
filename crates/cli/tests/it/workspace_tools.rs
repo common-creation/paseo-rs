@@ -13,6 +13,7 @@ fn command(home: &Path, args: &[&str]) -> std::process::Output {
         .env_remove("PASEO_WORKSPACE_ID")
         .env("PASEO_AGENT_ID", "0f8fad5b-d9cb-469f-a165-70867728950e")
         .env("PASEO_HOME", home)
+        .env_remove("PASEO_RS_HOME")
         .args(args)
         .output()
         .expect("run paseo-rs")

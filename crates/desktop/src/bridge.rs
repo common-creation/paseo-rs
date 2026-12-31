@@ -3959,7 +3959,7 @@ pub enum BridgeEvent {
 /// How long blocking work may hold up the end of the bridge once the daemon has stopped.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// `PASEO_HOME` with the CLI's raw path semantics.
+/// `PASEO_RS_HOME` or `PASEO_HOME` with the CLI's raw path semantics.
 #[derive(Clone, Debug)]
 pub struct BridgeOptions {
     pub home: PathBuf,
@@ -4013,11 +4013,9 @@ impl Default for BridgeOptions {
 
 /// The Paseo home this process uses, including a `--home` override.
 pub(crate) fn default_home() -> PathBuf {
-    let raw_home = crate::HOME_OVERRIDE
-        .get()
-        .cloned()
-        .flatten()
-        .or_else(|| std::env::var("PASEO_HOME").ok());
+    let raw_home = crate::HOME_OVERRIDE.get().cloned().flatten().or_else(|| {
+        paseo_core::paseo_home_env_with(|name| std::env::var(name).ok()).map(|(_, value)| value)
+    });
     resolve_home(raw_home.as_deref())
 }
 

@@ -29,6 +29,7 @@ impl Client<'_> {
                 .current_dir(self.cwd)
                 .env("HOME", self.home)
                 .env("PASEO_HOME", self.home.join("state"))
+                .env_remove("PASEO_RS_HOME")
                 .env("CLAUDE_CONFIG_DIR", self.home.join("claude"))
                 .env_remove("PASEO_HOST")
                 .env_remove("PASEO_AGENT_ID")

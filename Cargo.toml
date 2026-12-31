@@ -23,7 +23,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 yaml_serde = "0.10.7"
-# Embed the browser tab as a native child webview on macOS.
+# Embed the browser tab as a native child webview on macOS and Windows.
 wry = { version = "0.58.2", features = ["devtools", "mac-proxy"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8", features = ["segmenter-dictionaries"] }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8" }
@@ -68,6 +68,9 @@ block2 = "0.6"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSResponder", "NSScreen", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView", "NSWindow"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-app-kit", "block2", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKOpenPanelParameters", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKUIDelegate", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures"] }
+# WebView2 calls that wry does not make. Same versions wry resolves.
+webview2-com = "0.39"
+windows-core = "0.62"
 clap = { version = "4.5", features = ["derive", "env", "string"] }
 # TLS (client side), password hashing, raw DEFLATE and OS randomness. rustls uses the ring
 # provider so the build needs no cmake/nasm.

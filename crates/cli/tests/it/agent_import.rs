@@ -32,6 +32,7 @@ async fn import_and_agent_import() {
             .arg("--json")
             .env_remove("PASEO_HOST")
             .env_remove("PASEO_HOME")
+            .env_remove("PASEO_RS_HOME")
             .kill_on_drop(true);
         if nested {
             cmd.args([
@@ -116,6 +117,7 @@ async fn import_uses_normal_hello_timeout() {
     let mut cmd = Command::new(binary::paseo_rs());
     cmd.current_dir(home.path())
         .env("PASEO_HOME", home.path())
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .args([
             "--host",

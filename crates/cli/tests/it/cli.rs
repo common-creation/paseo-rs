@@ -49,6 +49,7 @@ fn base_cli_command() -> Command {
     let mut command = Command::new(binary::paseo_rs());
     command
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -149,7 +150,8 @@ fn empty_paseo_home_resolves_to_process_cwd() {
     command
         .args(["daemon", "status"])
         .current_dir(&cwd_path)
-        .env("PASEO_HOME", "");
+        .env("PASEO_HOME", "")
+        .env_remove("PASEO_RS_HOME");
     let output = run_command(
         &mut command,
         "paseo-rs daemon status with an empty PASEO_HOME",

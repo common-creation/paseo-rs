@@ -28,6 +28,7 @@ fn daemon_run(home: &Path, extra_args: &[&str], env: &[(&str, &str)]) -> Output 
     let mut command = Command::new(binary::paseo_rs());
     command
         .env_remove("PASEO_HOME")
+        .env_remove("PASEO_RS_HOME")
         .env_remove("PASEO_HOST")
         .env_remove("PASEO_LISTEN")
         .env_remove("PORT")
