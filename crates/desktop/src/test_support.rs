@@ -27,6 +27,12 @@ pub fn desktop_identity() -> ClientIdentity {
     bridge::desktop_identity()
 }
 
+/// Start the log of the app under `home`, and return its path.
+pub fn start_app_log(home: &std::path::Path) -> PathBuf {
+    crate::app_log::start(home);
+    crate::app_log::path(home)
+}
+
 /// Execute an explorer request on an existing session.
 pub async fn execute_explorer(
     client: &mut DaemonClient,

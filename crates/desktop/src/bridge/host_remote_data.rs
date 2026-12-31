@@ -4,8 +4,10 @@ use super::*;
 use crate::agent_usage::AgentRef;
 use crate::state::HostWorkspaceDirectory;
 use crate::state::host_remote_data::{HostRemoteData, RemoteProject, TIMEOUT, UNEXPECTED};
+use paseo_client::ClientError;
 use paseo_protocol::FetchAgentsResponsePayload;
 use paseo_protocol::workspace::FetchWorkspacesResponsePayload;
+use tokio::sync::oneshot;
 
 pub(super) async fn fetch(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
     let data = match host_client(connector, &server_id).await {
@@ -94,6 +96,50 @@ impl Route {
 }
 
 type Emit = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
+type DirectoryResult = Result<HostWorkspaceDirectory, String>;
+
+/// What keeps failing for each host, so that the log names it once and not on every retry. The
+/// app reads the hosts again on each connection to its manager, which must not repeat it either.
+static FAILURES: Mutex<ReadFailures> = Mutex::new(ReadFailures(BTreeMap::new()));
+
+const DIRECTORY: &str = "directory";
+const AGENTS: &str = "agents";
+const SUBSCRIPTION: &str = "workspace subscription";
+
+struct ReadFailures(BTreeMap<(String, &'static str), String>);
+
+impl ReadFailures {
+    /// The line to log for the outcome of a read, if it is news.
+    fn observe(
+        &mut self,
+        server_id: &str,
+        part: &'static str,
+        error: Option<&str>,
+    ) -> Option<String> {
+        let key = (server_id.to_owned(), part);
+        let Some(error) = error else {
+            self.0.remove(&key);
+            return None;
+        };
+        if self.0.get(&key).is_some_and(|last| last == error) {
+            return None;
+        }
+        self.0.insert(key, error.to_owned());
+        Some(format!(
+            "could not read the {part} of host {server_id}: {error}"
+        ))
+    }
+}
+
+fn note_read(server_id: &str, part: &'static str, error: Option<&str>) {
+    let line = FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .observe(server_id, part, error);
+    if let Some(line) = line {
+        crate::app_log::note(&line);
+    }
+}
 
 /// Keeps one live workspace subscription for each non-displayed host directory.
 #[derive(Clone)]
@@ -103,18 +149,23 @@ pub(super) struct HostDirectories {
 
 struct HostDirectorySubscriptions {
     emit: Emit,
-    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    watched: Mutex<WatchedHosts>,
+}
+
+#[derive(Default)]
+struct WatchedHosts {
+    /// The hosts registered with the manager, once it has listed them.
+    registered: Option<Vec<String>>,
+    tasks: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for HostDirectorySubscriptions {
     fn drop(&mut self) {
-        let tasks = std::mem::take(
-            &mut *self
-                .tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        for (_, task) in tasks {
+        let watched = self
+            .watched
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for task in watched.tasks.values() {
             task.abort();
         }
     }
@@ -128,63 +179,61 @@ impl HostDirectories {
         Self {
             inner: Arc::new(HostDirectorySubscriptions {
                 emit,
-                tasks: Mutex::new(HashMap::new()),
+                watched: Mutex::default(),
             }),
         }
     }
 
-    fn is_active(&self, server_id: &str) -> bool {
+    fn watched(&self) -> std::sync::MutexGuard<'_, WatchedHosts> {
         self.inner
-            .tasks
+            .watched
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(server_id)
-            .is_some_and(|task| !task.is_finished())
     }
 
     /// Stops subscriptions for hosts that are no longer registered with the manager.
     pub(super) fn retain_hosts(&self, manager_id: &str, hosts: &[paseo_protocol::ConnectedHost]) {
-        let mut tasks = self
-            .inner
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tasks.retain(|server_id, task| {
-            let registered = server_id == manager_id
-                || hosts
-                    .iter()
-                    .any(|host| host.server_id.as_option().is_some_and(|id| id == server_id));
+        let mut registered: Vec<String> = hosts
+            .iter()
+            .filter_map(|host| host.server_id.as_option().cloned())
+            .collect();
+        registered.push(manager_id.to_owned());
+        let mut watched = self.watched();
+        watched.tasks.retain(|server_id, task| {
+            let registered = registered.contains(server_id);
             if !registered {
                 task.abort();
             }
             registered && !task.is_finished()
         });
+        watched.registered = Some(registered);
     }
 
-    fn adopt(
-        &self,
-        route: Route,
-        server_id: String,
-        client: DaemonClient,
-        subscription_id: String,
-    ) {
-        let emit = self.inner.emit.clone();
-        let task = tokio::spawn(run_subscription(
-            route,
-            server_id.clone(),
-            client,
-            subscription_id,
-            emit,
-        ));
-        let previous = self
-            .inner
+    /// Starts the task that reads and watches a host, and returns where its first read arrives.
+    /// `None` when the host has one already, or when nothing would stop it because the host is
+    /// not registered with the manager.
+    fn watch(&self, route: &Route, server_id: &str) -> Option<oneshot::Receiver<DirectoryResult>> {
+        let mut watched = self.watched();
+        let running = watched
             .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(server_id, task);
-        if let Some(previous) = previous {
-            previous.abort();
+            .get(server_id)
+            .is_some_and(|task| !task.is_finished());
+        let gone = watched
+            .registered
+            .as_ref()
+            .is_some_and(|hosts| !hosts.iter().any(|id| id == server_id));
+        if running || gone {
+            return None;
         }
+        let (first, receiver) = oneshot::channel();
+        let task = tokio::spawn(run_subscription(
+            route.clone(),
+            server_id.to_owned(),
+            first,
+            self.inner.emit.clone(),
+        ));
+        watched.tasks.insert(server_id.to_owned(), task);
+        Some(receiver)
     }
 }
 
@@ -193,116 +242,140 @@ impl HostDirectories {
 /// additions and removals refresh the snapshot (#622).
 pub(super) async fn directory(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
     let route = Route::of(connector);
-    let result = if connector.host_directories.is_active(&server_id) {
-        read_snapshot(&route, &server_id).await
-    } else {
-        read_subscribed(&route, &connector.host_directories, &server_id).await
+    let result = match connector.host_directories.watch(&route, &server_id) {
+        Some(first) => first.await.unwrap_or_else(|_| {
+            // The host was removed during the read.
+            Err(tr(route.lang.get(), "ホストが接続されていません").into())
+        }),
+        None => read_snapshot(&route, &server_id).await,
     };
     BridgeEvent::HostWorkspaceDirectory { server_id, result }
 }
 
-async fn read_snapshot(route: &Route, server_id: &str) -> Result<HostWorkspaceDirectory, String> {
-    let mut client = route.connect(server_id).await?;
-    let result = read_directory(&route.lang, &mut client, server_id, false)
-        .await
-        .map(|(directory, _)| directory);
-    client.close().await;
+async fn read_snapshot(route: &Route, server_id: &str) -> DirectoryResult {
+    let read = async {
+        let mut client = route.connect(server_id).await?;
+        let result = read_directory(&route.lang, &mut client, server_id, false).await;
+        client.close().await;
+        result.map(|(directory, _)| directory)
+    };
+    let result = read.await;
+    note_read(
+        server_id,
+        DIRECTORY,
+        result.as_ref().err().map(String::as_str),
+    );
     result
 }
 
+/// Reads the directory and leaves the connection open for the changes, if the host offers them.
 async fn read_subscribed(
     route: &Route,
-    hosts: &HostDirectories,
     server_id: &str,
-) -> Result<HostWorkspaceDirectory, String> {
-    let mut client = route.connect(server_id).await?;
-    match read_directory(&route.lang, &mut client, server_id, true).await {
-        Ok((directory, subscription_id)) => {
-            if let Some(subscription_id) = subscription_id {
-                hosts.adopt(route.clone(), server_id.to_owned(), client, subscription_id);
-            } else {
-                client.close().await;
+) -> Result<(HostWorkspaceDirectory, Option<(DaemonClient, String)>), String> {
+    let read = async {
+        let mut client = route.connect(server_id).await?;
+        match read_directory(&route.lang, &mut client, server_id, true).await {
+            Ok((directory, Some(subscription_id))) => {
+                Ok((directory, Some((client, subscription_id))))
             }
-            Ok(directory)
+            Ok((directory, None)) => {
+                client.close().await;
+                Ok((directory, None))
+            }
+            Err(error) => {
+                client.close().await;
+                Err(error)
+            }
         }
-        Err(error) => {
-            client.close().await;
-            Err(error)
-        }
-    }
+    };
+    let result = read.await;
+    note_read(
+        server_id,
+        DIRECTORY,
+        result.as_ref().err().map(String::as_str),
+    );
+    result
 }
 
-/// Watches one host's workspace subscription and refreshes its directory on each change.
+/// Reads one host's directory, watches its workspace subscription and refreshes the directory on
+/// each change.
 ///
-/// Like upstream's per-host client, a dropped subscription socket is re-established with
-/// backoff while the host stays registered. The snapshot read when resubscribing carries the
-/// changes missed while the connection was down.
+/// Like upstream's per-host client, a failed read or a dropped subscription socket is retried
+/// with backoff while the host stays registered. The snapshot read when resubscribing carries
+/// the changes missed while the connection was down. The first read answers `first`.
 async fn run_subscription(
     route: Route,
     server_id: String,
-    mut client: DaemonClient,
-    mut subscription_id: String,
+    first: oneshot::Sender<DirectoryResult>,
     emit: Emit,
 ) {
+    let publish = |result| {
+        emit(BridgeEvent::HostWorkspaceDirectory {
+            server_id: server_id.clone(),
+            result,
+        });
+    };
+    let mut first = Some(first);
     let mut backoff = super::AUXILIARY_RECONNECT_INITIAL;
-    'connection: loop {
-        loop {
-            let message = match client.next_session_message().await {
-                Ok(message) => message,
-                Err(_) => break,
-            };
-            let belongs = match message {
-                SessionOutboundMessage::WorkspaceUpdate { payload } => match *payload {
-                    WorkspaceUpdateKind::Upsert {
-                        subscription_id: update_id,
-                        ..
-                    }
-                    | WorkspaceUpdateKind::Remove {
-                        subscription_id: update_id,
-                        ..
-                    } => subscription_routes(&subscription_id, update_id.as_ref()),
-                },
-                // A project without workspaces changes without a workspace update.
-                SessionOutboundMessage::ProjectUpdate { .. } => true,
-                _ => false,
-            };
-            if !belongs {
-                continue;
+    loop {
+        let (result, subscription) = match read_subscribed(&route, &server_id).await {
+            Ok((directory, subscription)) => (Ok(directory), subscription),
+            Err(error) => (Err(error), None),
+        };
+        let failed = result.is_err();
+        match first.take() {
+            Some(first) => {
+                if let Err(result) = first.send(result) {
+                    publish(result);
+                }
             }
-            let result = read_snapshot(&route, &server_id).await;
-            emit(BridgeEvent::HostWorkspaceDirectory {
-                server_id: server_id.clone(),
-                result,
-            });
+            None => publish(result),
         }
-        client.close().await;
-        loop {
-            time::sleep(backoff).await;
-            backoff = (backoff * 2).min(super::AUXILIARY_RECONNECT_MAX);
-            let Ok(mut next) = route.connect(&server_id).await else {
-                continue;
-            };
-            let (directory, next_subscription) =
-                match read_directory(&route.lang, &mut next, &server_id, true).await {
-                    Ok(read) => read,
-                    Err(_) => {
-                        next.close().await;
-                        continue;
-                    }
-                };
-            emit(BridgeEvent::HostWorkspaceDirectory {
-                server_id: server_id.clone(),
-                result: Ok(directory),
-            });
-            let Some(next_subscription) = next_subscription else {
-                // The host no longer offers a subscription: the snapshot was the last word.
-                next.close().await;
-                return;
-            };
-            client = next;
-            subscription_id = next_subscription;
+        if let Some((mut client, subscription_id)) = subscription {
             backoff = super::AUXILIARY_RECONNECT_INITIAL;
-            continue 'connection;
+            while directory_changed(&mut client, &subscription_id).await {
+                let result = read_snapshot(&route, &server_id).await;
+                let failed = result.is_err();
+                publish(result);
+                if failed {
+                    // Nothing else would bring this change.
+                    break;
+                }
+            }
+            client.close().await;
+        } else if !failed {
+            // The host does not offer a subscription: the snapshot was the last word.
+            return;
+        }
+        time::sleep(backoff).await;
+        backoff = (backoff * 2).min(super::AUXILIARY_RECONNECT_MAX);
+    }
+}
+
+/// Waits for the next change of the directory. `false` when the connection is gone.
+async fn directory_changed(client: &mut DaemonClient, subscription_id: &str) -> bool {
+    loop {
+        let Ok(message) = client.next_session_message().await else {
+            return false;
+        };
+        let belongs = match message {
+            SessionOutboundMessage::WorkspaceUpdate { payload } => match *payload {
+                WorkspaceUpdateKind::Upsert {
+                    subscription_id: update_id,
+                    ..
+                }
+                | WorkspaceUpdateKind::Remove {
+                    subscription_id: update_id,
+                    ..
+                } => subscription_routes(subscription_id, update_id.as_ref()),
+            },
+            // A project without workspaces changes without a workspace update.
+            SessionOutboundMessage::ProjectUpdate { .. } => true,
+            _ => false,
+        };
+        if belongs {
+            return true;
         }
     }
 }
@@ -347,21 +420,20 @@ async fn read_directory(
         let events = [SessionEventSubscription::ProjectUpdate];
         let _ = client.observe_events(&events, None).await;
     }
-    let supports_project_list = client.supports_project_list();
-    let listed = if supports_project_list {
-        Some(project_list(lang, client).await)
+    // Upstream reads the projects and the workspaces as one: neither counts without the other.
+    let listed = if client.supports_project_list() {
+        let listed = project_list(lang, client).await;
+        Some(listed.map_err(|error| format!("project list: {error}"))?)
     } else {
         None
     };
-    let agents = agent_snapshots(lang, client).await.unwrap_or_default();
-    let (page, subscription_id) = directory_workspaces(lang, client, subscribe).await?;
-    let listed = match listed {
-        Some(Ok(listed)) => listed,
-        // A failed project list still leaves the workspace's own project fields.
-        Some(Err(_)) => Vec::new(),
-        // Older hosts only list project parents in the workspace snapshot.
-        None => page.empty_projects.clone(),
-    };
+    // The agents are read on their own there. Without them the workspaces still show.
+    let agents = agent_snapshots(lang, client).await;
+    note_read(server_id, AGENTS, agents.as_ref().err().map(String::as_str));
+    let agents = agents.unwrap_or_default();
+    let (page, subscription_id) = directory_workspaces(lang, client, server_id, subscribe).await?;
+    // Older hosts only list project parents in the workspace snapshot.
+    let listed = listed.unwrap_or_else(|| page.empty_projects.clone());
     let workspaces = page
         .entries
         .iter()
@@ -491,6 +563,14 @@ fn count(total: Option<u64>, returned: usize) -> usize {
         .unwrap_or(returned)
 }
 
+/// The text of a failed read. A timeout names its request, which differs on each retry.
+fn read_error(lang: Lang, error: ClientError) -> String {
+    match error {
+        ClientError::Timeout { .. } => tr(lang, "タイムアウトしました").into(),
+        error => connected_host_error(lang, error),
+    }
+}
+
 async fn workspaces(
     lang: &LangHandle,
     client: &mut DaemonClient,
@@ -502,6 +582,7 @@ async fn workspaces(
 async fn directory_workspaces(
     lang: &LangHandle,
     client: &mut DaemonClient,
+    server_id: &str,
     subscribe: bool,
 ) -> Result<(FetchWorkspacesResponsePayload, Option<String>), String> {
     let subscribe_request = subscribe.then(|| client.subscribe_request());
@@ -510,11 +591,18 @@ async fn directory_workspaces(
         .and_then(|subscribe| subscribe.subscription_id.clone());
     match workspaces_with(lang, client, subscribe_request).await {
         Ok(page) => {
+            if subscribe {
+                note_read(server_id, SUBSCRIPTION, None);
+            }
             let subscription_id = page.subscription_id.as_value().cloned().or(requested);
             Ok((page, subscription_id))
         }
         // A host that rejects the subscription still has a plain snapshot.
-        Err(_) if subscribe => workspaces(lang, client).await.map(|page| (page, None)),
+        Err(error) if subscribe => {
+            let page = workspaces(lang, client).await?;
+            note_read(server_id, SUBSCRIPTION, Some(&error));
+            Ok((page, None))
+        }
         Err(error) => Err(error),
     }
 }
@@ -527,7 +615,7 @@ async fn workspaces_with(
     let include_background = client.supports_background_workspaces().then_some(true);
     directory_pages::workspaces(client, include_background, subscribe)
         .await
-        .map_err(|e| connected_host_error(lang.get(), e))
+        .map_err(|e| read_error(lang.get(), e))
 }
 
 async fn agents(lang: &LangHandle, client: &mut DaemonClient) -> Result<usize, String> {
@@ -553,7 +641,7 @@ async fn agents_payload(
 ) -> Result<FetchAgentsResponsePayload, String> {
     directory_pages::agents(client)
         .await
-        .map_err(|e| connected_host_error(lang.get(), e))
+        .map_err(|e| read_error(lang.get(), e))
 }
 
 async fn project_list(
@@ -565,7 +653,7 @@ async fn project_list(
     match client
         .request(request, &request_id)
         .await
-        .map_err(|e| connected_host_error(lang.get(), e))?
+        .map_err(|e| read_error(lang.get(), e))?
     {
         SessionOutboundMessage::ProjectListResponse { payload } => Ok(payload.projects),
         _ => Err(UNEXPECTED.into()),
@@ -730,6 +818,20 @@ async fn agent_usage_reports(
 mod tests {
     use super::*;
     use crate::sidebar_model::{CheckSummary, PrState};
+
+    #[test]
+    fn a_failure_is_news_once_until_it_changes_or_the_read_succeeds() {
+        let mut failures = ReadFailures(BTreeMap::new());
+        let mut news = |host, part, error| failures.observe(host, part, error).is_some();
+        assert!(news("a", DIRECTORY, Some("refused")));
+        assert!(!news("a", DIRECTORY, Some("refused")));
+        assert!(news("b", DIRECTORY, Some("refused")));
+        assert!(news("a", AGENTS, Some("refused")));
+        assert!(news("a", DIRECTORY, Some("closed")));
+        assert!(!news("a", DIRECTORY, None));
+        assert!(news("a", DIRECTORY, Some("closed")));
+        assert!(!news("a", AGENTS, Some("refused")));
+    }
 
     #[test]
     fn remote_rows_carry_git_pull_request_and_counts() {
