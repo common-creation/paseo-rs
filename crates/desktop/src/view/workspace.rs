@@ -2621,7 +2621,7 @@ fn pane_actions(
                 set_open_menu(state, None);
                 binding.action.run(state);
             });
-        if let Some(keys) = crate::shortcuts::binding(binding.binding_id).keys(&state.prefs) {
+        if let Some(keys) = binding.keys(&state.prefs) {
             item = item.shortcut(keys);
         }
         menu = menu.item(item);

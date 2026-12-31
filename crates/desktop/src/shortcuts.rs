@@ -136,10 +136,18 @@ pub(crate) fn panes_available(state: &State) -> bool {
 
 pub(crate) struct PaneBinding {
     pub(crate) id: &'static str,
-    pub(crate) binding_id: &'static str,
+    binding_id: &'static str,
     pub(crate) label: &'static str,
     pub(crate) chord: Chord,
     pub(crate) action: PaneAction,
+}
+
+impl PaneBinding {
+    /// The keys to show for it. Only macOS has some.
+    pub(crate) fn keys(&self, prefs: &PreferenceStore) -> Option<String> {
+        let mut bindings = BINDINGS.iter();
+        bindings.find(|b| b.id == self.binding_id)?.keys(prefs)
+    }
 }
 
 // Keep command search, help, settings and the macOS keyboard map in sync.
