@@ -55,9 +55,10 @@ impl Live {
         }
         let bounds = fixed.map(|size| fixed_bounds(pane, size)).or(pane);
         if let Some(next) = bounds
-            && self
+            && (self
                 .bounds
                 .is_none_or(|old| old.into_iter().zip(next).any(|(a, b)| (a - b).abs() > 0.5))
+                || self.view.bounds_outdated())
         {
             self.view.set_bounds(next)?;
             self.bounds = bounds;
@@ -619,7 +620,7 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
         state
     });
     let app = {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let shared = controller.clone();
         let handle = handle.clone();
         app.on_window(move |_window| {
@@ -627,11 +628,19 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
             shared.borrow_mut().set_factory(Some(Box::new(
                 crate::browser_webview::WryWebviewFactory::new(_window.clone()),
             )));
+            #[cfg(windows)]
+            shared.borrow_mut().set_factory(Some(Box::new(
+                crate::browser_webview::WryWebviewFactory::new(
+                    _window.clone(),
+                    crate::bridge::default_home().join("desktop/webview2"),
+                ),
+            )));
             handle.update(|state, _| {
                 crate::windows::created(state);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 {
                     state.browser_webview_available = true;
+                    state.browser_web_pages_only = cfg!(windows);
                     crate::live::sync_browser_host(state);
                 }
             });

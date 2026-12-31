@@ -300,7 +300,7 @@ pub(crate) fn element(
     let Some(state) = state else {
         return el().key(id);
     };
-    if state.browser_webview_available {
+    if state.shows_documents() {
         state.document_frames.show(&id, tree, plugin_id, url);
         return el().key(id);
     }
@@ -340,7 +340,7 @@ pub(crate) fn html_frame(
     let Some(state) = state else {
         return el().key(id);
     };
-    if !state.browser_webview_available {
+    if !state.shows_documents() {
         return unavailable(state, id, "HTML", t);
     }
     let owner = Owner::Frame {

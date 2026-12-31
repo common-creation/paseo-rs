@@ -3,10 +3,19 @@
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod native_macos;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod native_windows;
+#[cfg(any(target_os = "macos", windows))]
+mod page;
 #[cfg(target_os = "macos")]
 mod wry_backend;
+#[cfg(windows)]
+mod wry_windows;
 #[cfg(target_os = "macos")]
 pub use wry_backend::WryWebviewFactory;
+#[cfg(windows)]
+pub use wry_windows::WryWebviewFactory;
 
 use crate::document_frame::Document;
 
@@ -185,6 +194,10 @@ pub trait BrowserWebview {
     fn evaluate(&self, script: &str) -> Result<(), String>;
     /// Window-local logical points `[x, y, width, height]`, origin at the top-left of the window content.
     fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String>;
+    /// Whether the last bounds no longer hold, as after a move to a screen of another scale.
+    fn bounds_outdated(&self) -> bool {
+        false
+    }
     /// Where all of a document is, from its bounds, which cut it off.
     fn set_whole(&self, _rect: [f32; 4]) -> Result<(), String> {
         Err(UNSUPPORTED.into())

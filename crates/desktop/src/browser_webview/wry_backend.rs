@@ -1,13 +1,12 @@
 use super::{
     BrowserWebview, BrowserWebviewFactory, Document, NativeCapabilities, NativeInput,
-    ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec, native_macos,
+    ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec, native_macos, page,
 };
 use objc2::rc::Retained;
 use std::cell::Cell;
 use wry::{
-    NewWindowResponse, PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder,
+    NewWindowResponse, ProxyConfig, ProxyEndpoint, WebView, WebViewBuilder,
     WebViewBuilderExtDarwin, WebViewExtMacOS,
-    dpi::{LogicalPosition, LogicalSize},
 };
 
 pub struct WryWebviewFactory {
@@ -32,13 +31,6 @@ fn proxy_config_supported() -> bool {
     })
 }
 
-fn bounds([x, y, width, height]: [f32; 4]) -> Rect {
-    Rect {
-        position: LogicalPosition::new(x, y).into(),
-        size: LogicalSize::new(width, height).into(),
-    }
-}
-
 impl BrowserWebviewFactory for WryWebviewFactory {
     fn native_capabilities(&self) -> NativeCapabilities {
         NativeCapabilities {
@@ -53,10 +45,6 @@ impl BrowserWebviewFactory for WryWebviewFactory {
         spec: WebviewSpec,
         events: WebviewEventSink,
     ) -> Result<Box<dyn BrowserWebview>, String> {
-        let ipc = events.clone();
-        let page = events.clone();
-        let title = events.clone();
-        let new_window = events.clone();
         let view = self
             .window
             .with_raw_handle(|handle| {
@@ -72,37 +60,8 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                         port: port.to_string(),
                     }));
                 }
-                builder
-                    .with_url(spec.url.as_deref().unwrap_or("about:blank"))
-                    .with_bounds(bounds(spec.initial_bounds))
-                    .with_visible(false)
-                    .with_initialization_script(format!(
-                        "window.__paseoNativeDialogs = true;\n{}",
-                        spec.init_script
-                    ))
-                    .with_ipc_handler(move |request| ipc(WebviewEvent::Ipc(request.into_body())))
-                    .with_on_page_load_handler(move |event, url| {
-                        page(match event {
-                            PageLoadEvent::Started => WebviewEvent::PageLoadStarted(url),
-                            PageLoadEvent::Finished => WebviewEvent::PageLoadFinished(url),
-                        })
-                    })
-                    .with_document_title_changed_handler(move |value| {
-                        title(WebviewEvent::TitleChanged(value))
-                    })
-                    .with_new_window_req_handler(move |url, _| {
-                        new_window(WebviewEvent::NewWindowRequested(url));
-                        NewWindowResponse::Deny
-                    })
-                    .with_navigation_handler(|url| {
-                        url.split_once(':').is_some_and(|(scheme, _)| {
-                            ["http", "https", "about"]
-                                .iter()
-                                .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-                        })
-                    })
-                    .with_devtools(cfg!(debug_assertions))
-                    .build_as_child(&handle)
+                let script = format!("window.__paseoNativeDialogs = true;\n{}", spec.init_script);
+                page::builder(builder, &spec, script, &events).build_as_child(&handle)
             })?
             .map_err(|e| e.to_string())?;
         let dialogs = native_macos::DialogProxy::install(&view.webview(), events.clone());
@@ -138,7 +97,7 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                         });
                 }
                 builder
-                    .with_bounds(bounds(rect))
+                    .with_bounds(page::bounds(rect))
                     .with_visible(false)
                     .with_incognito(true)
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -203,7 +162,7 @@ impl BrowserWebview for WryBrowserWebview {
             rect = whole.get();
         }
         self.view
-            .set_bounds(bounds(rect))
+            .set_bounds(page::bounds(rect))
             .map_err(|e| e.to_string())
     }
     fn set_whole(&self, rect: [f32; 4]) -> Result<(), String> {
@@ -211,7 +170,7 @@ impl BrowserWebview for WryBrowserWebview {
             whole.set(rect);
         }
         self.view
-            .set_bounds(bounds(rect))
+            .set_bounds(page::bounds(rect))
             .map_err(|e| e.to_string())
     }
     fn set_visible(&self, visible: bool) -> Result<(), String> {

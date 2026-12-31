@@ -133,9 +133,9 @@ The desktop writes `desktop-layout.json` version 2 in its home directory. Per se
 
 The desktop saves the window's logical content size in `desktop/storage.json` after resizing settles and opens at that size on the next launch, using 1280×800 when no valid size has been saved.
 
-On macOS, after each drawn frame, the `BrowserTabs` controller reconciles WKWebView child views with the workspace tabs and their visible element rectangles. Each window registers its own automation host on the daemon's events socket. The bridge delivers each request as `BridgeEvent::BrowserAutomationRequest` to the desktop, which starts it in `AutomationRunner`. For commands that run JavaScript in the webview, the page returns the result over IPC. The bridge sends the response back on the events socket.
+On macOS and Windows, after each drawn frame, the `BrowserTabs` controller reconciles child web views (WKWebView or WebView2, both through wry) with the workspace tabs and their visible element rectangles. On Windows, WebView2 keeps its data in `desktop/webview2` in the home directory, and a window subclass returns the keyboard to the app when its own controls are clicked. On macOS, each window registers its own automation host on the daemon's events socket. The bridge delivers each request as `BridgeEvent::BrowserAutomationRequest` to the desktop, which starts it in `AutomationRunner`. For commands that run JavaScript in the webview, the page returns the result over IPC. The bridge sends the response back on the events socket.
 
-The desktop crate sets `#![deny(unsafe_code)]` and allows unsafe Rust only in `browser_webview/native_macos.rs`. This module handles native WKWebView screenshots, input and dialog capture.
+The desktop crate sets `#![deny(unsafe_code)]` and allows unsafe Rust only in `browser_webview/native_macos.rs` and `browser_webview/native_windows.rs`. The first handles native WKWebView screenshots, input and dialog capture, the second keyboard focus, display scale and the refusal of screen capture.
 
 Initial agent order follows creation time and then ID. Directory updates append new agents and reconcile pending creations by ID so a draft keeps its slot among agent and plugin tabs regardless of response order.
 

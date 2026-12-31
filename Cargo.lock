@@ -5149,6 +5149,8 @@ dependencies = [
  "unicode-width",
  "url",
  "vt100",
+ "webview2-com",
+ "windows-core",
  "wry",
  "yaml_serde",
 ]
