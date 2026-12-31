@@ -494,7 +494,9 @@ impl State {
             store.server = server.to_owned();
             store.restored = false;
             self.layout.visits.clear();
-            self.workspace_tabs.clear();
+            // A form opened since the switch began is already the new host's.
+            let form = self.standalone_form();
+            self.workspace_tabs.retain(|id, _| form && id.is_empty());
             self.files.clear();
             self.publish_unsaved();
             self.clear_browser_tabs();
