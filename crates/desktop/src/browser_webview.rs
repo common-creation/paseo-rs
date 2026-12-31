@@ -204,6 +204,11 @@ pub trait BrowserWebview {
     fn set_whole(&self, _rect: [f32; 4]) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
+    /// The color the app draws below a page that has only the background it gives itself, for a
+    /// view that does not show what is below it.
+    fn set_behind(&self, _color: [u8; 3]) -> Result<(), String> {
+        Ok(())
+    }
     fn set_visible(&self, visible: bool) -> Result<(), String>;
     fn focus(&self) -> Result<(), String>;
     /// Moves the keyboard from the page to the window that holds it.

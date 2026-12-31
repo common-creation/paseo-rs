@@ -79,8 +79,7 @@ Client plugins run in [Boa](https://github.com/boa-dev/boa), and [Oxc](https://g
 **On Linux and Windows**
 
 - Linux only: web pages inside the browser tab, which shows only the address bar, and browser control by agents
-- Windows only: web pages in browser tabs of a workspace on a connected host
-- HTML file previews and the plugin components `DocumentFrame` and `HtmlFrame` ([#958](https://github.com/common-creation/paseo-rs/issues/958))
+- Linux only: HTML file previews and the plugin components `DocumentFrame` and `HtmlFrame` ([#958](https://github.com/common-creation/paseo-rs/issues/958))
 - Desktop notifications
 - Windows only: keeping terminals running across a daemon restart. Terminals work, but end with the daemon ([#896](https://github.com/common-creation/paseo-rs/issues/896))
 
@@ -95,7 +94,7 @@ Client plugins run in [Boa](https://github.com/boa-dev/boa), and [Oxc](https://g
 
 These exist in the code but have not been confirmed in real use. Reports are welcome in the [issues](https://github.com/common-creation/paseo-rs/issues).
 
-- **Linux as a whole, and Windows apart from starting the desktop app with its daemon, using terminals, showing pages in the browser tab and letting agents control it.** In particular: in-app updates, the native file dialogs, Windows named pipes, and the check of who connects to the browser proxy on Windows ([#873](https://github.com/common-creation/paseo-rs/issues/873))
+- **Linux as a whole, and Windows apart from starting the desktop app with its daemon, using terminals, showing pages in the browser tab, also those of a connected host, letting agents control it, and showing HTML previews and the frames of plugins.** In particular: in-app updates, the native file dialogs and Windows named pipes ([#873](https://github.com/common-creation/paseo-rs/issues/873))
 - **The Intel build for macOS**
 - **In-app updates from a published release.** v0.1.0 does not contain the updater, so no public release has been updated this way yet.
 - **Real agents and services.** Automated tests use stand-ins for the agent CLIs, GitHub, GitLab, Gitea, the usage APIs, Paseo Hub, the relay server, public tunnels and push notifications. They do not show that the real ones work in every case.

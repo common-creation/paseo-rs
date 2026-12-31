@@ -12,20 +12,52 @@ use windows_core::{HSTRING, Interface, PWSTR};
 type Hwnd = *mut c_void;
 type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_POINTERDOWN: u32 = 0x0246;
 /// Tells this subclass from others of the window.
 const SUBCLASS_ID: usize = 0x7061_7365;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    /// As a mouse message has it.
+    fn packed(self) -> isize {
+        ((self.y & 0xffff) << 16 | (self.x & 0xffff)) as isize
+    }
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
+    safe fn GetCursorPos(point: &mut Point) -> i32;
+    safe fn WindowFromPoint(point: Point) -> Hwnd;
+    fn ScreenToClient(window: Hwnd, point: *mut Point) -> i32;
+    fn PostMessageW(window: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
     safe fn GetFocus() -> Hwnd;
     fn SetFocus(window: Hwnd) -> Hwnd;
     fn IsChild(parent: Hwnd, window: Hwnd) -> i32;
     fn GetDpiForWindow(window: Hwnd) -> u32;
+    fn SetWindowPos(
+        window: Hwnd,
+        after: Hwnd,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "comctl32")]
@@ -49,6 +81,29 @@ impl Window {
             if !focused.is_null() && IsChild(self.0, focused) != 0 {
                 SetFocus(self.0);
             }
+        }
+    }
+
+    /// Hands the app a turn of the wheel over one of its web views, which Windows gave the view.
+    /// The page asks for it, so it counts only while the pointer is there.
+    pub(super) fn scroll(self, distance: i16) {
+        let mut pointer = Point::default();
+        if GetCursorPos(&mut pointer) == 0 {
+            return;
+        }
+        let mut inside = pointer;
+        // SAFETY: These take window handles by value and fail on stale ones. The point is a live
+        // variable, and the messages carry no pointers.
+        unsafe {
+            if IsChild(self.0, WindowFromPoint(pointer)) == 0
+                || ScreenToClient(self.0, &mut inside) == 0
+            {
+                return;
+            }
+            // The app last saw the pointer before it entered the view.
+            PostMessageW(self.0, WM_MOUSEMOVE, 0, inside.packed());
+            let wheel = usize::from(distance as u16) << 16;
+            PostMessageW(self.0, WM_MOUSEWHEEL, wheel, pointer.packed());
         }
     }
 
@@ -120,6 +175,36 @@ pub(super) fn deny_screen_capture(webview: &ICoreWebView2) {
     // SAFETY: Runs on the UI thread that made the view, which keeps the handler until it closes.
     if let Err(error) = unsafe { webview.add_ScreenCaptureStarting(&deny, &mut token) } {
         eprintln!("paseo-desktop: cannot deny screen capture: {error}");
+    }
+}
+
+/// Puts the window of a view at `shown`, and all of its page at `whole` inside of that, which cuts
+/// it off. Both are pixels from the top left of what they are in: left, top, width, height.
+pub(super) fn place(
+    controller: &ICoreWebView2Controller,
+    shown: [i32; 4],
+    whole: [i32; 4],
+) -> Result<(), String> {
+    let mut bounds = Default::default();
+    let mut window = Default::default();
+    // SAFETY: Runs on the UI thread that made the view, and writes to live variables.
+    unsafe {
+        controller
+            .Bounds(&mut bounds)
+            .and_then(|()| controller.ParentWindow(&mut window))
+            .and_then(|()| {
+                [bounds.left, bounds.top] = [whole[0], whole[1]];
+                [bounds.right, bounds.bottom] = [whole[0] + whole[2], whole[1] + whole[3]];
+                controller.SetBounds(bounds)
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let [x, y, width, height] = shown;
+    let flags = SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER;
+    // SAFETY: Takes window handles by value and fails on stale ones.
+    match unsafe { SetWindowPos(window.0, std::ptr::null_mut(), x, y, width, height, flags) } {
+        0 => Err(std::io::Error::last_os_error().to_string()),
+        _ => Ok(()),
     }
 }
 

@@ -77,6 +77,7 @@ struct DocumentView {
     scrolls: bool,
     /// Where all of the document is, from what shows of it.
     whole: [f32; 4],
+    behind: Option<[u8; 3]>,
     /// None when no view of it could be made.
     live: Option<Live>,
 }
@@ -86,6 +87,13 @@ impl DocumentView {
         let Some(live) = &mut self.live else {
             return Ok(());
         };
+        if let Some(color) = frame.behind
+            && self.behind != frame.behind
+            && self.content.talks()
+        {
+            live.view.set_behind(color)?;
+            self.behind = frame.behind;
+        }
         live.display(frame.rect, None)?;
         let moved = self.whole.iter().zip(frame.whole);
         if frame.rect.is_some() && moved.into_iter().any(|(a, b)| (a - b).abs() > 0.5) {
@@ -310,6 +318,7 @@ impl BrowserTabs {
                     content: frame.content.clone(),
                     scrolls: frame.scrolls,
                     whole: [0., 0., rect[2], rect[3]],
+                    behind: None,
                     live,
                 };
                 self.documents.insert(frame.id.clone(), document);
@@ -632,7 +641,7 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
             shared.borrow_mut().set_factory(Some(Box::new(
                 crate::browser_webview::WryWebviewFactory::new(
                     _window.clone(),
-                    crate::bridge::default_home().join("desktop/webview2"),
+                    crate::bridge::default_home().join("desktop"),
                 ),
             )));
             handle.update(|state, _| {
@@ -640,7 +649,6 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
                 #[cfg(any(target_os = "macos", windows))]
                 {
                     state.browser_webview_available = true;
-                    state.browser_web_pages_only = cfg!(windows);
                     crate::live::sync_browser_host(state);
                 }
             });

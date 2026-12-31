@@ -79,8 +79,7 @@ Paseo.rs は、多数のコーディングエージェントを並行して動�
 **Linux・Windows**
 
 - Linux のみ: ブラウザータブ内でのページ表示（アドレスバーのみ表示されます）と、エージェントによるブラウザー操作
-- Windows のみ: 接続先ホストのワークスペースで開いたブラウザータブでのページ表示
-- HTML ファイルのプレビューと、プラグインの `DocumentFrame`・`HtmlFrame`（[#958](https://github.com/common-creation/paseo-rs/issues/958)）
+- Linux のみ: HTML ファイルのプレビューと、プラグインの `DocumentFrame`・`HtmlFrame`（[#958](https://github.com/common-creation/paseo-rs/issues/958)）
 - デスクトップ通知
 - Windows のみ: daemon の再起動後もターミナルを維持する機能。ターミナル自体は使えますが、daemon と同時に終了します（[#896](https://github.com/common-creation/paseo-rs/issues/896)）
 
@@ -95,7 +94,7 @@ Paseo.rs は、多数のコーディングエージェントを並行して動�
 
 実装は完了していますが、実環境での動作確認が済んでいない機能です。お試しいただいた際は、ぜひ [Issue](https://github.com/common-creation/paseo-rs/issues) で結果を報告してください。
 
-- **Linux の動作全般と、Windows でのデスクトップアプリ・daemon の起動、ターミナル、ブラウザータブでのページ表示とエージェントによる操作以外の動作。** 特に、アプリ内アップデート、OS のファイル選択ダイアログ、Windows 名前付きパイプ、Windows でブラウザープロキシの接続元を特定する処理（[#873](https://github.com/common-creation/paseo-rs/issues/873)）
+- **Linux の動作全般と、Windows でのデスクトップアプリ・daemon の起動、ターミナル、ブラウザータブでのページ表示（接続先ホストのページを含む）とエージェントによる操作、HTML プレビュー、プラグインのフレーム以外の動作。** 特に、アプリ内アップデート、OS のファイル選択ダイアログ、Windows 名前付きパイプ（[#873](https://github.com/common-creation/paseo-rs/issues/873)）
 - **macOS（Intel）向けビルド**
 - **公開リリースからのアプリ内アップデート。** v0.1.0 にはアップデート機能がないため、公開リリースをこの方法で更新した実績はまだありません
 - **実際のエージェントや外部サービスとの連携。** 自動テストでは、エージェントの CLI、GitHub、GitLab、Gitea、使用量 API、Paseo Hub、リレーサーバー、サービス公開、プッシュ通知をモックで代替しています。実際のサービスと連携してあらゆるケースで動作することは確認できていません

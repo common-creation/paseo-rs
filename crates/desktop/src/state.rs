@@ -2868,8 +2868,6 @@ pub struct State {
     pub(crate) browser_proxy_server_id: Option<String>,
     pub(crate) browser_proxy_home: Option<std::path::PathBuf>,
     pub(crate) browser_webview_available: bool,
-    /// Its web views show web pages but no local documents, as on Windows.
-    pub(crate) browser_web_pages_only: bool,
     pub(crate) browser_window_visible: bool,
     pub(crate) browser_overlay_visible: Cell<bool>,
     /// Whether the last frame had no room for the explorer beside the panes; `None` before one.
@@ -3414,7 +3412,6 @@ impl Default for State {
             browser_proxy_server_id: None,
             browser_proxy_home: None,
             browser_webview_available: false,
-            browser_web_pages_only: false,
             browser_window_visible: true,
             browser_overlay_visible: Cell::new(false),
             narrow_window: Cell::new(None),

@@ -45,7 +45,7 @@ impl State {
 
     /// Whether native views can show local documents.
     pub(crate) fn shows_documents(&self) -> bool {
-        self.browser_webview_available && !self.browser_web_pages_only
+        self.browser_webview_available
     }
 
     pub(crate) fn browser_webviews_obscured(&self) -> bool {

@@ -178,6 +178,123 @@ pub(crate) mod windows {
     pub(crate) fn uptime_ms() -> u64 {
         GetTickCount64()
     }
+
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_USER: i32 = 1;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(
+            table: *mut u32,
+            bytes: *mut u32,
+            ordered: i32,
+            family: u32,
+            class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: i32,
+            information: *mut c_void,
+            bytes: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn EqualSid(a: *const c_void, b: *const c_void) -> i32;
+    }
+
+    /// The process at the client's end of a connection within 127.0.0.1.
+    fn local_client(client_port: u16, server_port: u16) -> Option<u32> {
+        let mut table = Vec::<u32>::new();
+        // Connections may appear between the call that asks for the size and the next one.
+        for _ in 0..8 {
+            let mut bytes = u32::try_from(table.len() * 4).ok()?;
+            // SAFETY: the table is writable for that many bytes and aligned for its numbers.
+            let status = unsafe {
+                GetExtendedTcpTable(
+                    table.as_mut_ptr(),
+                    &mut bytes,
+                    0,
+                    AF_INET,
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
+                    0,
+                )
+            };
+            match status {
+                0 => return find_client(&table, client_port, server_port),
+                ERROR_INSUFFICIENT_BUFFER => table.resize(bytes as usize / 4 + 64, 0),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The table starts with the number of its rows. A row is the state, the local and the remote
+    /// address and port, and the process. Addresses and ports are in network byte order.
+    pub(super) fn find_client(table: &[u32], client_port: u16, server_port: u16) -> Option<u32> {
+        let (&count, rows) = table.split_first()?;
+        let localhost = u32::from_ne_bytes([127, 0, 0, 1]);
+        let port = |port: u16| u32::from(port.to_be());
+        let connection = [localhost, port(client_port), localhost, port(server_port)];
+        rows.as_chunks::<6>()
+            .0
+            .iter()
+            .take(count as usize)
+            // Only the lower half of a port is defined.
+            .find(|row| [row[1], row[2] & 0xffff, row[3], row[4] & 0xffff] == connection)
+            .map(|row| row[5])
+    }
+
+    /// What Windows tells about the user of a process: a pointer to the SID, then the SID itself.
+    fn user(pid: u32) -> Option<Vec<usize>> {
+        let process = open(pid).ok()?;
+        let mut token = std::ptr::null_mut();
+        // SAFETY: the process is open, and the pointer is to a writable handle.
+        if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        // SAFETY: the handle was just opened, and nothing else owns it.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        // A SID has at most 68 bytes.
+        let mut user = vec![0_usize; 32];
+        let mut needed = 0;
+        // SAFETY: the token is open, and the buffer is writable for that many bytes and aligned
+        // for the pointer it starts with.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TOKEN_USER,
+                user.as_mut_ptr().cast(),
+                size_of_val(user.as_slice()) as u32,
+                &mut needed,
+            )
+        };
+        (read != 0).then_some(user)
+    }
+
+    pub(super) fn owns_local_connection(client_port: u16, server_port: u16) -> bool {
+        let client = local_client(client_port, server_port).and_then(user);
+        let (Some(client), Some(own)) = (client, user(std::process::id())) else {
+            return false;
+        };
+        // SAFETY: each buffer starts with a pointer to the SID it holds. Moving a vector leaves
+        // its contents in place.
+        unsafe { EqualSid(client[0] as *const c_void, own[0] as *const c_void) != 0 }
+    }
+}
+
+/// Whether a process of the user holds the client's end of a connection within 127.0.0.1. Without
+/// an answer from Windows it does not.
+#[cfg(windows)]
+pub fn owns_local_connection(client_port: u16, server_port: u16) -> bool {
+    windows::owns_local_connection(client_port, server_port)
 }
 
 /// Permission denied still indicates a live process.
@@ -210,6 +327,31 @@ fn daemon_ops_signals() {
         assert!(!process_exists(pid));
         assert!(!signal_process(pid, force).unwrap());
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_finds_who_opened_a_local_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = listener.local_addr().unwrap();
+    let client = std::net::TcpStream::connect(server).unwrap();
+    let client = client.local_addr().unwrap().port();
+    assert!(owns_local_connection(client, server.port()));
+    assert!(!owns_local_connection(1, server.port()));
+    assert!(!owns_local_connection(client, 1));
+
+    let port = |port: u16| u32::from(port.to_be()) | 0xabcd_0000;
+    let ip = |ip: [u8; 4]| u32::from_ne_bytes(ip);
+    let home = ip([127, 0, 0, 1]);
+    let mut table = vec![3];
+    table.extend([5, home, port(80), home, port(5000), 10]);
+    table.extend([5, ip([10, 0, 0, 1]), port(5000), home, port(80), 11]);
+    table.extend([5, home, port(5000), home, port(80), 12]);
+    table.extend([5, home, port(5001), home, port(80), 13]);
+    assert_eq!(windows::find_client(&table, 5000, 80), Some(12));
+    // What follows the last row is no connection.
+    assert_eq!(windows::find_client(&table, 5001, 80), None);
+    assert_eq!(windows::find_client(&[], 5000, 80), None);
 }
 
 #[cfg(all(test, windows))]

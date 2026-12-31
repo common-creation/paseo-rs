@@ -186,10 +186,15 @@ type ProxyRegistry = StdMutex<HashMap<ProxyKey, Weak<HostBrowserProxy>>>;
 
 static REGISTRY: LazyLock<ProxyRegistry> = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+/// WebView2 takes the port as an argument of the browser process that all pages of a host share.
+/// Another port would be refused while that process runs, so a host keeps its proxy.
+#[cfg(windows)]
+static KEPT: StdMutex<Vec<Arc<HostBrowserProxy>>> = StdMutex::new(Vec::new());
+
 impl HostBrowserProxy {
     /// Returns the live proxy for `(connect_listen, client_home, routed_server_id)`, starting
     /// one if none is alive. Dropping every returned `Arc` stops the proxy; a later acquire
-    /// starts a new one.
+    /// starts a new one. On Windows the proxy of a routed host stays until the app ends.
     pub fn acquire(
         connect_listen: &str,
         client_home: &Path,
@@ -215,6 +220,11 @@ impl HostBrowserProxy {
             routed_server_id,
             |handle, connector| BrowserProxyServer::start(handle, connector),
         )?);
+        #[cfg(windows)]
+        if key.2.is_some() {
+            let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            kept.push(proxy.clone());
+        }
         registry.insert(key, Arc::downgrade(&proxy));
         Ok(proxy)
     }
