@@ -404,7 +404,12 @@ fn model_item(
         provider_label: provider_label(Some(catalog)),
         id: model.id.clone(),
         label: model.label.clone(),
-        description: model.description.clone(),
+        description: Some(
+            model
+                .description
+                .clone()
+                .unwrap_or_else(|| model.id.clone()),
+        ),
         tag,
         selected: catalog.provider == view.provider && view.model_id.as_ref() == Some(&model.id),
     }

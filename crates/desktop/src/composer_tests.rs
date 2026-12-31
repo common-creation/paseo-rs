@@ -6428,6 +6428,67 @@ fn model_picker_searches_descriptions_after_names() {
 }
 
 #[test]
+fn model_picker_rows_describe_models_by_description_or_id() {
+    let long_id = format!(
+        "fireworks-ai/accounts/fireworks/models/{}",
+        "kimi-".repeat(40)
+    );
+    let mut state = State::default();
+    let entry = serde_json::from_value(serde_json::json!({
+        "provider":"claude", "status":"ready", "enabled":true, "label":"Claude",
+        "models":[
+            {"provider":"claude","id":"a","label":"Alpha","description":"Speed and precision"},
+            {"provider":"claude","id":"b","label":"Kimi K3.2 Flash"},
+            {"provider":"claude","id":long_id,"label":"Kimi K3.2 Flash"}
+        ]
+    }))
+    .unwrap();
+    state.compose.catalogs = vec![crate::bridge_composer::provider_catalog(entry, None)];
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    // The texts of a row, in order: the label, then the description.
+    let texts = |rt: &Runtime<State>, id: &str| {
+        let elements = rt.elements();
+        let key = format!("composer-model-{id}");
+        let row = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("{key} is shown"));
+        let prefix = format!("{}/", row.path);
+        elements
+            .iter()
+            .filter(|el| el.path.starts_with(&prefix) && el.text.is_some())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let shown = |rt: &Runtime<State>, id: &str| {
+        texts(rt, id)
+            .into_iter()
+            .filter_map(|el| el.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&rt, "a"), ["Alpha", "Speed and precision"]);
+    assert_eq!(shown(&rt, "b"), ["Kimi K3.2 Flash", "b"]);
+
+    let short = texts(&rt, "b");
+    let long = texts(&rt, &long_id);
+    assert_eq!(long[1].text.as_deref(), Some(long_id.as_str()));
+    assert!(long[1].text_cut, "the long ID is truncated");
+    assert!(!long[0].text_cut, "the label keeps its natural width");
+    assert_eq!(long[0].rect[2], short[0].rect[2]);
+
+    rt.paste("a");
+    rt.frame(0.);
+    assert_eq!(shown(&rt, "a"), ["Alpha", "Claude · Speed and precision"]);
+    rt.key(Key::Escape.into());
+    rt.frame(0.);
+    rt.paste("b");
+    rt.frame(0.);
+    assert_eq!(shown(&rt, "b"), ["Kimi K3.2 Flash", "Claude · b"]);
+}
+
+#[test]
 fn model_picker_filters_legacy_and_restricts_provider_switching() {
     let mut state = State::default();
     state.compose.catalogs.push(codex_catalog());
