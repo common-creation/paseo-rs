@@ -175,13 +175,14 @@ The sidebar falls back to `checkout_pr_status_request` when the descriptor lacks
 
 ### Desktop browser host
 
-On macOS the live desktop registers one automation host per window on the events socket when the webview is available. It sends `browser.host.register.request` with `hostKind` set to `"desktop app"`. The wire protocol is compatible with upstream `0.20.3`. Browser tab IDs are UUID v4 strings. Layout restore migrates old numeric IDs. The desktop on Windows shows pages but registers no automation host.
+On macOS and Windows the live desktop registers one automation host per window on the events socket when the webview is available. It sends `browser.host.register.request` with `hostKind` set to `"desktop app"`. The wire protocol is compatible with upstream `0.20.3`. Browser tab IDs are UUID v4 strings. Layout restore migrates old numeric IDs.
 
 The desktop advertises 22 commands: `list_tabs`, `new_tab`, `snapshot`, `click`, `fill`, `wait`, `type`, `keypress`, `navigate`, `back`, `forward`, `reload`, `screenshot`, `upload`, `select`, `hover`, `drag`, `logs`, `evaluate`, `scroll`, `resize` and `close_tab`.
 
 - `screenshot` captures the viewport or full page as a PNG. `upload` accepts only regular files inside the local workspace, up to 32 MiB total. `resize` sets a size until the tab closes. Visible tabs are limited to the pane size.
-- `click`, `hover`, `drag` and `keypress` use `NSEvent`. `type` uses `insertText`. If native input is unavailable or fails, the host falls back to synthetic DOM events. Scrolling remains synthetic.
-- During automation, a `WKUIDelegate` proxy captures dialogs even during navigation. It accepts `alert` and dismisses `confirm`, `prompt` and `beforeunload`.
+- On macOS, `click`, `hover`, `drag` and `keypress` use `NSEvent`, and `type` uses `insertText`. On Windows, all of them use the `Input` domain of the DevTools protocol, which also works in hidden tabs and leaves the keyboard focus of the app alone. If native input is unavailable or fails, the host falls back to synthetic DOM events. Scrolling remains synthetic.
+- During automation, a `WKUIDelegate` proxy (macOS) or the `Page` domain of the DevTools protocol (Windows) captures dialogs even during navigation. It accepts `alert` and dismisses `confirm`, `prompt` and `beforeunload`.
+- On Windows, a hidden tab counts as visible to its page while a command runs, because WebView2 draws nothing otherwise. A full-page `screenshot` resizes the page for a moment.
 - A page can forge the reply to a command targeting that page.
 
 The toolbar lets users select or create a profile per tab. Each profile has a separate WKWebView data store, or WebView2 profile on Windows, shared by its tabs. Switching profiles recreates the webview at the current URL. The layout saves the profile locally. Older layouts and automation `new_tab` requests use `default`, which preserves existing cookies. The wire protocol does not expose profiles.

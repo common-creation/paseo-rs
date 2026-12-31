@@ -1,11 +1,13 @@
 //! UI-thread Win32 and WebView2 calls for the browser backend that wry does not make.
 
+use serde_json::Value;
 use std::ffi::c_void;
 use webview2_com::{
-    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_27},
-    ScreenCaptureStartingEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
+    Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_27, ICoreWebView2Controller},
+    ScreenCaptureStartingEventHandler, take_pwstr,
 };
-use windows_core::Interface;
+use windows_core::{HSTRING, Interface, PWSTR};
 
 type Hwnd = *mut c_void;
 type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
@@ -119,4 +121,77 @@ pub(super) fn deny_screen_capture(webview: &ICoreWebView2) {
     if let Err(error) = unsafe { webview.add_ScreenCaptureStarting(&deny, &mut token) } {
         eprintln!("paseo-desktop: cannot deny screen capture: {error}");
     }
+}
+
+/// Lets the page draw or not, whether its window shows or not.
+pub(super) fn set_drawing(
+    controller: &ICoreWebView2Controller,
+    active: bool,
+) -> Result<(), String> {
+    // SAFETY: Runs on the UI thread that made the view.
+    unsafe { controller.SetIsVisible(active) }.map_err(|e| e.to_string())
+}
+
+/// How much the user zoomed the page.
+pub(super) fn zoom(controller: &ICoreWebView2Controller) -> f64 {
+    let mut zoom = 1.;
+    // SAFETY: Runs on the UI thread that made the view, and writes to a live variable.
+    match unsafe { controller.ZoomFactor(&mut zoom) } {
+        Ok(()) => zoom,
+        Err(_) => 1.,
+    }
+}
+
+/// Calls a method of the DevTools protocol. Calls of one page run in the order they were made.
+pub(super) fn call(
+    webview: &ICoreWebView2,
+    method: &str,
+    parameters: &Value,
+    done: impl FnOnce(Result<Value, String>) + 'static,
+) -> Result<(), String> {
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |status: windows_core::Result<()>, result| {
+            done(match status {
+                Ok(()) => serde_json::from_str(&result).map_err(|e| e.to_string()),
+                Err(error) => Err(error.to_string()),
+            });
+            Ok(())
+        },
+    ));
+    let (method, parameters) = (HSTRING::from(method), HSTRING::from(parameters.to_string()));
+    // SAFETY: Runs on the UI thread that made the view. WebView2 copies the strings and keeps the
+    // handler until the call ends.
+    unsafe { webview.CallDevToolsProtocolMethod(&method, &parameters, &handler) }
+        .map_err(|e| e.to_string())
+}
+
+/// Hands the events of that name to `handle` for as long as the view lives.
+pub(super) fn on_event(
+    webview: &ICoreWebView2,
+    name: &str,
+    handle: impl Fn(&ICoreWebView2, Value) + 'static,
+) -> Result<(), String> {
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+        move |webview: Option<ICoreWebView2>, args| {
+            if let (Some(webview), Some(args)) = (webview, args) {
+                let mut json = PWSTR::null();
+                // SAFETY: WebView2 passes live arguments for the time of the call, and fills in a
+                // string that `take_pwstr` frees.
+                let json = unsafe {
+                    args.ParameterObjectAsJson(&mut json)?;
+                    take_pwstr(json)
+                };
+                handle(&webview, serde_json::from_str(&json).unwrap_or_default());
+            }
+            Ok(())
+        },
+    ));
+    let mut token = 0;
+    // SAFETY: Runs on the UI thread that made the view, which keeps the handler until it closes.
+    unsafe {
+        webview
+            .GetDevToolsProtocolEventReceiver(&HSTRING::from(name))
+            .and_then(|events| events.add_DevToolsProtocolEventReceived(&handler, &mut token))
+    }
+    .map_err(|e| e.to_string())
 }

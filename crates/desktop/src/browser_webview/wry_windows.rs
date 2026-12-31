@@ -1,8 +1,9 @@
 //! Browser tabs in WebView2, as child windows of the app's window.
 
 use super::{
-    BrowserWebview, BrowserWebviewFactory, Document, WebviewEventSink, WebviewSpec, native_windows,
-    page,
+    BrowserWebview, BrowserWebviewFactory, Document, NativeCapabilities, NativeInput,
+    ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec, devtools_windows::DevTools,
+    native_windows, page,
 };
 use std::cell::{Cell, RefCell};
 use wry::{
@@ -61,6 +62,14 @@ fn profile_name(store: [u8; 16]) -> String {
 }
 
 impl BrowserWebviewFactory for WryWebviewFactory {
+    fn native_capabilities(&self) -> NativeCapabilities {
+        NativeCapabilities {
+            screenshot: true,
+            input: true,
+            dialogs: true,
+        }
+    }
+
     fn create(
         &self,
         spec: WebviewSpec,
@@ -80,15 +89,20 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                 if let Some(store) = spec.data_store_identifier {
                     builder = builder.with_profile_name(profile_name(store));
                 }
-                page::builder(builder, &spec, spec.init_script.clone(), &events)
-                    .build_as_child(&handle)
+                let script = format!("window.__paseoNativeDialogs = true;\n{}", spec.init_script);
+                page::builder(builder, &spec, script, &events).build_as_child(&handle)
             })?
             .map_err(|e| e.to_string())?;
         native_windows::deny_screen_capture(&view.webview());
+        let devtools = DevTools::install(view.webview(), events.clone())?;
         Ok(Box::new(WindowsWebview {
             view,
             window: self.clicks.as_ref().map(native_windows::ClickFocus::window),
             dpi: Cell::new(None),
+            shown: Cell::new(false),
+            automated: Cell::new(false),
+            devtools,
+            events,
         }))
     }
 
@@ -108,9 +122,20 @@ struct WindowsWebview {
     window: Option<native_windows::Window>,
     /// What the last bounds were scaled with.
     dpi: Cell<Option<u32>>,
+    /// Whether the page shows, and whether automation uses it meanwhile.
+    shown: Cell<bool>,
+    automated: Cell<bool>,
+    devtools: DevTools,
+    events: WebviewEventSink,
 }
 
 impl WindowsWebview {
+    /// A page that does not draw answers no screenshot, and holds pointer moves back.
+    fn update_drawing(&self) -> Result<(), String> {
+        let active = self.shown.get() || self.automated.get();
+        native_windows::set_drawing(&self.view.controller(), active)
+    }
+
     /// A hidden or closed page must not keep the keyboard.
     fn release_focus(&self) {
         if let Some(window) = self.window {
@@ -155,13 +180,39 @@ impl BrowserWebview for WindowsWebview {
         if !visible {
             self.release_focus();
         }
-        self.view.set_visible(visible).map_err(|e| e.to_string())
+        self.view.set_visible(visible).map_err(|e| e.to_string())?;
+        self.shown.set(visible);
+        self.update_drawing()
     }
     fn focus(&self) -> Result<(), String> {
         self.view.focus().map_err(|e| e.to_string())
     }
     fn focus_app(&self) -> Result<(), String> {
         self.view.focus_parent().map_err(|e| e.to_string())
+    }
+    fn take_screenshot(&self, call_id: &str, target: ScreenshotTarget) -> Result<(), String> {
+        let events = self.events.clone();
+        let call_id = call_id.to_owned();
+        let dpi = self.window.map_or(96, native_windows::Window::dpi);
+        let density = f64::from(dpi) / 96. * native_windows::zoom(&self.view.controller());
+        self.devtools
+            .take_screenshot(target, density, move |result| {
+                events(WebviewEvent::Screenshot {
+                    call_id: call_id.clone(),
+                    result,
+                });
+            })
+    }
+    fn send_input(&self, input: &[NativeInput]) -> Result<(), String> {
+        self.devtools.send_input(input)
+    }
+    fn insert_text(&self, text: &str) -> Result<(), String> {
+        self.devtools.insert_text(text)
+    }
+    fn set_dialog_capture(&self, active: bool) -> Result<(), String> {
+        self.automated.set(active);
+        self.update_drawing()?;
+        self.devtools.set_capture(active)
     }
 }
 

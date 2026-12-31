@@ -50,6 +50,7 @@ yaml_serde = { workspace = true }
 wry = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+image = { workspace = true }
 webview2-com = { workspace = true }
 windows-core = { workspace = true }
 

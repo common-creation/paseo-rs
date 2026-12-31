@@ -247,7 +247,7 @@ impl AutomationRunner {
         if !SUPPORTED_COMMANDS.contains(&command) {
             return Err(error(
                 Code::BrowserUnsupported,
-                "Command is not supported by the WKWebView host.",
+                "Command is not supported by this browser host.",
             ));
         }
         if self.pending.contains_key(&request.request_id) {

@@ -1,5 +1,7 @@
 //! Native browser views and a recording implementation for headless tests.
 
+#[cfg(windows)]
+mod devtools_windows;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod native_macos;

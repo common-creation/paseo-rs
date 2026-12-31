@@ -39,7 +39,7 @@ The wire protocol and the files in the home follow upstream Paseo. The CLI and t
 - Timeline with Markdown, Mermaid diagrams, formulas, diffs, search and a prompt outline
 - Composer with attachments, `@` mentions, slash commands, issue and pull request search, drafts and agent profiles
 - File explorer and editor with syntax highlighting, find and replace, and optional Vim keys; previews of images, Markdown and HTML
-- Terminals, which survive a daemon restart on macOS and Linux, and a browser tab (macOS and Windows) that agents can control (macOS)
+- Terminals, which survive a daemon restart on macOS and Linux, and a browser tab (macOS and Windows) that agents can control
 - Command center, configurable shortcuts, themes, and an English and Japanese interface
 - Updates inside the app
 
@@ -78,8 +78,7 @@ Client plugins run in [Boa](https://github.com/boa-dev/boa), and [Oxc](https://g
 
 **On Linux and Windows**
 
-- Browser control by agents
-- Linux only: web pages inside the browser tab, which shows only the address bar
+- Linux only: web pages inside the browser tab, which shows only the address bar, and browser control by agents
 - Windows only: web pages in browser tabs of a workspace on a connected host
 - HTML file previews and the plugin components `DocumentFrame` and `HtmlFrame` ([#958](https://github.com/common-creation/paseo-rs/issues/958))
 - Desktop notifications
@@ -96,7 +95,7 @@ Client plugins run in [Boa](https://github.com/boa-dev/boa), and [Oxc](https://g
 
 These exist in the code but have not been confirmed in real use. Reports are welcome in the [issues](https://github.com/common-creation/paseo-rs/issues).
 
-- **Linux as a whole, and Windows apart from starting the desktop app with its daemon, using terminals and showing pages in the browser tab.** In particular: in-app updates, the native file dialogs, Windows named pipes, and the check of who connects to the browser proxy on Windows ([#873](https://github.com/common-creation/paseo-rs/issues/873))
+- **Linux as a whole, and Windows apart from starting the desktop app with its daemon, using terminals, showing pages in the browser tab and letting agents control it.** In particular: in-app updates, the native file dialogs, Windows named pipes, and the check of who connects to the browser proxy on Windows ([#873](https://github.com/common-creation/paseo-rs/issues/873))
 - **The Intel build for macOS**
 - **In-app updates from a published release.** v0.1.0 does not contain the updater, so no public release has been updated this way yet.
 - **Real agents and services.** Automated tests use stand-ins for the agent CLIs, GitHub, GitLab, Gitea, the usage APIs, Paseo Hub, the relay server, public tunnels and push notifications. They do not show that the real ones work in every case.
