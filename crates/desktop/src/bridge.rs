@@ -117,7 +117,7 @@ pub(crate) fn queue_reply_for_test(
     queue::QueueRequests::default().reply(message, &mut Vec::new())
 }
 mod add_project;
-pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
+pub use add_project::{AddProjectAction, AddProjectResult, RepositoryMatch, supports_project_add};
 mod navigation;
 mod passwords;
 mod project_sync;
@@ -1311,6 +1311,12 @@ pub enum BridgeCommand {
         action: AddProjectAction,
         reply: ProjectReply<Result<AddProjectResult, String>>,
     },
+    /// [`Self::AddProject`] on a specific host, displayed or not.
+    HostAddProject {
+        server_id: String,
+        action: AddProjectAction,
+        reply: ProjectReply<Result<AddProjectResult, String>>,
+    },
     HostProjectIcon {
         server_id: String,
         project_id: String,
@@ -1731,6 +1737,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
+            Self::HostAddProject { .. } => formatter.write_str("HostAddProject(..)"),
             Self::HostProjectIcon { .. } => formatter.write_str("HostProjectIcon(..)"),
             Self::HostProjectIcons { .. } => formatter.write_str("HostProjectIcons(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
@@ -7299,7 +7306,10 @@ fn drain_disconnected_commands(
                 request.reply.send(None);
                 waker();
             }
-            Ok(BridgeCommand::AddProject { reply, .. }) => {
+            Ok(
+                BridgeCommand::AddProject { reply, .. }
+                | BridgeCommand::HostAddProject { reply, .. },
+            ) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
@@ -10640,7 +10650,18 @@ async fn run_connected(
                                     }));
                                     publish_headers(&mut directory, waker);
                                 }
-                                Ok(BridgeCommand::AddProject { action, reply }) => {
+                                Ok(BridgeCommand::HostAddProject { server_id, action, reply })
+                                    if server_id != directory.server_id =>
+                                {
+                                    let connector = checkout_connector.clone();
+                                    let waker = waker.clone();
+                                    cache.host_tasks.spawn(async move {
+                                        reply.send(add_project::run(&connector, &server_id, action).await);
+                                        waker();
+                                    });
+                                }
+                                Ok(BridgeCommand::AddProject { action, reply }
+                                    | BridgeCommand::HostAddProject { action, reply, .. }) => {
                                     let Some(message) = sidebar.add_project_request(action, reply) else {
                                         waker();
                                         continue;

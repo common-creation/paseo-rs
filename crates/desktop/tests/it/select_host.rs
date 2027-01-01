@@ -3,6 +3,7 @@
 //! Two in-process daemons stand in for the local manager and a peer host. Selecting the peer
 //! replaces the session's workspace directory with the peer's; selecting the manager returns.
 
+use crate::daemon_process::{self, Homes};
 #[cfg(debug_assertions)]
 use crate::test_paths;
 use crate::{interop, offline_daemon};
@@ -14,9 +15,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
+use paseo_core::registry::{ProjectRegistry, RegistryPaths};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_desktop::bridge::{
-    self, BridgeCommand, BridgeEvent, BridgeOptions, ExplorerReply, TerminalCommand, TerminalEvent,
+    self, AddProjectAction, AddProjectResult, BridgeCommand, BridgeEvent, BridgeOptions,
+    ExplorerReply, ProjectReply, TerminalCommand, TerminalEvent,
 };
 use paseo_desktop::state::{ActiveTab, ConnectionStatus, ServerInfoRole, State, WorkspaceTab};
 use paseo_desktop::test_support as support;
@@ -939,6 +942,165 @@ fn select_routed_peer(handle: &bridge::BridgeHandle, remote_address: &str) -> (S
         }
     }
     (manager_id, remote_id)
+}
+
+#[test]
+fn projects_reach_a_peer_while_the_manager_is_displayed() {
+    check_projects_reach_the_chosen_host(false);
+}
+
+#[test]
+fn projects_reach_the_manager_while_a_peer_is_displayed() {
+    check_projects_reach_the_chosen_host(true);
+}
+
+/// Folder search covers the user's home, so each daemon runs in a process with its own.
+fn check_projects_reach_the_chosen_host(peer_displayed: bool) {
+    let (manager, peer) = (Homes::new(), Homes::new());
+    for (homes, name) in [(&manager, "manager"), (&peer, "peer")] {
+        std::fs::create_dir(homes.user.path().join(format!("{name}-only-folder")))
+            .expect("create a folder of one host");
+    }
+    let peer_bridge = daemon_process::connect(peer.options());
+    let lock = peer.lock().expect("the peer daemon runs");
+    let peer_address = lock
+        .owner_endpoint
+        .or(lock.listen)
+        .expect("the peer address");
+    let handle = bridge::spawn(manager.options(), Arc::new(|| {})).expect("start the bridge");
+    let (manager_id, peer_id) = select_routed_peer(&handle, &peer_address);
+    if !peer_displayed {
+        handle
+            .commands
+            .send(BridgeCommand::SelectHost {
+                server_id: manager_id.clone(),
+                request_id: 2,
+            })
+            .expect("return to the manager");
+        wait_for_event(
+            &handle,
+            "the manager's session",
+            |event| matches!(event, BridgeEvent::ServerInfo(info, _) if info.server_id == manager_id),
+        );
+        wait_for_event(&handle, "the manager's directory", |event| {
+            matches!(event, BridgeEvent::Directory { .. })
+        });
+    }
+    let manager = (&manager, manager_id.as_str(), "manager");
+    let peer = (&peer, peer_id.as_str(), "peer");
+    let (displayed, other) = if peer_displayed {
+        (peer, manager)
+    } else {
+        (manager, peer)
+    };
+
+    let run = |server_id: &str, action| {
+        let (reply, result) = ProjectReply::channel();
+        handle
+            .commands
+            .send(BridgeCommand::HostAddProject {
+                server_id: server_id.to_owned(),
+                action,
+                reply,
+            })
+            .expect("send the action");
+        result.recv_timeout(WAIT).expect("the action is answered")
+    };
+    let add = |server_id: &str, action| match run(server_id, action) {
+        Ok(AddProjectResult::Added(project)) => project,
+        result => panic!("expected a project: {result:?}"),
+    };
+    let registered = |homes: &Homes| {
+        let root = homes.user.path().canonicalize().expect("the user home");
+        let projects = ProjectRegistry::new(RegistryPaths::new(homes.path()).projects_file);
+        let mut names: Vec<_> = projects
+            .list_all()
+            .expect("read the projects")
+            .into_iter()
+            .map(|project| {
+                let path = Path::new(&project.root_path)
+                    .canonicalize()
+                    .expect("the project folder");
+                let name = path.strip_prefix(&root).expect("a folder of this host");
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    // Both hosts have a match, so an answer of the wrong one shows.
+    let search = |(_, server_id, name): (&Homes, &str, &str)| match run(
+        server_id,
+        AddProjectAction::Directories("only-folder".into()),
+    ) {
+        Ok(AddProjectResult::Directories(paths)) => {
+            let [path] = paths.as_slice() else {
+                panic!("expected one folder: {paths:?}");
+            };
+            assert!(path.ends_with(&format!("{name}-only-folder")), "{path}");
+            path.clone()
+        }
+        result => panic!("expected folders: {result:?}"),
+    };
+
+    let (other_homes, other_id, other_name) = other;
+    let added = add(other_id, AddProjectAction::Add(search(other)));
+    assert_eq!(added.name, format!("{other_name}-only-folder"));
+    let created = add(
+        other_id,
+        AddProjectAction::Create {
+            parent_path: other_homes.user.path().to_string_lossy().into_owned(),
+            name: "created".into(),
+        },
+    );
+    assert_eq!(created.name, "created");
+    let other_projects = ["created".to_owned(), added.name.clone()];
+    assert_eq!(registered(other_homes), other_projects);
+    assert!(registered(displayed.0).is_empty());
+    handle
+        .commands
+        .send(BridgeCommand::FetchHostWorkspaceDirectory {
+            server_id: other_id.to_owned(),
+        })
+        .expect("read the other host's directory");
+    wait_for_event(&handle, "the other host's projects", |event| {
+        matches!(
+            event,
+            BridgeEvent::HostWorkspaceDirectory { server_id, result: Ok(directory) }
+                if server_id == other_id
+                    && [&added.id, &created.id].into_iter().all(|id| {
+                        directory.projects.iter().any(|project| project.id == *id)
+                    })
+        )
+    });
+
+    for (homes, server_id, _) in [other, displayed] {
+        let missing = homes.user.path().join("missing");
+        let missing = AddProjectAction::Add(missing.to_string_lossy().into_owned());
+        assert_eq!(
+            run(server_id, missing),
+            Err("フォルダが見つかりません".into())
+        );
+    }
+    let unknown = run("unknown-host", AddProjectAction::Add("/".into()));
+    assert!(
+        matches!(&unknown, Err(error) if !error.trim().is_empty()),
+        "{unknown:?}"
+    );
+
+    let shown = add(displayed.1, AddProjectAction::Add(search(displayed)));
+    wait_for_event(&handle, "the project in the sidebar", |event| {
+        matches!(
+            event,
+            BridgeEvent::Projects { projects }
+                if projects.iter().any(|project| project.id == shown.id)
+        )
+    });
+    assert_eq!(registered(displayed.0), [shown.name]);
+    assert_eq!(registered(other_homes), other_projects);
+
+    assert!(handle.shutdown(WAIT));
+    assert!(peer_bridge.shutdown(WAIT));
 }
 
 /// Upstream's app reaches a connected host over one route, which that host lists as one session.

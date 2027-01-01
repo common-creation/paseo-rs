@@ -144,7 +144,7 @@ async fn add_project_suggests_and_registers_empty_projects() {
     assert!(parent.path().join("created").is_dir());
     let missing = parent.path().join("missing").to_string_lossy().into_owned();
     assert!(
-        matches!(request(AddProjectAction::Add(missing)), Err(error) if error.contains("Directory not found"))
+        matches!(request(AddProjectAction::Add(missing)), Err(error) if error == "フォルダが見つかりません")
     );
     assert!(bridge.shutdown(Duration::from_secs(4)));
     time::timeout(TIMEOUT, daemon.shutdown())

@@ -179,7 +179,9 @@ pub(crate) fn measure(state: &State) {
 }
 
 pub(crate) fn picker_open(state: &State) -> bool {
-    state.host_management.picker_open || state.open_menu == Some(crate::state::ShellMenu::Hosts)
+    state.host_management.picker_open
+        || state.open_menu == Some(crate::state::ShellMenu::Hosts)
+        || crate::view::add_project::picker_open(state)
 }
 
 /// A host that went down takes its measurement along; one that came up is measured for an open

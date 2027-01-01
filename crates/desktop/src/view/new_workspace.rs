@@ -17,7 +17,7 @@ const FIELD_HEIGHT: f32 = 56.0;
 const BADGE_MAX_WIDTH: f32 = 240.0;
 
 /// What opens a picker. In a narrow window each fills a line of its own and shows its name.
-struct Trigger<'a> {
+pub(super) struct Trigger<'a> {
     id: &'a str,
     name: &'a str,
     glyph: El,
@@ -28,11 +28,17 @@ struct Trigger<'a> {
     detail: Option<String>,
     /// Whether what a press opens is open, or nothing for a plain button.
     open: Option<bool>,
-    locked: bool,
+    pub(super) locked: bool,
 }
 
 impl<'a> Trigger<'a> {
-    fn new(id: &'a str, name: &'a str, glyph: El, value: impl Into<String>, open: bool) -> Self {
+    pub(super) fn new(
+        id: &'a str,
+        name: &'a str,
+        glyph: El,
+        value: impl Into<String>,
+        open: bool,
+    ) -> Self {
         Self {
             id,
             name,
@@ -45,7 +51,7 @@ impl<'a> Trigger<'a> {
         }
     }
 
-    fn build(self, compact: bool, t: &Theme) -> El {
+    pub(super) fn build(self, compact: bool, t: &Theme) -> El {
         // They end as one text would: the detail goes before the value, the qualifier stays.
         let part = |value: String, ink, shrink| {
             let value = text(value).font(type_scale::base()).color(ink);
@@ -367,7 +373,7 @@ impl Form<'_> {
         let mut add = MenuItem::new(tr(lang, "プロジェクトを追加"))
             .key("new-workspace-project-add")
             .icon(&icons::FOLDER_PLUS)
-            .on_select(crate::sidebar_actions::add_project);
+            .on_select(crate::sidebar_actions::add_project_here);
         let shortcut = crate::shortcuts::binding(crate::shortcuts::ADD_PROJECT);
         if let Some(keys) = shortcut.keys(&state.prefs) {
             add = add.shortcut(keys);

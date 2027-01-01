@@ -10,9 +10,9 @@ mod accounts;
 pub(crate) mod add_project;
 mod changelog;
 mod command_center;
+mod commits;
 pub(crate) mod composer;
 mod diagnostics;
-mod commits;
 mod diff;
 mod explorer;
 mod header_actions;
@@ -39,6 +39,7 @@ mod workspace_card;
 pub(crate) mod zoom_geometry;
 pub(crate) use sidebar::{nav_row_with_icon, plugin_project_icon, shortcut_chord};
 pub(crate) use tracks::parent_callout;
+pub(crate) use workspace_card::shorten_path;
 
 #[cfg(test)]
 pub(crate) use workspace::RING_TURN;
@@ -378,7 +379,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             &mut layer,
         );
     }
-    add_project::overlay(state, t, &kit, &mut layer);
+    add_project::overlay(state, cx.window_size().1, t, &kit, &mut layer);
     crate::open_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
     crate::sidebar_labels::manager_overlay(state, t, &kit, &mut layer);

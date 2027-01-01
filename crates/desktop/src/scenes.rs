@@ -790,7 +790,7 @@ fn add_host_link_scene(state: &mut State) {
     crate::state::choose_add_host_step(state, crate::state::AddHostStep::Link);
 }
 
-fn host_picker_scene(state: &mut State) {
+pub(crate) fn host_picker_scene(state: &mut State) {
     connected_hosts_scene(state);
     state.host_management.picker_open = true;
     for (id, millis) in [
@@ -2899,6 +2899,12 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-archived", sidebar_archived),
     ("archive-confirm", archive_confirm),
     ("add-project", crate::view::add_project::scene),
+    ("add-project-hosts", crate::view::add_project::hosts_scene),
+    ("add-project-clone", crate::view::add_project::clone_scene),
+    (
+        "add-project-new-folder",
+        crate::view::add_project::new_folder_scene,
+    ),
     ("new-workspace-form", new_workspace_form),
     (
         "new-workspace-form-plugin-items",
